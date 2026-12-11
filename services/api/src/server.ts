@@ -17,6 +17,7 @@ import { scimRoutes } from './domain/admin/scim.js';
 import { dashboardRoutes } from './domain/dashboard/routes.js';
 import { graphqlRoutes } from './graphql/schema.js';
 import { internalRoutes } from './internal/routes.js';
+import { connectRoutes } from './domain/registry/connect.js';
 import { signer } from './services/signing.js';
 import { brand } from './brand.js';
 import type { Router } from './http/app.js';
@@ -24,7 +25,7 @@ import type { Router } from './http/app.js';
 export function registerAll(r: Router) {
   authRoutes(r); registryRoutes(r); intakeRoutes(r); governanceRoutes(r); ledgerRoutes(r); telemetryRoutes(r); costRoutes(r);
   discoveryRoutes(r); changeRoutes(r); portfolioRoutes(r); integrationRoutes(r); adminRoutes(r); scimRoutes(r); dashboardRoutes(r);
-  graphqlRoutes(r); internalRoutes(r);
+  graphqlRoutes(r); internalRoutes(r); connectRoutes(r);
   // Public key for verifying evidence packs and policy bundles.
   r.route('GET', '/v1/signing-keys', null, async () => ({ keys: [{ key_id: signer().keyId, alg: 'Ed25519', public_key_pem: signer().publicKeyPem }] }), { public: true });
   r.route('GET', '/v1/brand', null, async () => ({ name: brand.name, product_name: brand.productName, tagline: brand.tagline }), { public: true });

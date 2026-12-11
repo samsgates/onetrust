@@ -27,6 +27,10 @@ app.kubernetes.io/component: {{ .component }}
 - { name: CLICKHOUSE_DATABASE, value: {{ .Values.clickhouse.database | quote }} }
 - { name: GATEWAY_INTERNAL_URL, value: "http://{{ .Release.Name }}-gateway:{{ .Values.components.gateway.internalPort }}" }
 - { name: INTELLIGENCE_URL, value: "http://{{ .Release.Name }}-intelligence:{{ .Values.components.intelligence.port }}" }
+{{- if .Values.ingress.enabled }}
+- { name: GATEWAY_PUBLIC_URL, value: "https://{{ .Values.ingress.hosts.gateway }}" }
+- { name: OTLP_PUBLIC_URL, value: "https://{{ .Values.ingress.hosts.ingest }}" }
+{{- end }}
 - { name: OPENFGA_API_URL, value: {{ .Values.openfga.apiUrl | quote }} }
 - { name: OPENFGA_STORE_ID, value: {{ .Values.openfga.storeId | quote }} }
 - { name: OPENFGA_MODEL_ID, value: {{ .Values.openfga.modelId | quote }} }

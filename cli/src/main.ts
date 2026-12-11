@@ -4,6 +4,7 @@ import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Api, loadConfig, saveConfig } from './client.js';
 import { parseManifest } from './manifest.js';
+import { connect, writeSecretFile } from './connect.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const brandFile = join(here, 'brand.json');
@@ -15,6 +16,11 @@ const HELP = `${brand.cliName}: command line for ${brand.name}
   agents list [--q text]                     List agents
   agents get <id>                            Show one agent as JSON
   agents apply -f agent.yaml                 Register an agent from a manifest (${brand.manifestApiVersion})
+  agents connect <id|slug> | -f agent.yaml   One step: register if needed, issue a gateway key, write the
+      [--out .env] [--format env|json|k8s]     agent's environment (base URLs, key, OTLP exporter), and
+      [--mode env|sidecar] [--check]           check the gateway accepts the key. --mode sidecar keeps the
+      [--gateway-url URL] [--otlp-url URL]     key out of the agent container (transparent sidecar).
+      [--secret-name n] [--namespace ns] [--wait 30]
   agents import -f agents.csv [--mode upsert]  Bulk import
   agents pause <id> --reason "..."           Kill switch: pause and revoke keys
   policies list
@@ -55,7 +61,7 @@ async function policyByKey(api: Api, key: string) {
   return p;
 }
 
-export async function run(argv: string[], api?: Api): Promise<number> {
+export async function run(argv: string[], api?: Api, fetchImpl: typeof fetch = fetch): Promise<number> {
   const { pos, opt } = args(argv);
   const [group, cmd, arg] = pos;
   const out = (v: unknown) => console.log(JSON.stringify(v, null, 2));
@@ -80,6 +86,30 @@ export async function run(argv: string[], api?: Api): Promise<number> {
       const r = await a.post('/v1/agents', body);
       console.log(`Registered ${r.name} (${r.agent_id}), state ${r.lifecycle_state}`);
       return 0;
+    }
+    case 'agents connect': {
+      const manifest = typeof opt.f === 'string' ? parseManifest(readFileSync(opt.f, 'utf8'), brand.manifestApiVersion) : undefined;
+      const format = String(opt.format ?? 'env');
+      const mode = String(opt.mode ?? 'env');
+      if (!['env', 'json', 'k8s'].includes(format)) throw new Error('--format must be env, json or k8s');
+      if (!['env', 'sidecar'].includes(mode)) throw new Error('--mode must be env or sidecar');
+      const r = await connect(a, {
+        agent: arg, manifest, format: format as any, mode: mode as any,
+        gatewayUrl: typeof opt['gateway-url'] === 'string' ? opt['gateway-url'] : undefined,
+        otlpUrl: typeof opt['otlp-url'] === 'string' ? opt['otlp-url'] : undefined,
+        secretName: typeof opt['secret-name'] === 'string' ? opt['secret-name'] : undefined,
+        namespace: typeof opt.namespace === 'string' ? opt.namespace : undefined,
+        check: !!opt.check, waitSeconds: opt.wait ? Number(opt.wait) : undefined
+      }, fetchImpl, brand.slug);
+      if (typeof opt.out === 'string') {
+        writeSecretFile(opt.out, r.output);
+        console.error(`Connected ${r.agent.name} (${r.agent.slug}, ${r.agent.lifecycle_state}). Key ${r.keyPrefix} written to ${opt.out}; expires ${r.expiresAt ?? 'in 90 days'}.`);
+      } else {
+        process.stdout.write(r.output);
+        console.error(`Connected ${r.agent.name} (${r.agent.slug}). The output holds the agent key ${r.keyPrefix}; it is not shown again.`);
+      }
+      if (r.check) console.error(r.check.ok ? `Check: ${r.check.detail}` : `Check failed: ${r.check.detail}`);
+      return r.check && !r.check.ok ? 3 : 0;
     }
     case 'agents import': {
       const f = need(opt.f, '-f file');
