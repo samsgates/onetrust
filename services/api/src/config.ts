@@ -48,6 +48,9 @@ const schema = z.object({
   // Collaborators
   GATEWAY_INTERNAL_URL: z.string().default('http://gateway:8081'),
   INTELLIGENCE_URL: z.string().default('http://intelligence:8090'),
+  // Public endpoints agents connect to (returned by /v1/connect-info for `agents connect`).
+  GATEWAY_PUBLIC_URL: z.string().optional(),
+  OTLP_PUBLIC_URL: z.string().optional(),
   OPENFGA_API_URL: z.string().optional(),
   OPENFGA_STORE_ID: z.string().optional(),
   OPENFGA_MODEL_ID: z.string().optional(),

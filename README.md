@@ -17,8 +17,9 @@ custom code and model APIs.
 | `services/ingest` | OpenTelemetry receiver (OTLP gRPC and HTTP), GenAI semantic convention mapping, agent attribution, run assembly, sampling, redaction | Go 1.26, ClickHouse |
 | `services/intelligence` | Duplicate detection, cost and value forecasts, anomaly detection, KPI suggestion | Python 3.13, FastAPI, scikit-learn |
 | `services/web` | Web console: all 17 screens from the UI design, light and dark | React 19, Vite 8 |
-| `sdk/python`, `sdk/typescript` | Agent SDKs: decisions, approvals, tool guards, outcome events, OpenTelemetry helpers | |
-| `cli` | `onetrust-cli`: agent manifests, policy push and activate, events, cost import, audit verify | Node 22 |
+| `services/sidecar` | Transparent sidecar: routes an agent's provider and MCP calls through the gateway with no code change | Go 1.26 |
+| `sdk/python`, `sdk/typescript`, `sdk/java`, `sdk/dotnet` | Agent SDKs: decisions, approvals, tool guards, outcome events, OpenTelemetry helpers | Python, TypeScript, Java 17, .NET 8 |
+| `cli` | `onetrust-cli`: agent manifests, one-step `agents connect`, policy push and activate, events, cost import, audit verify | Node 22 |
 | `policies/reference` | Reference Rego policies with tests (ITSM high-impact approval, cost cap, PII redaction) | Rego v1 |
 | `deploy/` | ClickHouse schema, OpenFGA model, Postgres init, Helm chart | |
 | `docs/` | Architecture, deployment, operations, and the **implementation status** | |

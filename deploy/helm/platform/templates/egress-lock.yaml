@@ -1,0 +1,131 @@
+{{- /*
+Egress lock: only the gateway may reach model providers.
+
+1. Platform pods other than the gateway and the API/worker get an egress policy that allows
+   DNS, the release's own pods and the private ranges in egressLock.privateCidrs (managed
+   Postgres, ClickHouse, OpenFGA), and nothing on the public internet.
+2. The gateway may reach egressLock.gateway.providerCidrs on 443 (default: the internet) plus
+   the private ranges. With Cilium, egressLock.cilium.enabled narrows this to provider FQDNs.
+3. Every namespace in egressLock.agentNamespaces gets a policy for all its pods: DNS, the
+   gateway, ingest and egressLock.agentAllowedCidrs only. Direct calls from agents to
+   api.openai.com, api.anthropic.com, Bedrock or Vertex are dropped.
+
+Kubernetes NetworkPolicy works on IPs. Pair it with a firewall or provider-side IP allowlist
+that admits only the gateway's NAT egress addresses (docs/DEPLOYMENT.md, "Egress lock").
+*/ -}}
+{{- if and .Values.networkPolicy.enabled .Values.networkPolicy.egressLock.enabled }}
+{{- $lock := .Values.networkPolicy.egressLock }}
+{{- $rel := .Release.Name }}
+{{- range $name := list "ingest" "intelligence" "web" }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $rel }}-{{ $name }}-egress
+  labels: {{- include "platform.labels" $ | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels: {{- include "platform.selector" (dict "root" $ "component" $name) | nindent 6 }}
+  policyTypes: [Egress]
+  egress:
+    - ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+    - to:
+        - podSelector:
+            matchLabels: { app.kubernetes.io/instance: {{ $rel }} }
+    {{- with $lock.privateCidrs }}
+    - to:
+        {{- range . }}
+        - ipBlock: { cidr: {{ . | quote }} }
+        {{- end }}
+    {{- end }}
+{{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $rel }}-gateway-egress
+  labels: {{- include "platform.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels: {{- include "platform.selector" (dict "root" . "component" "gateway") | nindent 6 }}
+  policyTypes: [Egress]
+  egress:
+    - ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+    - to:
+        - podSelector:
+            matchLabels: { app.kubernetes.io/instance: {{ $rel }} }
+    {{- with $lock.privateCidrs }}
+    - to:
+        {{- range . }}
+        - ipBlock: { cidr: {{ . | quote }} }
+        {{- end }}
+    {{- end }}
+    - to:
+        {{- range $lock.gateway.providerCidrs }}
+        - ipBlock: { cidr: {{ . | quote }} }
+        {{- end }}
+      ports:
+        {{- range $lock.gateway.ports }}
+        - { port: {{ . }}, protocol: TCP }
+        {{- end }}
+{{- range $ns := $lock.agentNamespaces }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $rel }}-agent-egress-lock
+  namespace: {{ $ns }}
+  labels: {{- include "platform.labels" $ | nindent 4 }}
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: {{ $.Release.Namespace }} }
+          podSelector:
+            matchLabels: {{- include "platform.selector" (dict "root" $ "component" "gateway") | nindent 14 }}
+      ports: [{ port: {{ $.Values.components.gateway.port }}, protocol: TCP }]
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: {{ $.Release.Namespace }} }
+          podSelector:
+            matchLabels: {{- include "platform.selector" (dict "root" $ "component" "ingest") | nindent 14 }}
+      ports: [{ port: {{ $.Values.components.ingest.grpcPort }}, protocol: TCP }, { port: {{ $.Values.components.ingest.httpPort }}, protocol: TCP }]
+    {{- with $lock.agentAllowedCidrs }}
+    - to:
+        {{- range . }}
+        - ipBlock: { cidr: {{ . | quote }} }
+        {{- end }}
+    {{- end }}
+{{- end }}
+{{- if $lock.cilium.enabled }}
+---
+# Cilium: the gateway may reach only the provider and tool hosts by name (L7-aware DNS).
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: {{ $rel }}-gateway-provider-fqdns
+  labels: {{- include "platform.labels" . | nindent 4 }}
+spec:
+  endpointSelector:
+    matchLabels: {{- include "platform.selector" (dict "root" . "component" "gateway") | nindent 6 }}
+  egress:
+    - toEndpoints:
+        - matchLabels: { k8s:io.kubernetes.pod.namespace: kube-system, k8s-app: kube-dns }
+      toPorts:
+        - ports: [{ port: "53", protocol: ANY }]
+          rules: { dns: [{ matchPattern: "*" }] }
+    - toFQDNs:
+        {{- range $lock.cilium.providerFqdns }}
+        {{- if contains "*" . }}
+        - matchPattern: {{ . | quote }}
+        {{- else }}
+        - matchName: {{ . | quote }}
+        {{- end }}
+        {{- end }}
+      toPorts:
+        - ports: [{ port: "443", protocol: TCP }]
+{{- end }}
+{{- end }}

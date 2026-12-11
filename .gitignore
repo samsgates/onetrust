@@ -7,3 +7,6 @@ __pycache__/
 .venv/
 .pytest_cache/
 coverage/
+target/
+sdk/dotnet/**/bin/
+sdk/dotnet/**/obj/

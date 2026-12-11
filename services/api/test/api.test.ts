@@ -8,6 +8,7 @@ import { dispatchOutbox } from '../src/worker/webhooks.js';
 import { HANDLERS } from '../src/worker/handlers.js';
 import { Signer } from '../src/lib/crypto.js';
 import { canonicalJson } from '../src/lib/canonical.js';
+import { buildBundle } from '../src/domain/governance/bundles.js';
 
 let app: FastifyInstance;
 let A: Awaited<ReturnType<typeof makeTenant>>;
@@ -115,6 +116,27 @@ describe('platform API', () => {
     expect(canonicalJson(manifest)).toBe(b.payload);
     const bad = await app.inject({ url: '/internal/bundle', headers: { authorization: 'Bearer wrong', 'x-tenant-id': A.tenantId } });
     expect(bad.statusCode).toBe(401);
+  });
+
+  it('carries the provider passthrough setting in the bundle, off by default', async () => {
+    const fetchManifest = async () => JSON.parse((await app.inject({ url: '/internal/bundle', headers: { authorization: 'Bearer test-internal-token-0123456789abcdef0123', 'x-tenant-id': A.tenantId } })).json().payload);
+    expect((await fetchManifest()).provider_passthrough).toBe(false);
+    expect((await api.patch('/v1/admin/tenant', { settings: { gateway_provider_passthrough: 'yes' } })).status).toBe(422);
+    expect((await api.patch('/v1/admin/tenant', { settings: { gateway_provider_passthrough: true } })).status).toBe(200);
+    const job = await withTenant(A.tenantId, (db) => db.query(`SELECT count(*)::int AS n FROM job WHERE kind = 'policy.bundle_build' AND status = 'queued'`));
+    expect(job.rows[0].n).toBeGreaterThan(0);
+    await withTenant(A.tenantId, (db) => buildBundle(db, A.tenantId));
+    expect((await fetchManifest()).provider_passthrough).toBe(true);
+    await api.patch('/v1/admin/tenant', { settings: { gateway_provider_passthrough: false } });
+    await withTenant(A.tenantId, (db) => buildBundle(db, A.tenantId));
+    expect((await fetchManifest()).provider_passthrough).toBe(false);
+  });
+
+  it('tells agents where to connect', async () => {
+    const r = await api.get('/v1/connect-info');
+    expect(r.status).toBe(200);
+    expect(r.body).toMatchObject({ brand_slug: expect.any(String), agent_id_attribute: expect.stringMatching(/\.agent\.id$/) });
+    expect((await app.inject({ url: '/v1/connect-info' })).statusCode).toBe(401);
   });
 
   it('uses the kill switch with typed confirmation and opens an incident', async () => {

@@ -24,6 +24,8 @@ x-api-env: &api-env
   CLICKHOUSE_DATABASE: telemetry
   GATEWAY_INTERNAL_URL: http://gateway:8081
   INTELLIGENCE_URL: http://intelligence:8090
+  GATEWAY_PUBLIC_URL: ${GATEWAY_PUBLIC_URL:-}
+  OTLP_PUBLIC_URL: ${OTLP_PUBLIC_URL:-}
   OPENFGA_API_URL: ${OPENFGA_API_URL:-}
   OPENFGA_STORE_ID: ${OPENFGA_STORE_ID:-}
   OPENFGA_MODEL_ID: ${OPENFGA_MODEL_ID:-}
@@ -140,6 +142,13 @@ services:
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       MCP_SERVERS: ${MCP_SERVERS:-}
+      GATEWAY_UPSTREAMS_JSON: ${GATEWAY_UPSTREAMS_JSON:-}
+      PROVIDER_PASSTHROUGH: ${PROVIDER_PASSTHROUGH:-false}
+      OPENFGA_REQUIRED: ${OPENFGA_REQUIRED:-false}
+      STREAM_OUTPUT_CHECK: ${STREAM_OUTPUT_CHECK:-window}
+      VAULT_ADDR: ${VAULT_ADDR:-}
+      VAULT_TOKEN: ${VAULT_TOKEN:-}
+      VAULT_PROVIDER_PATH: ${VAULT_PROVIDER_PATH:-agent-gateway/providers}
       LOG_LEVEL: ${LOG_LEVEL:-info}
     secrets: [internal_service_token, signing_public_key.pem, clickhouse_password]
     ports: ["${GATEWAY_PORT:-8443}:8443"]

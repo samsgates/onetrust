@@ -1,0 +1,62 @@
+# Transparent sidecar: route an existing agent through the governed gateway with no code change.
+#
+# - The agent container holds no keys at all: its ak_ key is mounted only into the sidecar.
+# - The init container redirects the pod's outbound :443 to the sidecar (uid 1337 is exempt),
+#   so even code that ignores HTTPS_PROXY is covered. Drop the init container to use only
+#   the proxy variables (no NET_ADMIN needed).
+# - The sidecar writes its per-pod CA to /sidecar/ca.pem; the variables below make Python,
+#   Node, curl/OpenSSL and Go trust it. For the JVM or .NET, import it into the trust store
+#   at start-up, or use the base URL mode (OPENAI_BASE_URL=http://127.0.0.1:15000/v1) instead.
+#
+# Create the key secret with:  onetrust-cli agents connect <agent> --k8s-secret agent-key | kubectl apply -f -
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: my-agent
+  namespace: agents           # add this namespace to networkPolicy.egressLock.agentNamespaces
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: my-agent } }
+  template:
+    metadata:
+      labels: { app: my-agent }
+    spec:
+      initContainers:
+        - name: redirect-443
+          image: registry.example.com/platform/platform-sidecar-init:1.0.0   # any image with iptables
+          command: ["sh", "-c", "iptables -t nat -A OUTPUT -p tcp --dport 443 -m owner ! --uid-owner 1337 -j REDIRECT --to-ports 15002"]
+          securityContext: { capabilities: { add: ["NET_ADMIN"], drop: ["ALL"] }, runAsUser: 0, runAsNonRoot: false }
+        - name: gateway-sidecar
+          image: registry.example.com/platform/platform-sidecar:1.0.0
+          restartPolicy: Always        # native sidecar (Kubernetes 1.29+): starts before the agent
+          env:
+            - { name: CT_GATEWAY_URL, value: "https://gateway.agents.example.com" }
+            - { name: CT_AGENT_KEY_FILE, value: /keys/agent-key }
+            - { name: SIDECAR_TRANSPARENT_ADDR, value: "127.0.0.1:15002" }
+            - { name: SIDECAR_CA_OUT, value: /sidecar/ca.pem }
+            - { name: SIDECAR_STRICT, value: "false" }
+          volumeMounts:
+            - { name: agent-key, mountPath: /keys, readOnly: true }
+            - { name: sidecar, mountPath: /sidecar }
+          readinessProbe: { httpGet: { path: /__sidecar/healthz, port: 15000, host: 127.0.0.1 } }
+          securityContext: { runAsUser: 1337, runAsNonRoot: true, readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"] } }
+      containers:
+        - name: agent
+          image: registry.example.com/my-agent:latest
+          env:
+            - { name: HTTPS_PROXY, value: "http://127.0.0.1:15001" }
+            - { name: NO_PROXY, value: "localhost,127.0.0.1,.svc,.cluster.local" }
+            - { name: SSL_CERT_FILE, value: /sidecar/ca-bundle.pem }
+            - { name: REQUESTS_CA_BUNDLE, value: /sidecar/ca-bundle.pem }
+            - { name: NODE_EXTRA_CA_CERTS, value: /sidecar/ca.pem }
+            # Provider SDKs refuse to start without a key; any placeholder works, the sidecar strips it.
+            - { name: OPENAI_API_KEY, value: "sk-placeholder-sidecar" }
+            - { name: ANTHROPIC_API_KEY, value: "sk-placeholder-sidecar" }
+          command: ["sh", "-c", "cat /etc/ssl/certs/ca-certificates.crt /sidecar/ca.pem > /sidecar/ca-bundle.pem && exec /app/start"]
+          volumeMounts:
+            - { name: sidecar, mountPath: /sidecar }
+      volumes:
+        - name: agent-key
+          secret: { secretName: my-agent-gateway-key }
+        - name: sidecar
+          emptyDir: { medium: Memory, sizeLimit: 1Mi }

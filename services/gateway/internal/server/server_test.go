@@ -91,7 +91,11 @@ type fixture struct {
 	store    *bundle.Store
 	upstream *httptest.Server
 	lastBody []byte
-	mu       sync.Mutex
+	lastHdr  http.Header
+	lastPath string
+	// handle, when set, answers upstream calls instead of the default fake provider.
+	handle func(w http.ResponseWriter, r *http.Request, body []byte)
+	mu     sync.Mutex
 }
 
 func setup(t *testing.T, costMTD float64) *fixture {
@@ -102,8 +106,13 @@ func setup(t *testing.T, costMTD float64) *fixture {
 	fx.upstream = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		fx.mu.Lock()
-		fx.lastBody = b
+		fx.lastBody, fx.lastHdr, fx.lastPath = b, r.Header.Clone(), r.URL.Path
+		h := fx.handle
 		fx.mu.Unlock()
+		if h != nil {
+			h(w, r, b)
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, "/mcp") {
 			var m map[string]any
 			_ = json.Unmarshal(b, &m)
@@ -139,12 +148,22 @@ func setup(t *testing.T, costMTD float64) *fixture {
 	}
 	fx.store.Put(tn)
 	cfg := &config.Config{InternalToken: strings.Repeat("t", 40), MaxBodyBytes: 1 << 20, UpstreamTimeout: 10 * time.Second,
-		Upstreams:  map[string]config.Upstream{"openai": {Name: "openai", Style: "openai", BaseURL: fx.upstream.URL}},
-		MCPServers: map[string]string{"servicenow": fx.upstream.URL + "/mcp"}}
+		Upstreams: map[string]config.Upstream{
+			"openai":    {Name: "openai", Style: "openai", BaseURL: fx.upstream.URL, APIKeyEnv: "TEST_OPENAI_KEY", AuthHeader: "authorization"},
+			"anthropic": {Name: "anthropic", Style: "anthropic", BaseURL: fx.upstream.URL, APIKeyEnv: "TEST_ANTHROPIC_KEY", AuthHeader: "x-api-key"},
+			"nokey":     {Name: "nokey", Style: "openai", BaseURL: fx.upstream.URL, AuthHeader: "authorization"},
+			"bedrock":   {Name: "bedrock", Style: "bedrock", BaseURL: fx.upstream.URL, Region: "eu-west-1"},
+			"vertex":    {Name: "vertex", Style: "vertex", BaseURL: fx.upstream.URL},
+		},
+		MCPServers: map[string]string{"servicenow": fx.upstream.URL + "/mcp"}, MCPAuthEnv: map[string]string{"servicenow": "MCP_AUTH_SERVICENOW"},
+		StreamOutputCheck: "window", StreamWindowChars: 64}
 	eng := NewEngine(fx.store, fga.New("", "", "", "", time.Minute), nil, ctl, log, true)
 	// Fix the clock to a Wednesday at 10:00 UTC so the business-hours rule is deterministic.
 	eng.Now = func() time.Time { return time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC) }
 	fx.srv = New(cfg, eng, fx.store, fga.New("", "", "", "", time.Minute), log)
+	testEnv := map[string]string{"TEST_OPENAI_KEY": "sk-gateway-openai", "TEST_ANTHROPIC_KEY": "sk-gateway-anthropic",
+		"MCP_AUTH_SERVICENOW": "sn-token"}
+	fx.srv.Creds.Getenv = func(k string) string { return testEnv[k] }
 	fx.public, fx.internal = fx.srv.Public(), fx.srv.Internal()
 	return fx
 }

@@ -3,15 +3,20 @@ package server
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
-	"os"
+	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"platform/gateway/internal/bundle"
 	"platform/gateway/internal/config"
+	"platform/gateway/internal/creds"
 	"platform/gateway/internal/detect"
 )
 
@@ -93,16 +98,32 @@ func decodeJSON(b []byte) (any, error) {
 }
 
 func providerError(style string, code int, msg, decisionID string) (int, map[string]any) {
+	switch style {
+	case "bedrock":
+		return code, map[string]any{"message": msg, "decision_id": decisionID}
+	case "vertex":
+		status := "PERMISSION_DENIED"
+		if code == 429 {
+			status = "RESOURCE_EXHAUSTED"
+		} else if code >= 500 {
+			status = "UNAVAILABLE"
+		}
+		return code, map[string]any{"error": map[string]any{"code": code, "message": msg, "status": status}, "decision_id": decisionID}
+	}
 	if style == "anthropic" {
 		t := "permission_error"
 		if code == 429 {
 			t = "rate_limit_error"
+		} else if code >= 500 {
+			t = "api_error"
 		}
 		return code, map[string]any{"type": "error", "error": map[string]any{"type": t, "message": msg}, "decision_id": decisionID}
 	}
 	t := "guardrail_denied"
 	if code == 429 {
 		t = "guardrail_throttled"
+	} else if code >= 500 {
+		t = "gateway_error"
 	}
 	return code, map[string]any{"error": map[string]any{"message": msg, "type": t, "code": t, "decision_id": decisionID}}
 }
@@ -149,20 +170,36 @@ func (s *Server) upstreamFor(r *http.Request, def string) (config.Upstream, bool
 	return u, ok
 }
 
-var forwardHeaders = []string{"content-type", "accept", "anthropic-version", "anthropic-beta", "openai-organization", "openai-project", "openai-beta", "user-agent", "traceparent", "tracestate", "idempotency-key"}
+var forwardHeaders = []string{"content-type", "accept", "anthropic-version", "anthropic-beta", "openai-organization", "openai-project", "openai-beta", "user-agent", "traceparent", "tracestate", "idempotency-key",
+	"x-amzn-bedrock-guardrailidentifier", "x-amzn-bedrock-guardrailversion", "x-amzn-bedrock-trace", "x-goog-user-project"}
 
-func (s *Server) setUpstreamAuth(out *http.Request, in *http.Request, u config.Upstream) {
-	key := ""
-	if u.APIKeyEnv != "" {
-		key = os.Getenv(u.APIKeyEnv)
-	}
-	if key == "" {
-		// No gateway-held credential: forward the caller's provider credential.
-		pa := in.Header.Get("x-provider-authorization")
-		if pa == "" {
-			return
+// authorize sets the upstream credential on out. Agents never supply it: it comes from Vault
+// or the gateway's environment, and the caller's x-provider-authorization header is used only
+// when passthrough is enabled for both the gateway and the tenant.
+func (s *Server) authorize(ctx context.Context, out *http.Request, in *http.Request, body []byte, t *bundle.Tenant, u config.Upstream) (creds.Source, error) {
+	key, src, err := s.Creds.Resolve(ctx, creds.Request{TenantSlug: t.Manifest.TenantSlug, Name: u.Name, EnvVar: u.APIKeyEnv,
+		CallerCredential: in.Header.Get("x-provider-authorization"), TenantAllowsPassthrough: t.Manifest.ProviderPassthrough})
+	if err != nil {
+		if errors.Is(err, creds.ErrNoCredential) && u.NoAuth {
+			return creds.SourceNone, nil
 		}
-		key = strings.TrimPrefix(pa, "Bearer ")
+		return src, err
+	}
+	switch u.Style {
+	case "bedrock":
+		if c, ok := creds.ParseAWS(key); ok {
+			creds.SignV4(out, body, c, u.Region, "bedrock", time.Now())
+			return src, nil
+		}
+		out.Header.Set("authorization", "Bearer "+key) // Bedrock API key
+		return src, nil
+	case "vertex":
+		tok, err := s.Google.AccessToken(ctx, key)
+		if err != nil {
+			return src, err
+		}
+		out.Header.Set("authorization", "Bearer "+tok)
+		return src, nil
 	}
 	switch strings.ToLower(u.AuthHeader) {
 	case "api-key":
@@ -171,6 +208,47 @@ func (s *Server) setUpstreamAuth(out *http.Request, in *http.Request, u config.U
 		out.Header.Set("x-api-key", key)
 	default:
 		out.Header.Set("authorization", "Bearer "+key)
+	}
+	return src, nil
+}
+
+var errNoUpstreamCredential = errors.New("credential")
+
+// sendUpstream builds, authorizes and sends the upstream request. A 401 or 403 from the
+// provider with a stored credential drops the cached value and retries once, which is how a
+// key rotated in Vault takes effect.
+func (s *Server) sendUpstream(r *http.Request, t *bundle.Tenant, u config.Upstream, target string, body []byte, headers []string) (*http.Response, error) {
+	for attempt := 0; ; attempt++ {
+		ureq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, target, bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		for _, h := range headers {
+			if v := r.Header.Get(h); v != "" {
+				ureq.Header.Set(h, v)
+			}
+		}
+		if ureq.Header.Get("content-type") == "" {
+			ureq.Header.Set("content-type", "application/json")
+		}
+		src, err := s.authorize(r.Context(), ureq, r, body, t, u)
+		if err != nil {
+			s.Log.Warn("no upstream credential", "tenant", t.Manifest.TenantSlug, "upstream", u.Name, "error", err)
+			s.credentials.WithLabelValues(u.Name, "missing").Inc()
+			return nil, fmt.Errorf("%w: %v", errNoUpstreamCredential, err)
+		}
+		s.credentials.WithLabelValues(u.Name, string(src)).Inc()
+		res, err := s.Upstream.Do(ureq)
+		if err != nil {
+			return nil, err
+		}
+		if (res.StatusCode == 401 || res.StatusCode == 403) && attempt == 0 && (src == creds.SourceVault || src == creds.SourceEnv) {
+			_ = res.Body.Close()
+			s.Creds.Invalidate(t.Manifest.TenantSlug, u.Name)
+			s.Google.Forget()
+			continue
+		}
+		return res, nil
 	}
 }
 
@@ -181,7 +259,15 @@ func usageOf(v any) (in, out int64) {
 	}
 	u, ok := m["usage"].(map[string]any)
 	if !ok {
-		return
+		u, ok = m["usageMetadata"].(map[string]any) // Gemini
+		if !ok {
+			if mt, ok2 := m["metadata"].(map[string]any); ok2 { // Bedrock converse-stream metadata event
+				u, ok = mt["usage"].(map[string]any)
+			}
+			if !ok {
+				return
+			}
+		}
 	}
 	num := func(k string) int64 {
 		if n, ok := u[k].(json.Number); ok {
@@ -193,8 +279,8 @@ func usageOf(v any) (in, out int64) {
 		}
 		return 0
 	}
-	in = num("prompt_tokens") + num("input_tokens")
-	out = num("completion_tokens") + num("output_tokens")
+	in = num("prompt_tokens") + num("input_tokens") + num("inputTokens") + num("promptTokenCount")
+	out = num("completion_tokens") + num("output_tokens") + num("outputTokens") + num("candidatesTokenCount")
 	return
 }
 
@@ -209,6 +295,18 @@ func (s *Server) accrue(t *bundle.Tenant, a *bundle.Agent, model string, in, out
 	s.Store.Accrue(a.AgentID, float64(in)/1000*p.InputPer1K+float64(out)/1000*p.OutputPer1K)
 }
 
+// modelCall is one governed model request in any supported wire format.
+type modelCall struct {
+	up     config.Upstream
+	model  string
+	stream bool
+	body   map[string]any
+	// path builds the upstream path for a (possibly re-routed) model.
+	path func(model string) string
+	// textKeys are the top-level request fields that carry prompt text; nil means the whole body.
+	textKeys []string
+}
+
 // proxyModel handles OpenAI-compatible and Anthropic model calls.
 func (s *Server) proxyModel(def string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -217,19 +315,12 @@ func (s *Server) proxyModel(def string) http.HandlerFunc {
 			return
 		}
 		up, ok := s.upstreamFor(r, def)
-		if !ok {
+		if !ok || (up.Style != "openai" && up.Style != "anthropic") {
 			writeJSON(w, 400, errBody("unknown upstream"))
 			return
 		}
-		raw, err := readAll(r)
-		if err != nil {
-			writeJSON(w, 413, errBody(err.Error()))
-			return
-		}
-		body, err := decodeJSON(raw)
-		m, isObj := body.(map[string]any)
-		if err != nil || !isObj {
-			writeJSON(w, 400, errBody("request body must be a JSON object"))
+		m, ok := s.readObject(w, r)
+		if !ok {
 			return
 		}
 		model, _ := m["model"].(string)
@@ -237,114 +328,249 @@ func (s *Server) proxyModel(def string) http.HandlerFunc {
 			model = dep
 		}
 		stream, _ := m["stream"].(bool)
-		req := DecideRequest{Phase: "model_call", Model: model, Content: collectText(m["messages"]), TraceID: traceID(r), Delegation: delegationFrom(r)}
-		for _, k := range []string{"system", "input", "prompt", "instructions"} {
+		path := r.URL.Path
+		s.governModel(w, r, t, a, modelCall{up: up, model: model, stream: stream, body: m, path: func(string) string { return path },
+			textKeys: []string{"messages", "system", "input", "prompt", "instructions"}})
+	}
+}
+
+// proxyBedrock handles the native Bedrock runtime API: Converse, ConverseStream, InvokeModel
+// and InvokeModelWithResponseStream. The model id is in the path.
+func (s *Server) proxyBedrock(w http.ResponseWriter, r *http.Request) {
+	t, a, ok := s.identify(w, r)
+	if !ok {
+		return
+	}
+	op := r.PathValue("op")
+	switch op {
+	case "converse", "converse-stream", "invoke", "invoke-with-response-stream":
+	default:
+		writeJSON(w, 404, errBody("unsupported Bedrock operation "+op))
+		return
+	}
+	up, ok := s.upstreamFor(r, "bedrock")
+	if !ok || up.Style != "bedrock" {
+		writeJSON(w, 400, errBody("no bedrock upstream is configured (GATEWAY_UPSTREAMS_JSON style bedrock)"))
+		return
+	}
+	m, ok := s.readObject(w, r)
+	if !ok {
+		return
+	}
+	s.governModel(w, r, t, a, modelCall{up: up, model: r.PathValue("model"), stream: strings.Contains(op, "stream"), body: m,
+		path: func(model string) string { return "/model/" + url.PathEscape(model) + "/" + op }})
+}
+
+// proxyVertex handles the native Vertex AI API: generateContent and streamGenerateContent for
+// Gemini, and rawPredict / streamRawPredict for partner models.
+func (s *Server) proxyVertex(w http.ResponseWriter, r *http.Request) {
+	t, a, ok := s.identify(w, r)
+	if !ok {
+		return
+	}
+	model, method, ok := strings.Cut(r.PathValue("rest"), ":")
+	if !ok {
+		writeJSON(w, 404, errBody("expected models/{model}:{method}"))
+		return
+	}
+	switch method {
+	case "generateContent", "streamGenerateContent", "rawPredict", "streamRawPredict", "countTokens":
+	default:
+		writeJSON(w, 404, errBody("unsupported Vertex method "+method))
+		return
+	}
+	up, ok := s.upstreamFor(r, "vertex")
+	if !ok || up.Style != "vertex" {
+		writeJSON(w, 400, errBody("no vertex upstream is configured (GATEWAY_UPSTREAMS_JSON style vertex)"))
+		return
+	}
+	m, ok := s.readObject(w, r)
+	if !ok {
+		return
+	}
+	prefix := "/v1/projects/" + r.PathValue("project") + "/locations/" + r.PathValue("location") + "/publishers/" + r.PathValue("publisher") + "/models/"
+	stream := strings.HasPrefix(method, "stream")
+	if sb, ok := m["stream"].(bool); ok && method == "rawPredict" {
+		stream = sb
+	}
+	s.governModel(w, r, t, a, modelCall{up: up, model: model, stream: stream, body: m,
+		path: func(model string) string { return prefix + url.PathEscape(model) + ":" + method }})
+}
+
+func (s *Server) readObject(w http.ResponseWriter, r *http.Request) (map[string]any, bool) {
+	raw, err := readAll(r)
+	if err != nil {
+		writeJSON(w, 413, errBody(err.Error()))
+		return nil, false
+	}
+	body, err := decodeJSON(raw)
+	m, isObj := body.(map[string]any)
+	if err != nil || !isObj {
+		writeJSON(w, 400, errBody("request body must be a JSON object"))
+		return nil, false
+	}
+	return m, true
+}
+
+func (s *Server) governModel(w http.ResponseWriter, r *http.Request, t *bundle.Tenant, a *bundle.Agent, mc modelCall) {
+	up, m, model := mc.up, mc.body, mc.model
+	req := DecideRequest{Phase: "model_call", Model: model, TraceID: traceID(r), Delegation: delegationFrom(r)}
+	if mc.textKeys == nil {
+		req.Content = collectText(m)
+	} else {
+		for _, k := range mc.textKeys {
 			req.Content = append(req.Content, collectText(map[string]any{k: m[k]})...)
 		}
-		o := s.Engine.Decide(r.Context(), t, a, req)
-		s.observe(o, "model_call")
-		w.Header().Set("x-guardrail-decision-id", o.DecisionID)
-		block := func(code int, msg string) {
-			c, b := providerError(up.Style, code, msg, o.DecisionID)
-			w.Header().Set("x-guardrail-decision", o.Decision)
-			writeJSON(w, c, b)
-		}
-		if !s.gate(w, r, t, a, &o, req, block) {
-			return
-		}
-		if o.TargetModel != "" && o.TargetModel != model {
-			m["model"] = o.TargetModel
-			model = o.TargetModel
-			w.Header().Set("x-guardrail-routed-model", o.TargetModel)
-		}
-		if len(o.RedactEntities) > 0 {
-			for _, k := range []string{"messages", "system", "input", "prompt", "instructions"} {
-				if v, ok := m[k]; ok {
-					m[k] = walkText(v, k, func(s string) string { return detect.Redact(s, o.RedactEntities) })
-				}
-			}
-		}
+	}
+	o := s.Engine.Decide(r.Context(), t, a, req)
+	s.observe(o, "model_call")
+	w.Header().Set("x-guardrail-decision-id", o.DecisionID)
+	block := func(code int, msg string) {
+		c, b := providerError(up.Style, code, msg, o.DecisionID)
 		w.Header().Set("x-guardrail-decision", o.Decision)
-		fwd, _ := json.Marshal(m)
-		ureq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, up.BaseURL+r.URL.Path+query(r), bytes.NewReader(fwd))
-		if err != nil {
-			writeJSON(w, 500, errBody("could not build upstream request"))
-			return
+		if up.Style == "bedrock" {
+			w.Header().Set("x-amzn-errortype", map[bool]string{true: "ThrottlingException", false: "AccessDeniedException"}[code == 429])
 		}
-		for _, h := range forwardHeaders {
-			if v := r.Header.Get(h); v != "" {
-				ureq.Header.Set(h, v)
+		writeJSON(w, c, b)
+	}
+	if !s.gate(w, r, t, a, &o, req, block) {
+		return
+	}
+	if o.TargetModel != "" && o.TargetModel != model {
+		if _, inBody := m["model"]; inBody || mc.textKeys != nil {
+			m["model"] = o.TargetModel
+		}
+		model = o.TargetModel
+		w.Header().Set("x-guardrail-routed-model", o.TargetModel)
+	}
+	if len(o.RedactEntities) > 0 {
+		redact := func(s string) string { return detect.Redact(s, o.RedactEntities) }
+		if mc.textKeys == nil {
+			walkText(m, "", redact)
+		} else {
+			for _, k := range mc.textKeys {
+				if v, ok := m[k]; ok {
+					m[k] = walkText(v, k, redact)
+				}
 			}
 		}
-		ureq.Header.Set("content-type", "application/json")
-		s.setUpstreamAuth(ureq, r, up)
-		res, err := s.Upstream.Do(ureq)
-		if err != nil {
-			s.upstreams.WithLabelValues(up.Name, "error").Inc()
-			c, b := providerError(up.Style, 502, "Upstream provider unreachable", o.DecisionID)
+	}
+	w.Header().Set("x-guardrail-decision", o.Decision)
+	fwd, _ := json.Marshal(m)
+	res, err := s.sendUpstream(r, t, up, up.BaseURL+mc.path(model)+query(r), fwd, forwardHeaders)
+	if err != nil {
+		if errors.Is(err, errNoUpstreamCredential) {
+			c, b := providerError(up.Style, 502, "The gateway holds no provider credential for this upstream, and agents may not supply their own", o.DecisionID)
 			writeJSON(w, c, b)
 			return
 		}
-		defer res.Body.Close()
-		s.upstreams.WithLabelValues(up.Name, strconv.Itoa(res.StatusCode/100)+"xx").Inc()
-		copyResponseHeaders(w, res)
-		if stream && strings.HasPrefix(res.Header.Get("content-type"), "text/event-stream") {
-			// Streams are relayed as they arrive. Usage is read from the final chunk when the
-			// provider includes it; output policies apply to buffered responses only.
-			w.WriteHeader(res.StatusCode)
-			s.relayStream(w, res.Body, func(line []byte) {
-				if bytes.Contains(line, []byte(`"usage"`)) {
-					if v, err := decodeJSON(bytes.TrimPrefix(bytes.TrimSpace(line), []byte("data: "))); err == nil {
-						in, out := usageOf(v)
-						if mm, ok := v.(map[string]any); ok {
-							if msg, ok := mm["message"].(map[string]any); ok { // anthropic message_start
-								i2, o2 := usageOf(msg)
-								in, out = in+i2, out+o2
-							}
-						}
-						s.accrue(t, billTo(t, a, req.Delegation), model, in, out)
-					}
-				}
-			})
-			return
-		}
-		respRaw, err := io.ReadAll(io.LimitReader(res.Body, 64<<20))
-		if err != nil {
-			c, b := providerError(up.Style, 502, "Upstream response could not be read", o.DecisionID)
-			writeJSON(w, c, b)
-			return
-		}
-		if res.StatusCode >= 300 {
-			w.WriteHeader(res.StatusCode)
-			_, _ = w.Write(respRaw)
-			return
-		}
-		resp, err := decodeJSON(respRaw)
-		if err != nil {
-			w.WriteHeader(res.StatusCode)
-			_, _ = w.Write(respRaw)
-			return
-		}
-		in, out := usageOf(resp)
-		s.accrue(t, billTo(t, a, req.Delegation), model, in, out)
-		// Output phase.
-		texts := collectText(resp)
-		oo := s.Engine.Decide(r.Context(), t, a, DecideRequest{Phase: "output", Model: model, Content: texts, TraceID: req.TraceID, Delegation: req.Delegation})
-		s.observe(oo, "output")
-		w.Header().Set("x-guardrail-output-decision", oo.Decision)
-		switch {
-		case oo.Decision == "deny" || oo.Decision == "throttle" || oo.Decision == "require_approval":
-			c, b := providerError(up.Style, 403, "Response blocked by policy: "+reasonText(oo, "denied"), oo.DecisionID)
-			writeJSON(w, c, b)
-			return
-		case len(oo.RedactEntities) > 0:
-			resp = walkText(resp, "", func(s string) string { return detect.Redact(s, oo.RedactEntities) })
-			respRaw, _ = json.Marshal(resp)
-		}
-		w.Header().Del("content-length")
+		s.upstreams.WithLabelValues(up.Name, "error").Inc()
+		c, b := providerError(up.Style, 502, "Upstream provider unreachable", o.DecisionID)
+		writeJSON(w, c, b)
+		return
+	}
+	defer res.Body.Close()
+	s.upstreams.WithLabelValues(up.Name, strconv.Itoa(res.StatusCode/100)+"xx").Inc()
+	copyResponseHeaders(w, res)
+	ct := res.Header.Get("content-type")
+	isSSE := strings.HasPrefix(ct, "text/event-stream")
+	isES := strings.HasPrefix(ct, "application/vnd.amazon.eventstream")
+	if res.StatusCode < 300 && (isSSE || isES) {
+		s.streamModel(w, r, t, a, up, model, req, res, isES)
+		return
+	}
+	respRaw, err := io.ReadAll(io.LimitReader(res.Body, 64<<20))
+	if err != nil {
+		c, b := providerError(up.Style, 502, "Upstream response could not be read", o.DecisionID)
+		writeJSON(w, c, b)
+		return
+	}
+	if res.StatusCode >= 300 {
 		w.WriteHeader(res.StatusCode)
 		_, _ = w.Write(respRaw)
+		return
 	}
+	resp, err := decodeJSON(respRaw)
+	if err != nil {
+		w.WriteHeader(res.StatusCode)
+		_, _ = w.Write(respRaw)
+		return
+	}
+	in, out := usageOf(resp)
+	s.accrue(t, billTo(t, a, req.Delegation), model, in, out)
+	// Output phase.
+	texts := collectText(resp)
+	oo := s.Engine.Decide(r.Context(), t, a, DecideRequest{Phase: "output", Model: model, Content: texts, TraceID: req.TraceID, Delegation: req.Delegation})
+	s.observe(oo, "output")
+	w.Header().Set("x-guardrail-output-decision", oo.Decision)
+	switch {
+	case oo.Decision == "deny" || oo.Decision == "throttle" || oo.Decision == "require_approval":
+		c, b := providerError(up.Style, 403, "Response blocked by policy: "+reasonText(oo, "denied"), oo.DecisionID)
+		writeJSON(w, c, b)
+		return
+	case len(oo.RedactEntities) > 0:
+		resp = walkText(resp, "", func(s string) string { return detect.Redact(s, oo.RedactEntities) })
+		respRaw, _ = json.Marshal(resp)
+	}
+	w.Header().Del("content-length")
+	w.WriteHeader(res.StatusCode)
+	_, _ = w.Write(respRaw)
+}
+
+// streamModel relays a streamed model response with output policies applied per window.
+func (s *Server) streamModel(w http.ResponseWriter, r *http.Request, t *bundle.Tenant, a *bundle.Agent, up config.Upstream, model string, req DecideRequest, res *http.Response, eventStream bool) {
+	w.Header().Del("content-length")
+	w.Header().Set("x-guardrail-output-check", s.Cfg.StreamOutputCheck)
+	w.WriteHeader(res.StatusCode)
+	fl, _ := w.(http.Flusher)
+	flush := func() {
+		if fl != nil {
+			fl.Flush()
+		}
+	}
+	var maxIn, maxOut int64
+	meter := func(obj map[string]any) {
+		if obj == nil {
+			return
+		}
+		in, out := usageOf(obj)
+		if msg, ok := obj["message"].(map[string]any); ok { // Anthropic message_start
+			i2, o2 := usageOf(msg)
+			in, out = in+i2, out+o2
+		}
+		// Providers report usage cumulatively or once; the largest value seen is the total.
+		maxIn, maxOut = max(maxIn, in), max(maxOut, out)
+	}
+	g := &streamGuard{write: func(b []byte) error { _, err := w.Write(b); return err }}
+	switch s.Cfg.StreamOutputCheck {
+	case "off":
+		g.window = -1
+	case "buffer":
+		g.window = 0
+	default:
+		g.window = s.Cfg.StreamWindowChars
+	}
+	g.decide = func(text string) Outcome {
+		if g.window < 0 {
+			return Outcome{Decision: "allow"}
+		}
+		oo := s.Engine.Decide(r.Context(), t, a, DecideRequest{Phase: "output", Model: model, Content: []string{text}, TraceID: req.TraceID, Delegation: req.Delegation})
+		s.observe(oo, "output")
+		return oo
+	}
+	g.onBlock = func(o Outcome) []byte {
+		msg := "Response blocked by policy: " + reasonText(o, "denied")
+		if eventStream {
+			return eventStreamError(msg, o.DecisionID)
+		}
+		return sseError(up.Style, msg, o.DecisionID)
+	}
+	if eventStream {
+		relayEventStream(res.Body, g, flush, func(m *esMessage) { meter(m.obj) })
+	} else {
+		relaySSE(res.Body, g, flush, func(e *sseEvent) { meter(e.obj) })
+	}
+	s.accrue(t, billTo(t, a, req.Delegation), model, maxIn, maxOut)
 }
 
 func query(r *http.Request) string {
@@ -456,21 +682,16 @@ func (s *Server) proxyMCP(w http.ResponseWriter, r *http.Request) {
 	if len(toolOf) > 0 {
 		fwd, _ = json.Marshal(msg)
 	}
-	ureq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, target, bytes.NewReader(fwd))
+	// MCP server credentials come from Vault (mcp-<server>) or MCP_AUTH_<SERVER>; an agent's own
+	// x-provider-authorization is forwarded only when passthrough is allowed. Servers that need
+	// no credential are called without one.
+	mcpUp := config.Upstream{Name: "mcp-" + server, Style: "mcp", APIKeyEnv: s.Cfg.MCPAuthEnv[server], AuthHeader: "authorization", NoAuth: true}
+	res, err := s.sendUpstream(r, t, mcpUp, target, fwd, []string{"content-type", "accept", "mcp-session-id", "mcp-protocol-version", "last-event-id", "traceparent"})
 	if err != nil {
-		writeJSON(w, 500, errBody("could not build upstream request"))
-		return
-	}
-	for _, h := range []string{"content-type", "accept", "mcp-session-id", "mcp-protocol-version", "last-event-id", "traceparent"} {
-		if v := r.Header.Get(h); v != "" {
-			ureq.Header.Set(h, v)
+		if errors.Is(err, errNoUpstreamCredential) {
+			writeJSON(w, 502, rpcError(nil, -32003, "MCP server credential unavailable", ""))
+			return
 		}
-	}
-	if pa := r.Header.Get("x-provider-authorization"); pa != "" {
-		ureq.Header.Set("authorization", pa)
-	}
-	res, err := s.Upstream.Do(ureq)
-	if err != nil {
 		s.upstreams.WithLabelValues("mcp:"+server, "error").Inc()
 		writeJSON(w, 502, rpcError(nil, -32003, "MCP server unreachable", ""))
 		return
@@ -478,10 +699,56 @@ func (s *Server) proxyMCP(w http.ResponseWriter, r *http.Request) {
 	defer res.Body.Close()
 	s.upstreams.WithLabelValues("mcp:"+server, strconv.Itoa(res.StatusCode/100)+"xx").Inc()
 	copyResponseHeaders(w, res)
-	if strings.HasPrefix(res.Header.Get("content-type"), "text/event-stream") || len(toolOf) == 0 {
+	// checkResult applies the output phase to one JSON-RPC response. It reports whether it changed.
+	checkResult := func(rm map[string]any) bool {
+		tool, ok := toolOf[idKey(rm["id"])]
+		if !ok || rm["result"] == nil {
+			return false
+		}
+		var content []string
+		collectAll(rm["result"], &content)
+		oo := s.Engine.Decide(r.Context(), t, a, DecideRequest{Phase: "output", Action: Action{Tool: tool}, Content: content, TraceID: traceID(r), Delegation: delegationFrom(r)})
+		s.observe(oo, "output")
+		switch {
+		case oo.Decision == "deny" || oo.Decision == "throttle" || oo.Decision == "require_approval":
+			delete(rm, "result")
+			rm["error"] = map[string]any{"code": -32001, "message": "Tool result blocked by policy: " + reasonText(oo, "denied"), "data": map[string]any{"decision_id": oo.DecisionID}}
+			return true
+		case len(oo.RedactEntities) > 0:
+			rm["result"] = redactAll(rm["result"], oo.RedactEntities)
+			return true
+		}
+		return false
+	}
+	if len(toolOf) == 0 || (strings.HasPrefix(res.Header.Get("content-type"), "text/event-stream") && s.Cfg.StreamOutputCheck == "off") {
 		w.WriteHeader(res.StatusCode)
 		s.relayStream(w, res.Body, func([]byte) {})
 		return
+	}
+	if strings.HasPrefix(res.Header.Get("content-type"), "text/event-stream") {
+		// Streamable HTTP: each SSE event is a complete JSON-RPC message, checked before release.
+		w.Header().Del("content-length")
+		w.WriteHeader(res.StatusCode)
+		fl, _ := w.(http.Flusher)
+		br := bufio.NewReaderSize(res.Body, 64<<10)
+		for {
+			ev, err := readSSE(br)
+			if ev != nil {
+				ev.parse()
+				if ev.obj != nil && checkResult(ev.obj) {
+					ev.dirty = true
+				}
+				if _, werr := w.Write(ev.Encode()); werr != nil {
+					return
+				}
+				if fl != nil {
+					fl.Flush()
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
 	}
 	respRaw, _ := io.ReadAll(io.LimitReader(res.Body, 64<<20))
 	resp, err := decodeJSON(respRaw)
@@ -503,21 +770,7 @@ func (s *Server) proxyMCP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	for _, rm := range results {
-		tool, ok := toolOf[idKey(rm["id"])]
-		if !ok || rm["result"] == nil {
-			continue
-		}
-		var content []string
-		collectAll(rm["result"], &content)
-		oo := s.Engine.Decide(r.Context(), t, a, DecideRequest{Phase: "output", Action: Action{Tool: tool}, Content: content, TraceID: traceID(r), Delegation: delegationFrom(r)})
-		s.observe(oo, "output")
-		switch {
-		case oo.Decision == "deny" || oo.Decision == "throttle" || oo.Decision == "require_approval":
-			delete(rm, "result")
-			rm["error"] = map[string]any{"code": -32001, "message": "Tool result blocked by policy: " + reasonText(oo, "denied"), "data": map[string]any{"decision_id": oo.DecisionID}}
-		case len(oo.RedactEntities) > 0:
-			rm["result"] = redactAll(rm["result"], oo.RedactEntities)
-		}
+		checkResult(rm)
 	}
 	out, _ := json.Marshal(resp)
 	w.Header().Del("content-length")

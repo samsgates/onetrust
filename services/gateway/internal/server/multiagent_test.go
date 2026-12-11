@@ -62,10 +62,13 @@ func setupTeam(t *testing.T, d bundle.Delegation) *fixture {
 	}
 	fx.store.Put(tn)
 	cfg := &config.Config{InternalToken: strings.Repeat("t", 40), MaxBodyBytes: 1 << 20, UpstreamTimeout: 10 * time.Second,
-		Upstreams: map[string]config.Upstream{"openai": {Name: "openai", Style: "openai", BaseURL: fx.upstream.URL}}}
+		Upstreams:         map[string]config.Upstream{"openai": {Name: "openai", Style: "openai", BaseURL: fx.upstream.URL, APIKeyEnv: "TEST_OPENAI_KEY"}},
+		StreamOutputCheck: "window", StreamWindowChars: 64}
 	eng := NewEngine(fx.store, fga.New("", "", "", "", time.Minute), nil, ctl, log, true)
 	eng.Now = func() time.Time { return time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC) }
 	fx.srv = New(cfg, eng, fx.store, fga.New("", "", "", "", time.Minute), log)
+	// The gateway holds the provider key; agents never send one.
+	fx.srv.Creds.Getenv = func(k string) string { return map[string]string{"TEST_OPENAI_KEY": "sk-gateway-openai"}[k] }
 	fx.public = fx.srv.Public()
 	return fx
 }

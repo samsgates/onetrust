@@ -30,6 +30,10 @@ export const tenantSettingsSchema = z.object({
   trace_link_templates: z.record(z.string(), z.string().url()).optional(),
   gateway_hold_timeout_minutes: z.number().int().min(1).max(1440).optional(),
   bundle_staleness_hours: z.number().int().min(1).max(168).optional(),
+  // Let agents send their own provider key (x-provider-authorization) when the gateway holds none.
+  // Off by default: with it off, agents never hold provider credentials. The gateway must also
+  // allow it (PROVIDER_PASSTHROUGH=true).
+  gateway_provider_passthrough: z.boolean().optional(),
   recertification_days: z.object({ tier1: z.number().int(), tier2: z.number().int(), tier3: z.number().int(), tier4: z.number().int() }).partial().optional(),
   oidc_default_role: z.enum(ROLES).optional()
 }).strict();
@@ -103,6 +107,10 @@ export function adminRoutes(r: Router) {
       const t = await one(db, `UPDATE tenant SET name = coalesce($2, name), reporting_currency = coalesce($3, reporting_currency), kms_key_ref = coalesce($4, kms_key_ref), settings = settings || $5::jsonb WHERE tenant_id = $1
         RETURNING tenant_id, slug, name, reporting_currency, settings`, [ctx.tenantId, b.name ?? null, b.reporting_currency?.toUpperCase() ?? null, b.kms_key_ref ?? null, JSON.stringify(b.settings ?? {})]);
       await ctx.audit(db, { action: 'tenant.settings_changed', subjectType: 'tenant', subjectId: ctx.tenantId, payload: { before: before?.settings, changes: b } });
+      // Gateway-facing settings travel in the signed bundle.
+      if (b.settings && ['bundle_staleness_hours', 'gateway_hold_timeout_minutes', 'gateway_provider_passthrough'].some((k) => k in b.settings!)) {
+        await enqueue(db, ctx.tenantId, 'policy.bundle_build', {}, { dedupeKey: `bundle:${ctx.tenantId}` });
+      }
       return t;
     });
   });

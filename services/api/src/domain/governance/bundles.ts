@@ -38,6 +38,7 @@ export async function buildBundle(db: Db, tenantId: string): Promise<{ revision:
     outcome_ref_attribute: brand.outcomeRefAttribute,
     staleness_limit_seconds: Number(tenant.settings?.bundle_staleness_hours ?? 24) * 3600,
     hold_timeout_seconds: Number(tenant.settings?.gateway_hold_timeout_minutes ?? 15) * 60,
+    provider_passthrough: tenant.settings?.gateway_provider_passthrough === true,
     policies: policies.map((p) => ({ key: p.key, version: p.version, mode: p.mode, fail_mode: p.fail_mode, phases: p.phases, scope: p.scope, rego: p.rego })),
     agents: agents.map((a) => ({
       agent_id: a.agent_id, slug: a.slug, name: a.name, state: a.lifecycle_state, risk_tier: a.risk_tier, autonomy_level: a.autonomy_level,

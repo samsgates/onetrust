@@ -91,6 +91,9 @@ type Engine struct {
 	Log    *slog.Logger
 	Record bool
 	Now    func() time.Time
+	// FGARequired: OpenFGA is the only source of tool permissions. A failed check denies for
+	// every tier instead of falling back to the bundle's declared tool list.
+	FGARequired bool
 
 	relayMu   sync.Mutex
 	lastRelay map[string]time.Time
@@ -209,12 +212,17 @@ func (e *Engine) Decide(ctx context.Context, t *bundle.Tenant, a *bundle.Agent, 
 	}
 	// 3. Relationship check.
 	if req.Phase == "tool_call" && req.Action.Tool != "" {
-		if e.FGA != nil && e.FGA.Configured() {
+		if e.FGARequired && (e.FGA == nil || !e.FGA.Configured()) {
+			enforced = append(enforced, builtin("deny", "fga_unavailable", "Tool access checks require OpenFGA, which is not configured"))
+		} else if e.FGA != nil && e.FGA.Configured() {
 			out.FGAChecked = true
 			ok, err := e.FGA.Check(ctx, "agent:"+a.AgentID, "can_invoke", "tool:"+req.Action.Tool)
 			if err != nil {
-				// Central FGA unavailable: fall back to the signed declaration for lower tiers.
-				if a.RiskTier == 1 && !slices.Contains(a.Tools, req.Action.Tool) {
+				// Central FGA unavailable: fall back to the signed declaration for lower tiers,
+				// unless OpenFGA is required, in which case every tier fails closed.
+				if e.FGARequired {
+					enforced = append(enforced, builtin("deny", "fga_unavailable", "Access check unavailable and OpenFGA is required"))
+				} else if a.RiskTier == 1 && !slices.Contains(a.Tools, req.Action.Tool) {
 					enforced = append(enforced, builtin("deny", "fga_unavailable", "Access check unavailable and the tool is not declared"))
 				} else if !slices.Contains(a.Tools, req.Action.Tool) {
 					enforced = append(enforced, builtin("deny", "tool_not_declared", "The tool is not in the agent's declared tools"))
