@@ -66,5 +66,5 @@ export const PLATFORM_LABELS: Record<string, string> = {
   bedrock: 'AWS Bedrock', vertex: 'Google Vertex AI', databricks: 'Databricks', sap: 'SAP', uipath: 'UiPath', custom: 'Custom code', openai: 'OpenAI', anthropic: 'Anthropic', workday: 'Workday', adobe: 'Adobe'
 };
 export const platformLabel = (p: string | null | undefined) => (p ? PLATFORM_LABELS[p] ?? titleCase(p) : '—');
-export const CATEGORY_LABELS: Record<string, string> = { TASK: 'Task', CONV: 'Assistant', DATA: 'Data', GUARD: 'Guardrail', OBS: 'Observability', ROI: 'Value', GOV: 'Governance', ORCH: 'Orchestrator', CODE: 'Coding', META: 'Meta-agent' };
+export const CATEGORY_LABELS: Record<string, string> = { TASK: 'Task', CONV: 'Assistant', DATA: 'Data', GUARD: 'Guardrail', OBS: 'Observability', ROI: 'Value', GOV: 'Governance', ORCH: 'Orchestrator', CODE: 'Coding', META: 'Meta-agent', AUTO: 'Autonomous', MAS: 'Multi-agent system' };
 export const categoryLabel = (c: string | null | undefined) => (c ? CATEGORY_LABELS[c] ?? titleCase(c) : '—');

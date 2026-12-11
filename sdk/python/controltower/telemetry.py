@@ -12,6 +12,7 @@ from typing import Any, Iterator
 
 _SLUG = os.environ.get("CT_BRAND_SLUG", "onetrust")
 AGENT_ID_ATTR = f"{_SLUG}.agent.id"
+PARENT_AGENT_ATTR = f"{_SLUG}.agent.parent.id"
 OUTCOME_REF_ATTR = os.environ.get("CT_OUTCOME_REF_ATTRIBUTE", f"{_SLUG}.outcome.ref")
 
 
@@ -37,8 +38,13 @@ def set_outcome(ref: str) -> None:
 
 
 @contextmanager
-def agent_run(name: str, agent_id: str, *, outcome_ref: str | None = None, **attrs: Any) -> Iterator[Any]:
-    """Root span for one agent run (``gen_ai.operation.name = invoke_agent``)."""
+def agent_run(name: str, agent_id: str, *, outcome_ref: str | None = None, parent_agent_id: str | None = None, **attrs: Any) -> Iterator[Any]:
+    """Root span for one agent run (``gen_ai.operation.name = invoke_agent``).
+
+    Nest ``agent_run`` (or ``sub_agent_run``) spans for the sub-agents of a multi-agent
+    system: every span below a sub-agent's span is attributed to that sub-agent, so its
+    tokens and cost are reported separately from the orchestrator's.
+    """
     from opentelemetry import trace
     tracer = trace.get_tracer("controltower")
     with tracer.start_as_current_span(f"invoke_agent {name}") as span:
@@ -46,8 +52,23 @@ def agent_run(name: str, agent_id: str, *, outcome_ref: str | None = None, **att
         span.set_attribute("gen_ai.agent.name", name)
         span.set_attribute("gen_ai.agent.id", agent_id)
         span.set_attribute(AGENT_ID_ATTR, agent_id)
+        if parent_agent_id:
+            span.set_attribute(PARENT_AGENT_ATTR, parent_agent_id)
         if outcome_ref:
             span.set_attribute(OUTCOME_REF_ATTR, outcome_ref)
         for k, v in attrs.items():
             span.set_attribute(k, v)
+        yield span
+
+
+@contextmanager
+def sub_agent_run(name: str, agent_id: str, delegation: Any = None, *, parent_agent_id: str | None = None, **attrs: Any) -> Iterator[Any]:
+    """Span for work an orchestrator delegated to a sub-agent.
+
+    ``delegation`` is the ``DelegationContext`` from ``Gateway.delegate()``; its parent agent
+    is recorded on the span, so the call graph links the two agents even when the
+    orchestrator's own span is not exported.
+    """
+    parent = parent_agent_id or (getattr(delegation, "parent_agent", None) if delegation is not None else None)
+    with agent_run(name, agent_id, parent_agent_id=parent, **attrs) as span:
         yield span

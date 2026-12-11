@@ -46,6 +46,8 @@ export interface CostInput {
   method: string;
   confidence: number;
   source_refs: SourceRef[];
+  /** Multi-agent systems: cost of work a sub-agent did for this (orchestrator) agent. */
+  sub_agent_id?: string | null;
 }
 
 export interface EntryDraft {
@@ -59,6 +61,7 @@ export interface EntryDraft {
   method: string;
   confidence: number;
   source_refs: SourceRef[];
+  sub_agent_id?: string | null;
 }
 
 /** Attributable quantity Q for one KPI and its coefficient c. */
@@ -97,10 +100,13 @@ export function benefitEntries(kpis: KpiInput[], conf: ConfidenceTable = DEFAULT
 }
 
 export function costEntries(costs: CostInput[], included: CostComponent[]): EntryDraft[] {
-  const totals = new Map<CostComponent, { units: number; qty: number | null; refs: SourceRef[]; conf: number; method: string; unit: string | null; currency: string; weight: number }>();
+  // One entry per component, and per sub-agent for work delegated by a multi-agent orchestrator.
+  const totals = new Map<string, { component: CostComponent; sub: string | null; units: number; qty: number | null; refs: SourceRef[]; conf: number; method: string; unit: string | null; currency: string; weight: number }>();
   for (const c of costs) {
     if (!included.includes(c.component) || c.amount === 0) continue;
-    const t = totals.get(c.component) ?? { units: 0, qty: null, refs: [], conf: 0, method: c.method, unit: c.unit ?? null, currency: c.currency, weight: 0 };
+    const sub = c.sub_agent_id ?? null;
+    const k = `${c.component}|${sub ?? ''}`;
+    const t = totals.get(k) ?? { component: c.component, sub, units: 0, qty: null, refs: [], conf: 0, method: c.method, unit: c.unit ?? null, currency: c.currency, weight: 0 };
     const u = toUnits(c.amount);
     t.units += u;
     t.qty = c.quantity === null || c.quantity === undefined ? t.qty : (t.qty ?? 0) + c.quantity;
@@ -108,11 +114,11 @@ export function costEntries(costs: CostInput[], included: CostComponent[]): Entr
     t.conf += c.confidence * Math.abs(u);
     t.weight += Math.abs(u);
     if (t.method !== c.method) t.method = 'mixed';
-    totals.set(c.component, t);
+    totals.set(k, t);
   }
-  return [...totals.entries()].filter(([, t]) => t.units !== 0 && t.refs.length).map(([component, t]) => ({
-    entry_type: 'cost', component, kpi_id: null, amount: fromUnits(t.units), currency: t.currency, quantity: t.qty, unit: t.unit,
-    method: t.method, confidence: round2(t.weight ? t.conf / t.weight : 0), source_refs: t.refs
+  return [...totals.values()].filter((t) => t.units !== 0 && t.refs.length).map((t) => ({
+    entry_type: 'cost', component: t.component, kpi_id: null, amount: fromUnits(t.units), currency: t.currency, quantity: t.qty, unit: t.unit,
+    method: t.method, confidence: round2(t.weight ? t.conf / t.weight : 0), source_refs: t.refs, ...(t.sub ? { sub_agent_id: t.sub } : {})
   }));
 }
 
@@ -165,10 +171,10 @@ export interface Reconcile { reverse: string[]; post: EntryDraft[] }
 
 /**
  * Append-only recompute (FR-LED-04): compare desired entries with the active entries for the
- * same (type, component, kpi) and emit reversals plus new entries only where figures changed.
+ * same (type, component, kpi, sub-agent) and emit reversals plus new entries only where figures changed.
  */
-export function reconcileEntries(active: { entry_id: string; entry_type: string; component: string; kpi_id: string | null; amount: number }[], desired: EntryDraft[]): Reconcile {
-  const key = (e: { entry_type: string; component: string; kpi_id: string | null }) => `${e.entry_type}|${e.component}|${e.kpi_id ?? ''}`;
+export function reconcileEntries(active: { entry_id: string; entry_type: string; component: string; kpi_id: string | null; amount: number; sub_agent_id?: string | null }[], desired: EntryDraft[]): Reconcile {
+  const key = (e: { entry_type: string; component: string; kpi_id: string | null; sub_agent_id?: string | null }) => `${e.entry_type}|${e.component}|${e.kpi_id ?? ''}|${e.sub_agent_id ?? ''}`;
   const activeBy = new Map<string, { ids: string[]; units: number }>();
   for (const a of active) {
     const k = key(a);

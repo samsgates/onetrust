@@ -6,6 +6,7 @@ import { sha256 } from '../../lib/crypto.js';
 import { canonicalJson } from '../../lib/canonical.js';
 import { emit } from '../../services/outbox.js';
 import { audit, type Actor } from '../../services/audit.js';
+import { delegationSchema, memberRef, setMembers } from './members.js';
 import { evaluateTransition, eventFor, missingRequiredFields, type State, type TransitionEvent, STATES } from './lifecycle.js';
 
 export const CATEGORIES = ['CONV', 'TASK', 'AUTO', 'MAS', 'RPA', 'CODE', 'DATA', 'GOVA', 'GRDA', 'OBSA', 'VALA', 'CHGA'] as const;
@@ -41,6 +42,9 @@ export const agentInput = z.object({
   content_capture: z.boolean().optional(),
   content_retention_days: z.number().int().min(1).max(30).optional(),
   sampling_rate: z.number().gt(0).max(1).optional(),
+  // Multi-agent systems: delegation limits and the sub-agents this agent may delegate to.
+  delegation: delegationSchema.optional(),
+  members: z.array(memberRef).max(200).optional(),
   platform_links: z.array(z.object({
     platform: z.string(), platform_agent_id: z.string(), identity_id: z.string().optional(), endpoint_fingerprint: z.string().optional()
   })).optional()
@@ -119,8 +123,8 @@ export async function createAgent(db: Db, tenantId: string, input: AgentInput, a
   const tier = input.risk_tier ?? 3;
   const a = await one(db, `INSERT INTO agent (tenant_id, slug, name, description, purpose, category, platform, bu_id, cost_centre, owner_id, tech_owner_id,
       autonomy_level, risk_tier, lifecycle_state, integration_depth, data_classes, user_population, external_actions, regulated_use, environments,
-      tools, models, policy_keys, custom_attributes, timezone, approval_channel, fallback_model, content_capture, content_retention_days, sampling_rate, recertify_due)
-    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,
+      tools, models, policy_keys, custom_attributes, timezone, approval_channel, fallback_model, content_capture, content_retention_days, sampling_rate, delegation, recertify_due)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,
       (now() + make_interval(days => CASE $13::smallint WHEN 1 THEN 90 WHEN 2 THEN 180 ELSE 365 END))::date)
     RETURNING *`, [
     tenantId, slug, input.name, input.description ?? '', input.purpose ?? '', input.category, input.platform, input.bu_id ?? null,
@@ -128,9 +132,9 @@ export async function createAgent(db: Db, tenantId: string, input: AgentInput, a
     input.integration_depth ?? 'D0', input.data_classes ?? [], input.user_population ?? null, input.external_actions ?? false,
     input.regulated_use ?? false, input.environments ?? [], input.tools ?? [], input.models ?? [], input.policy_keys ?? [],
     input.custom_attributes ?? {}, input.timezone ?? 'UTC', input.approval_channel ?? null, input.fallback_model ?? null,
-    input.content_capture ?? false, input.content_retention_days ?? 30, input.sampling_rate ?? 1
+    input.content_capture ?? false, input.content_retention_days ?? 30, input.sampling_rate ?? 1, input.delegation ?? {}
   ]);
-  await createVersion(db, tenantId, a, input, 'initial registration', actor.id);
+  await createVersion(db, tenantId, a, input.delegation ? { ...input, permissions: { ...(input.permissions ?? {}), delegation: input.delegation } } : input, 'initial registration', actor.id);
   await syncDependencies(db, tenantId, a.agent_id, a.tools, a.models);
   for (const l of input.platform_links ?? []) {
     await db.query(`INSERT INTO platform_link (tenant_id, agent_id, platform, platform_agent_id, identity_id, endpoint_fingerprint, match_method)
@@ -138,6 +142,7 @@ export async function createAgent(db: Db, tenantId: string, input: AgentInput, a
   }
   await db.query(`INSERT INTO agent_state_transition (tenant_id, agent_id, from_state, to_state, event, actor, reason) VALUES ($1,$2,NULL,$3,'created',$4,'registered')`,
     [tenantId, a.agent_id, initialState, actor.id]);
+  if (input.members?.length) await setMembers(db, tenantId, a.agent_id, input.members, actor);
   await audit(db, tenantId, actor, { action: 'agent.registered', subjectType: 'agent', subjectId: a.agent_id, after: a });
   await emit(db, tenantId, 'agent.registered', `agents/${a.agent_id}`, { agent_id: a.agent_id, name: a.name, platform: a.platform, state: initialState });
   return getAgent(db, a.agent_id);
@@ -145,7 +150,7 @@ export async function createAgent(db: Db, tenantId: string, input: AgentInput, a
 
 const PATCHABLE = ['name', 'description', 'purpose', 'category', 'platform', 'bu_id', 'cost_centre', 'owner_id', 'tech_owner_id', 'autonomy_level',
   'risk_tier', 'integration_depth', 'data_classes', 'user_population', 'external_actions', 'regulated_use', 'environments', 'tools', 'models',
-  'policy_keys', 'custom_attributes', 'timezone', 'approval_channel', 'fallback_model', 'content_capture', 'content_retention_days', 'sampling_rate'] as const;
+  'policy_keys', 'custom_attributes', 'timezone', 'approval_channel', 'fallback_model', 'content_capture', 'content_retention_days', 'sampling_rate', 'delegation'] as const;
 
 export async function updateAgent(db: Db, tenantId: string, id: string, patch: Partial<AgentInput>, actor: Actor): Promise<any> {
   const before = await getAgent(db, id);
@@ -156,6 +161,11 @@ export async function updateAgent(db: Db, tenantId: string, id: string, patch: P
     for (const [k, v] of Object.entries(patch.custom_attributes)) { if (v === null) delete merged[k]; else merged[k] = v; }
     await validateCustomAttributes(db, tenantId, merged);
     patch = { ...patch, custom_attributes: merged };
+  }
+  // Delegation limits are part of the agent's permissions: a change is versioned.
+  if (patch.delegation !== undefined && canonicalJson(patch.delegation) !== canonicalJson(before.delegation ?? {})) {
+    const last = await one(db, `SELECT permissions FROM agent_version WHERE agent_version_id = $1`, [before.current_version_id]);
+    patch = { ...patch, permissions: { ...(last?.permissions ?? {}), ...(patch.permissions ?? {}), delegation: patch.delegation } };
   }
   const sets: string[] = [];
   const params: unknown[] = [before.agent_id];
@@ -173,6 +183,7 @@ export async function updateAgent(db: Db, tenantId: string, id: string, patch: P
   });
   if (versionedChange) await createVersion(db, tenantId, after, patch, 'model, prompt, tools, permissions or policies changed', actor.id);
   if (patch.tools || patch.models) await syncDependencies(db, tenantId, after.agent_id, after.tools, after.models);
+  if (patch.members !== undefined) await setMembers(db, tenantId, after.agent_id, patch.members, actor);
   await audit(db, tenantId, actor, { action: 'agent.updated', subjectType: 'agent', subjectId: before.agent_id, before, after });
   await emit(db, tenantId, 'agent.updated', `agents/${before.agent_id}`, { agent_id: before.agent_id, fields: Object.keys(patch) });
   return getAgent(db, before.agent_id);

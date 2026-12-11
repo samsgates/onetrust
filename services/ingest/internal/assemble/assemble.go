@@ -20,6 +20,7 @@ type trace struct {
 	tenantID  string
 	forced    *directory.Agent
 	spans     []mapper.Span
+	creds     []*directory.Agent // agent authenticated by key for each span's batch (nil when none)
 	firstSeen time.Time
 	lastSeen  time.Time
 	rootSeen  bool
@@ -67,6 +68,7 @@ func (a *Assembler) Add(tenantID string, forced *directory.Agent, spans []mapper
 			a.open[k] = t
 		}
 		t.spans = append(t.spans, s)
+		t.creds = append(t.creds, forced)
 		t.lastSeen = now
 		if s.ParentSpanID == "" {
 			t.rootSeen = true
@@ -216,16 +218,187 @@ func (a *Assembler) finalize(t *trace) {
 		a.W.Add("unattributed", rows...)
 		return
 	}
-	run := a.buildRun(t, dir, agent, method)
-	endAt := run["end_ts_time"].(time.Time)
-	delete(run, "end_ts_time")
-	a.markSeen(t.tenantID, agent.AgentID, endAt, run["environment"].(string))
-	keep := run["sampled"] == 1
+	// Multi-agent systems: attribute every span to the agent that produced it and split the
+	// trace into one run per (delegating agent, sub-agent), so sub-agent tokens and cost are
+	// not booked to the orchestrator. A single-agent trace yields one run as before.
+	segs := a.segments(dir, t, agent)
+	rootSeg := segs[0]
+	run := a.buildRun(t, dir, agent, method, rootSeg.spans)
 	runID := run["run_id"].(string)
-	a.W.Add("runs", run)
-	if keep {
-		a.W.Add("spans", a.spanRows(t.tenantID, agent, dir, runID, t.spans)...)
+	// The orchestrator's run spans the whole trace.
+	start, end := t.spans[0].StartNano, t.spans[0].EndNano
+	for _, s := range t.spans {
+		start, end = min(start, s.StartNano), max(end, s.EndNano)
 	}
+	run["start_ts"], run["end_ts"] = ts3(start), ts3(end)
+	if end > start {
+		run["duration_ms"] = (end - start) / 1_000_000
+	}
+	run["end_ts_time"] = time.Unix(0, int64(end)).UTC()
+	byIdx := map[int]string{}
+	for _, i := range rootSeg.idx {
+		byIdx[i] = runID
+	}
+	keep := run["sampled"] == 1
+	var subRuns []map[string]any
+	delegated := 0.0
+	for _, sg := range segs[1:] {
+		sub := a.buildRun(t, dir, sg.agent, "delegated", sg.spans)
+		subID := runID + "/" + firstNonEmpty(sg.parent.Slug, sg.parent.AgentID) + ">" + firstNonEmpty(sg.agent.Slug, sg.agent.AgentID)
+		sub["run_id"], sub["sampled"] = subID, run["sampled"]
+		sub["parent_agent_id"], sub["root_agent_id"], sub["root_run_id"], sub["delegation_depth"] = sg.parent.AgentID, agent.AgentID, runID, sg.depth
+		delegated += sub["cost"].(float64)
+		for _, i := range sg.idx {
+			byIdx[i] = subID
+		}
+		subRuns = append(subRuns, sub)
+	}
+	run["root_agent_id"], run["root_run_id"] = agent.AgentID, runID
+	run["delegated_cost"], run["sub_agent_runs"] = round6(delegated), len(subRuns)
+	for _, r := range append([]map[string]any{run}, subRuns...) {
+		endAt := r["end_ts_time"].(time.Time)
+		delete(r, "end_ts_time")
+		a.markSeen(t.tenantID, r["agent_id"].(string), endAt, r["environment"].(string))
+		a.W.Add("runs", r)
+	}
+	if keep {
+		owners := make([]*directory.Agent, len(t.spans))
+		runs := make([]string, len(t.spans))
+		for _, sg := range segs {
+			for _, i := range sg.idx {
+				owners[i], runs[i] = sg.agent, byIdx[i]
+			}
+		}
+		a.W.Add("spans", a.spanRowsFor(t.tenantID, owners, runs, dir, t.spans)...)
+	}
+}
+
+// segment is the part of a trace one agent produced for one delegating agent.
+type segment struct {
+	agent, parent *directory.Agent
+	depth         int
+	idx           []int
+	spans         []mapper.Span
+}
+
+// segments attributes each span to an agent and groups the spans by (delegating agent, agent).
+// The first segment is always the root agent's own work (possibly empty of spans).
+//
+// A span belongs to the agent named on the span itself; otherwise to its parent span's agent
+// when both come from the same process; otherwise (a span from another process, such as a
+// sub-agent service continuing the trace) to the agent its resource or credential names.
+// A credential (agent key) may only attribute spans to itself and its registered sub-agents.
+func (a *Assembler) segments(dir *directory.Tenant, t *trace, root *directory.Agent) []*segment {
+	spans := t.spans
+	byID := make(map[string]int, len(spans))
+	for i := range spans {
+		byID[spans[i].SpanID] = i
+	}
+	owner := make([]*directory.Agent, len(spans))
+	parentOf := make([]*directory.Agent, len(spans)) // delegating agent of the span's segment, nil for the root segment
+	depth := make([]int, len(spans))
+	state := make([]uint8, len(spans)) // 0 new, 1 visiting, 2 done
+	allowed := func(cred, cand *directory.Agent) bool {
+		return cand != nil && (cred == nil || cand == cred || dir.Delegates(cred, cand))
+	}
+	hint := func(s mapper.Span, own bool) *directory.Agent {
+		if dir == nil {
+			return nil
+		}
+		if own {
+			if s.OwnAgentRef == "" {
+				return nil
+			}
+			ag, _ := dir.Attribute(directory.Hints{AgentRef: s.OwnAgentRef})
+			return ag
+		}
+		ag, m := dir.Attribute(directory.Hints{AgentRef: s.AgentRef, Identity: s.Identity, Endpoint: s.Endpoint, Service: s.Service})
+		if m == "fingerprint" {
+			return nil // a shared endpoint or service name does not identify a sub-agent
+		}
+		return ag
+	}
+	var visit func(i int)
+	visit = func(i int) {
+		if state[i] == 2 {
+			return
+		}
+		s, cred := spans[i], t.creds[i]
+		p, hasParent := -1, false
+		if s.ParentSpanID != "" {
+			if j, ok := byID[s.ParentSpanID]; ok && j != i {
+				p, hasParent = j, true
+			}
+		}
+		state[i] = 1
+		if hasParent && state[p] == 1 { // malformed parent loop
+			hasParent = false
+		}
+		if hasParent {
+			visit(p)
+		}
+		var ag *directory.Agent
+		if c := hint(s, true); allowed(cred, c) {
+			ag = c
+		} else if hasParent && spans[p].ResourceKey == s.ResourceKey && t.creds[p] == cred {
+			ag = owner[p]
+		} else if c := hint(s, false); allowed(cred, c) {
+			ag = c
+		} else if cred != nil && (!hasParent || t.creds[p] != cred) {
+			ag = cred
+		} else if hasParent {
+			ag = owner[p]
+		} else {
+			ag = root
+		}
+		owner[i] = ag
+		switch {
+		case hasParent && owner[p] == ag:
+			parentOf[i], depth[i] = parentOf[p], depth[p]
+		case hasParent:
+			parentOf[i], depth[i] = owner[p], depth[p]+1
+		case ag != root:
+			// The delegating span is not in the trace: use the parent the span names, else the root.
+			parentOf[i], depth[i] = root, 1
+			if dir != nil && s.ParentAgentRef != "" {
+				if pa, _ := dir.Attribute(directory.Hints{AgentRef: s.ParentAgentRef}); pa != nil && pa != ag {
+					parentOf[i] = pa
+				}
+			}
+		}
+		state[i] = 2
+	}
+	for i := range spans {
+		visit(i)
+	}
+	segs := []*segment{{agent: root}}
+	index := map[string]*segment{}
+	for i, s := range spans {
+		if parentOf[i] == nil && owner[i] == root {
+			segs[0].idx = append(segs[0].idx, i)
+			segs[0].spans = append(segs[0].spans, s)
+			continue
+		}
+		par := parentOf[i]
+		if par == nil {
+			par = root
+		}
+		k := par.AgentID + ">" + owner[i].AgentID
+		sg := index[k]
+		if sg == nil {
+			sg = &segment{agent: owner[i], parent: par, depth: max(depth[i], 1)}
+			index[k] = sg
+			segs = append(segs, sg)
+		}
+		sg.idx = append(sg.idx, i)
+		sg.spans = append(sg.spans, s)
+	}
+	if len(segs[0].spans) == 0 {
+		// Only sub-agent spans were seen (for example the orchestrator's own spans were sampled
+		// out upstream): keep an empty root run so the trace still has one top-level run.
+		segs[0].spans = []mapper.Span{{TraceID: spans[0].TraceID, StartNano: spans[0].StartNano, EndNano: spans[0].EndNano, Status: "ok", Kind: "agent"}}
+	}
+	return segs
 }
 
 func firstNonEmpty(v ...string) string {
@@ -253,8 +426,7 @@ func trimAttrs(m map[string]string, n int) map[string]string {
 	return out
 }
 
-func (a *Assembler) buildRun(t *trace, dir *directory.Tenant, agent *directory.Agent, method string) map[string]any {
-	spans := t.spans
+func (a *Assembler) buildRun(t *trace, dir *directory.Tenant, agent *directory.Agent, method string, spans []mapper.Span) map[string]any {
 	byID := map[string]*mapper.Span{}
 	for i := range spans {
 		byID[spans[i].SpanID] = &spans[i]
@@ -356,7 +528,8 @@ func (a *Assembler) buildRun(t *trace, dir *directory.Tenant, agent *directory.A
 		"tool_calls": toolCalls, "llm_calls": llmCalls, "max_depth": depth, "outcome_ref": outcome,
 		"quality_score": quality, "hitl": hitl, "attribution": method, "experiment_key": exp, "variant": variant,
 		"sampled": boolInt(status == "error" || sampled(spans[0].TraceID, float64(agent.SamplingRate))), "semconv_version": mapper.Version + "/" + firstNonEmpty(semconv, "none"),
-		"end_ts_time": time.Unix(0, int64(end)).UTC(),
+		"end_ts_time":     time.Unix(0, int64(end)).UTC(),
+		"parent_agent_id": "", "root_agent_id": "", "root_run_id": "", "delegation_depth": 0, "delegated_cost": 0.0, "sub_agent_runs": 0,
 	}
 	return run
 }
@@ -420,8 +593,19 @@ func maxDepth(spans []mapper.Span, byID map[string]*mapper.Span) int {
 }
 
 func (a *Assembler) spanRows(tenantID string, agent *directory.Agent, dir *directory.Tenant, runID string, spans []mapper.Span) []any {
+	owners := make([]*directory.Agent, len(spans))
+	runs := make([]string, len(spans))
+	for i := range spans {
+		owners[i], runs[i] = agent, runID
+	}
+	return a.spanRowsFor(tenantID, owners, runs, dir, spans)
+}
+
+// spanRowsFor writes each span under the agent and run it was attributed to.
+func (a *Assembler) spanRowsFor(tenantID string, owners []*directory.Agent, runs []string, dir *directory.Tenant, spans []mapper.Span) []any {
 	rows := make([]any, 0, len(spans))
-	for _, s := range spans {
+	for i, s := range spans {
+		agent, runID := owners[i], runs[i]
 		cost := 0.0
 		if dir != nil && s.Kind == "llm" {
 			cost = dir.Cost(s.Model, s.InputTokens, s.OutputTokens)

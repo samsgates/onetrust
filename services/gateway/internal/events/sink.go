@@ -37,6 +37,10 @@ type Row struct {
 	BundleRevision uint64 `json:"bundle_revision"`
 	TraceID        string `json:"trace_id"`
 	InputJSON      string `json:"input_json"`
+	// Multi-agent systems.
+	ParentAgentID   string `json:"parent_agent_id"`
+	TargetAgentID   string `json:"target_agent_id"`
+	DelegationDepth uint8  `json:"delegation_depth"`
 }
 
 type Sink struct {

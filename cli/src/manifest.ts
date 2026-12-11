@@ -7,6 +7,11 @@ import { parse } from 'yaml';
  *   kind: Agent
  *   metadata: { name: L1 support resolver, slug: l1-support-resolver }
  *   spec: { category: TASK, platform: servicenow, purpose: ..., autonomy_level: 2, tools: [...], models: [...], data_classes: [...] }
+ *
+ * Multi-agent systems (category MAS) can also declare their sub-agents and limits; members
+ * must already be registered (apply their manifests first):
+ *
+ *   spec: { category: MAS, ..., members: [{ agent_id: web-researcher, role: researcher }], delegation: { max_depth: 2, max_fan_out: 4 } }
  */
 export function parseManifest(text: string, apiVersion: string): Record<string, unknown> {
   const doc = parse(text);

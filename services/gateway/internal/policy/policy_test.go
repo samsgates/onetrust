@@ -20,7 +20,7 @@ func read(t *testing.T, name string) string {
 
 // Every reference policy compiles and its shipped tests pass in the embedded engine.
 func TestReferencePolicies(t *testing.T) {
-	for _, key := range []string{"itsm_high_impact", "cost_cap", "pii_redaction"} {
+	for _, key := range []string{"itsm_high_impact", "cost_cap", "pii_redaction", "delegation_tracking"} {
 		src := read(t, key+".rego")
 		if c := Compile(src); !c.OK || c.Package != PackagePrefix+key {
 			t.Fatalf("%s compile: %+v", key, c)

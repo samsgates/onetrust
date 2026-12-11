@@ -5,7 +5,8 @@ import { audit, type Actor } from '../../services/audit.js';
 import { notify } from '../../services/notifications.js';
 import { classify, signalsFromAnswers } from '../governance/risk.js';
 import { completeness, laneFor, monitorChecklist, nextStage, reviewersFor, slaDue, type Stage } from './lanes.js';
-import { templateFor } from './templates.js';
+import { parseDelegationRules, parseMemberAnswers, templateFor } from './templates.js';
+import { listMembers, setMembers } from '../registry/members.js';
 import { createAgent, getAgent, transitionAgent, updateAgent, type AgentInput } from '../registry/service.js';
 
 export type Channel = 'use_case_request' | 'developer_registration' | 'platform_sync' | 'discovery' | 'vendor' | 'bulk_import';
@@ -186,6 +187,8 @@ export async function approve(db: Db, tenantId: string, itemId: string, actor: A
     ...(answers.external_actions !== undefined ? { external_actions: !!answers.external_actions } : {}),
     regulated_use: !!(cls?.eu_ai_act === 'high')
   };
+  const delegation = item.category === 'MAS' ? parseDelegationRules(answers.delegation_rules) : null;
+  if (delegation) patch.delegation = delegation;
   if (!agent) {
     agent = await createAgent(db, tenantId, { name: item.title, purpose: item.description, category: item.category as any, platform: item.platform ?? 'custom', ...patch }, actor, 'Intake');
     await db.query(`UPDATE intake_item SET agent_id = $2 WHERE item_id = $1`, [itemId, agent.agent_id]);
@@ -209,9 +212,61 @@ export async function approve(db: Db, tenantId: string, itemId: string, actor: A
       approvalNote = `${note}. Agent stays Registered until: ${e.extra.missing.join(', ')}`;
     }
   }
+  if (item.category === 'MAS') {
+    const res = await materializeMembers(db, tenantId, item, agent, cls, tier, actor, note);
+    if (res.note) approvalNote = `${approvalNote}. ${res.note}`;
+  }
   await db.query(`UPDATE intake_item SET status = 'approved', decided_by = $2, decided_at = now(), decision_reason = $3 WHERE item_id = $1`, [itemId, actor.id, approvalNote]);
   await audit(db, tenantId, actor, { action: 'intake.approved', subjectType: 'intake_item', subjectId: itemId, payload: { agent_id: agent.agent_id, tier, note: approvalNote } });
   return getItem(db, itemId);
+}
+
+/**
+ * Multi-agent template (MAS): turn the member_agents answer into real registry records linked
+ * to the orchestrator. Existing agents are linked by id, slug or exact name; new ones are
+ * registered with the orchestrator's owner, business unit, data classes and risk tier, the
+ * default policies of their own category plus delegation tracking, and are moved through the
+ * same lifecycle steps as the orchestrator (they stay behind where a guard is not met).
+ */
+export async function materializeMembers(db: Db, tenantId: string, item: any, orchestrator: any, cls: any, tier: number, actor: Actor, note: string): Promise<{ created: string[]; linked: string[]; note: string }> {
+  const { members, errors } = parseMemberAnswers(item.answers?.member_agents);
+  if (errors.length) throw guardFailed('The member agents answer is invalid', errors);
+  const refs: { agent_id: string; role: string }[] = (await listMembers(db, orchestrator.agent_id)).map((m) => ({ agent_id: m.agent_id, role: m.role }));
+  const created: string[] = [], linked: string[] = [], behind: string[] = [];
+  for (const m of members) {
+    let a = m.agent_id ? await one(db, `SELECT * FROM agent WHERE agent_id::text = $1 OR slug = $1`, [m.agent_id]) : null;
+    if (m.agent_id && !a) throw guardFailed(`Member agent ${m.agent_id} is not in the registry`, [m.agent_id]);
+    if (!a && m.name) a = await one(db, `SELECT * FROM agent WHERE (lower(name) = lower($1) OR slug = $1) AND lifecycle_state <> 'Retired' ORDER BY created_at LIMIT 1`, [m.name]);
+    if (!a) {
+      const category = (m.category ?? 'TASK') as any;
+      const policies = [...new Set([...templateFor(category).default_policies, 'delegation-tracking'])];
+      a = await createAgent(db, tenantId, {
+        name: m.name!, purpose: m.purpose && m.purpose.length >= 10 ? m.purpose : `Sub-agent of ${orchestrator.name}${m.purpose ? `: ${m.purpose}` : ''}`,
+        category, platform: m.platform ?? orchestrator.platform, bu_id: orchestrator.bu_id, cost_centre: orchestrator.cost_centre,
+        owner_id: orchestrator.owner_id, tech_owner_id: orchestrator.tech_owner_id, risk_tier: tier,
+        autonomy_level: m.autonomy_level ?? Math.min(orchestrator.autonomy_level, 2), data_classes: orchestrator.data_classes,
+        user_population: orchestrator.user_population, external_actions: orchestrator.external_actions, regulated_use: orchestrator.regulated_use,
+        environments: orchestrator.environments, tools: m.tools ?? [], models: m.models?.length ? m.models : orchestrator.models,
+        fallback_model: orchestrator.fallback_model, timezone: orchestrator.timezone, approval_channel: orchestrator.approval_channel, policy_keys: policies
+      }, actor, 'Intake');
+      await db.query(`UPDATE agent SET regulatory = $2 WHERE agent_id = $1`, [a.agent_id, cls ?? {}]);
+      created.push(a.agent_id);
+      // Members are reviewed as part of the orchestrator; take them as far as their own guards allow.
+      for (const event of ['profile_complete', 'approval_granted'] as const) {
+        try { a = await transitionAgent(db, tenantId, a.agent_id, { event, actor, actorRoles: [], reason: `${note} (member of ${orchestrator.name})` }); }
+        catch (e: any) { if (!e.extra?.missing) throw e; behind.push(`${a.name}: ${e.extra.missing.join(', ')}`); break; }
+      }
+    } else {
+      linked.push(a.agent_id);
+    }
+    if (!refs.some((r) => r.agent_id === a.agent_id)) refs.push({ agent_id: a.agent_id, role: m.role ?? 'member' });
+  }
+  await setMembers(db, tenantId, orchestrator.agent_id, refs, actor);
+  await db.query(`UPDATE intake_item SET answers = answers || jsonb_build_object('member_agent_ids', $2::jsonb) WHERE item_id = $1`, [item.item_id, JSON.stringify(refs.map((r) => r.agent_id))]);
+  await audit(db, tenantId, actor, { action: 'intake.members_registered', subjectType: 'intake_item', subjectId: item.item_id, payload: { orchestrator: orchestrator.agent_id, created, linked } });
+  const parts = [`${refs.length} member agent${refs.length === 1 ? '' : 's'} linked (${created.length} new)`];
+  if (behind.length) parts.push(`members not yet approved: ${behind.join('; ')}`);
+  return { created, linked, note: parts.join('; ') };
 }
 
 export async function onboard(db: Db, tenantId: string, itemId: string, actor: Actor): Promise<any> {

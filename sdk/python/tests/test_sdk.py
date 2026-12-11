@@ -75,3 +75,42 @@ def test_control_plane_batches_events():
     cp = ControlPlane("https://api.test", "sk.c.s", client=httpx.Client(transport=httpx.MockTransport(h)))
     n = cp.send_events(({"system": "sn", "object": "incident", "record_id": str(i), "event_type": "resolved"} for i in range(7)), batch=3)
     assert n == 7 and sizes == [3, 3, 1]
+
+
+def test_delegate_returns_context_and_sub_agent_sends_it():
+    from controltower import DelegationContext
+    seen = []
+
+    def h(req: httpx.Request):
+        import json
+        body = json.loads(req.read() or b"{}")
+        seen.append((req.headers.get("x-agent-key"), req.headers.get("x-agent-parent"), req.headers.get("x-agent-delegation-chain"), body))
+        if body.get("phase") == "delegate":
+            return httpx.Response(200, json={"decision_id": "d1", "decision": "allow", "reasons": [], "delegation": {
+                "parent_agent": "orch-id", "root_agent": "orch-id", "target_agent": "writer-id", "depth": 1, "declared": True,
+                "headers": {"x-agent-parent": "orch-id", "x-agent-root": "orch-id", "x-agent-delegation-depth": "1", "x-agent-delegation-chain": "orch-id"}}})
+        return httpx.Response(200, json={"decision_id": "d2", "decision": "allow", "reasons": []})
+
+    orch = gw(h)
+    ctx = orch.delegate("report-writer", trace_id="t1")
+    assert ctx == DelegationContext(parent_agent="orch-id", root_agent="orch-id", depth=1, chain=("orch-id",))
+    assert seen[0][3]["phase"] == "delegate" and seen[0][3]["target_agent"] == "report-writer"
+    writer = orch.for_sub_agent("ak_writer.secret", ctx)
+    writer.check("model_call", model="gpt-4.1")
+    assert seen[1][:3] == ("ak_writer.secret", "orch-id", "orch-id")
+    assert writer.proxy_headers()["x-agent-root"] == "orch-id" and "content-type" not in writer.proxy_headers()
+
+
+def test_delegate_raises_when_refused():
+    g = gw(lambda r: httpx.Response(200, json={"decision_id": "d", "decision": "deny", "reasons": ["not a registered sub-agent"]}))
+    with pytest.raises(Blocked) as e:
+        g.delegate("stranger")
+    assert "registered sub-agent" in str(e.value)
+
+
+def test_delegation_context_from_incoming_headers():
+    from controltower import DelegationContext
+    ctx = DelegationContext.from_headers({"X-Agent-Delegation-Chain": "root, mid", "X-Agent-Root": "root"})
+    assert ctx == DelegationContext(parent_agent="mid", root_agent="root", depth=2, chain=("root", "mid"))
+    assert DelegationContext.from_headers({"content-type": "x"}) is None
+    assert ctx.headers()["x-agent-delegation-chain"] == "root,mid"

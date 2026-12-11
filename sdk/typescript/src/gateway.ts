@@ -6,11 +6,50 @@ export interface Decision {
   redacted_content?: string[];
   approval?: { required: boolean; request_id?: string; status?: string; route?: string; timeout_s?: number; on_timeout?: string };
   retry_after_s?: number;
+  /** Multi-agent systems: the delegation the gateway checked; for phase delegate, the headers for the sub-agent. */
+  delegation?: { parent_agent: string; root_agent: string; target_agent?: string; depth: number; declared: boolean; headers?: Record<string, string> };
   [k: string]: unknown;
 }
 
+/** Headers that say which agent delegated the work. */
+export const DELEGATION_HEADERS = {
+  parent: 'x-agent-parent', root: 'x-agent-root', depth: 'x-agent-delegation-depth', chain: 'x-agent-delegation-chain'
+} as const;
+
+/**
+ * Who delegated the current work to this agent. An orchestrator gets one per sub-agent from
+ * `Gateway.delegate()`; a sub-agent service reads it from the incoming request with
+ * `delegationFromHeaders()` and passes it on, so its calls are checked against the
+ * orchestrator's limits and billed to the orchestrator.
+ */
+export interface DelegationContext { parentAgent: string; rootAgent?: string; depth: number; chain: string[] }
+
+export function delegationHeaders(d: DelegationContext): Record<string, string> {
+  const h: Record<string, string> = { [DELEGATION_HEADERS.parent]: d.parentAgent, [DELEGATION_HEADERS.depth]: String(d.depth) };
+  if (d.rootAgent) h[DELEGATION_HEADERS.root] = d.rootAgent;
+  if (d.chain.length) h[DELEGATION_HEADERS.chain] = d.chain.join(',');
+  return h;
+}
+
+/** Read the delegation headers of an incoming request; undefined when the call is not delegated. */
+export function delegationFromHeaders(headers: Record<string, string | string[] | undefined> | Headers): DelegationContext | undefined {
+  const get = (k: string): string => {
+    if (typeof (headers as Headers).get === 'function') return (headers as Headers).get(k) ?? '';
+    const e = Object.entries(headers as Record<string, string | string[] | undefined>).find(([n]) => n.toLowerCase() === k);
+    const v = e?.[1];
+    return (Array.isArray(v) ? v[0] : v) ?? '';
+  };
+  const chain = get(DELEGATION_HEADERS.chain).split(',').map((c) => c.trim()).filter(Boolean);
+  const parent = get(DELEGATION_HEADERS.parent).trim() || chain.at(-1) || '';
+  if (!parent) return undefined;
+  const depth = Number.parseInt(get(DELEGATION_HEADERS.depth), 10);
+  return { parentAgent: parent, rootAgent: get(DELEGATION_HEADERS.root) || undefined, depth: Number.isFinite(depth) && depth > 0 ? depth : Math.max(chain.length, 1), chain };
+}
+
 export interface DecideInput {
-  phase: 'model_call' | 'tool_call' | 'output';
+  phase: 'model_call' | 'tool_call' | 'output' | 'delegate';
+  /** Phase delegate: the sub-agent (id or slug) the caller is about to hand work to. */
+  targetAgent?: string;
   tool?: string;
   operation?: 'read' | 'write';
   model?: string;
@@ -27,6 +66,8 @@ export interface GatewayOptions {
   /** Only when the gateway cannot be reached. Policy answers are never overridden. */
   failOpen?: boolean;
   fetch?: typeof fetch;
+  /** Set when this agent works for another agent (multi-agent systems). */
+  delegation?: DelegationContext;
 }
 
 export class Blocked extends Error {
@@ -47,6 +88,7 @@ export class Gateway {
   private readonly timeoutMs: number;
   private readonly failOpen: boolean;
   private readonly f: typeof fetch;
+  readonly delegation?: DelegationContext;
 
   constructor(o: GatewayOptions = {}) {
     this.url = (o.url ?? env('CT_GATEWAY_URL') ?? '').replace(/\/$/, '');
@@ -55,17 +97,29 @@ export class Gateway {
     this.timeoutMs = o.timeoutMs ?? 5000;
     this.failOpen = o.failOpen ?? false;
     this.f = o.fetch ?? fetch;
+    this.delegation = o.delegation;
+  }
+
+  /** Headers for model or MCP calls through the gateway proxy: the agent key plus delegation. */
+  proxyHeaders(): Record<string, string> {
+    return { 'x-agent-key': this.key, ...(this.delegation ? delegationHeaders(this.delegation) : {}) };
+  }
+
+  /** A client for a sub-agent running in this process, with the context `delegate()` returned. */
+  forSubAgent(agentKey: string, delegation: DelegationContext): Gateway {
+    return new Gateway({ url: this.url, agentKey, timeoutMs: this.timeoutMs, failOpen: this.failOpen, fetch: this.f, delegation });
   }
 
   private async call(path: string, init: RequestInit): Promise<Response> {
-    return this.f(`${this.url}${path}`, { ...init, headers: { 'x-agent-key': this.key, 'content-type': 'application/json' }, signal: AbortSignal.timeout(this.timeoutMs) });
+    return this.f(`${this.url}${path}`, { ...init, headers: { ...this.proxyHeaders(), 'content-type': 'application/json' }, signal: AbortSignal.timeout(this.timeoutMs) });
   }
 
   async decide(i: DecideInput): Promise<Decision> {
     const action: Record<string, string> = {};
     if (i.tool) action.tool = i.tool;
     if (i.operation) action.operation = i.operation;
-    const body = { phase: i.phase, action, model: i.model, content: i.content, resource: i.resource, trace_id: i.traceId, context: i.context };
+    if (i.phase === 'delegate' && !i.targetAgent) throw new Error('phase delegate needs targetAgent');
+    const body = { phase: i.phase, action, model: i.model, content: i.content, resource: i.resource, trace_id: i.traceId, context: i.context, target_agent: i.targetAgent };
     let r: Response;
     try {
       r = await this.call('/v1/decide', { method: 'POST', body: JSON.stringify(body) });
@@ -106,6 +160,18 @@ export class Gateway {
     if (d.decision === 'require_approval') return this.waitForApproval(d);
     if (!ALLOWED.has(d.decision)) throw new Blocked(d);
     return d;
+  }
+
+  /**
+   * Ask before handing work to a sub-agent (id or slug). Throws Blocked when the gateway
+   * refuses (not a registered member, too deep, too many sub-agents in this run, a loop or a
+   * policy), waits for a person when approval is needed, and returns the sub-agent's context.
+   */
+  async delegate(targetAgent: string, o: { traceId?: string } = {}): Promise<DelegationContext> {
+    const d = await this.check({ phase: 'delegate', targetAgent, traceId: o.traceId });
+    const ctx = d.delegation?.headers ? delegationFromHeaders(d.delegation.headers) : undefined;
+    if (!ctx) throw new Blocked({ ...d, decision: 'deny', reasons: ['gateway returned no delegation context'] });
+    return ctx;
   }
 
   /** Wrap a tool function so every call is governed. */

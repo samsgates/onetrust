@@ -4,9 +4,61 @@ import functools
 import os
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Mapping
 
 import httpx
+
+# Multi-agent systems: headers that say which agent delegated the work (see DelegationContext).
+HEADER_PARENT = "x-agent-parent"
+HEADER_ROOT = "x-agent-root"
+HEADER_DEPTH = "x-agent-delegation-depth"
+HEADER_CHAIN = "x-agent-delegation-chain"
+
+
+@dataclass(frozen=True)
+class DelegationContext:
+    """Who delegated the current work to this agent.
+
+    An orchestrator gets one for each sub-agent from ``Gateway.delegate()``; a sub-agent
+    service reads it from the incoming request with ``DelegationContext.from_headers()`` and
+    passes it on (``Gateway(..., delegation=ctx)``), so its model and tool calls are checked
+    against the orchestrator's delegation limits and billed to the orchestrator.
+    """
+
+    parent_agent: str
+    root_agent: str | None = None
+    depth: int = 1
+    chain: tuple[str, ...] = ()
+
+    def headers(self) -> dict[str, str]:
+        h = {HEADER_PARENT: self.parent_agent, HEADER_DEPTH: str(self.depth)}
+        if self.root_agent:
+            h[HEADER_ROOT] = self.root_agent
+        if self.chain:
+            h[HEADER_CHAIN] = ",".join(self.chain)
+        return h
+
+    @classmethod
+    def from_headers(cls, headers: Mapping[str, str]) -> "DelegationContext | None":
+        """Read the delegation headers of an incoming request (any case); None when absent."""
+        h = {k.lower(): v for k, v in headers.items()}
+        chain = tuple(c.strip() for c in h.get(HEADER_CHAIN, "").split(",") if c.strip())
+        parent = h.get(HEADER_PARENT, "").strip() or (chain[-1] if chain else "")
+        if not parent:
+            return None
+        try:
+            depth = int(h.get(HEADER_DEPTH, "") or 0)
+        except ValueError:
+            depth = 0
+        return cls(parent_agent=parent, root_agent=h.get(HEADER_ROOT) or None, depth=depth or max(len(chain), 1), chain=chain)
+
+    def to_json(self) -> dict[str, Any]:
+        d: dict[str, Any] = {"parent_agent": self.parent_agent, "depth": self.depth}
+        if self.root_agent:
+            d["root_agent"] = self.root_agent
+        if self.chain:
+            d["chain"] = list(self.chain)
+        return d
 
 
 class Blocked(Exception):
@@ -30,6 +82,7 @@ class Decision:
     redacted_content: list[str] | None = None
     approval: dict[str, Any] | None = None
     retry_after_s: int | None = None
+    delegation: dict[str, Any] | None = None
     raw: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -40,7 +93,12 @@ class Decision:
     def from_json(cls, d: dict[str, Any]) -> "Decision":
         return cls(decision_id=d.get("decision_id", ""), decision=d.get("decision", "deny"), reasons=d.get("reasons") or [],
                    target_model=d.get("target_model"), redacted_content=d.get("redacted_content"), approval=d.get("approval"),
-                   retry_after_s=d.get("retry_after_s"), raw=d)
+                   retry_after_s=d.get("retry_after_s"), delegation=d.get("delegation"), raw=d)
+
+    def sub_agent_context(self) -> DelegationContext | None:
+        """For an allowed ``delegate`` decision: the context to hand to the sub-agent."""
+        h = (self.delegation or {}).get("headers")
+        return DelegationContext.from_headers(h) if h else None
 
 
 class Gateway:
@@ -53,23 +111,43 @@ class Gateway:
     """
 
     def __init__(self, url: str | None = None, agent_key: str | None = None, *, timeout: float = 5.0,
-                 fail_open: bool = False, client: httpx.Client | None = None):
+                 fail_open: bool = False, client: httpx.Client | None = None, delegation: DelegationContext | None = None):
         self.url = (url or os.environ.get("CT_GATEWAY_URL", "")).rstrip("/")
         self.agent_key = agent_key or os.environ.get("CT_AGENT_KEY", "")
         if not self.url or not self.agent_key:
             raise ValueError("gateway url and agent key are required (CT_GATEWAY_URL, CT_AGENT_KEY)")
         self.fail_open = fail_open
+        self.timeout = timeout
+        self.delegation = delegation
         self._http = client or httpx.Client(timeout=timeout)
 
     def _headers(self) -> dict[str, str]:
-        return {"x-agent-key": self.agent_key, "content-type": "application/json"}
+        h = {"x-agent-key": self.agent_key, "content-type": "application/json"}
+        if self.delegation:
+            h.update(self.delegation.headers())
+        return h
+
+    def proxy_headers(self) -> dict[str, str]:
+        """Headers for model or MCP calls through the gateway proxy (agent key plus delegation)."""
+        h = self._headers()
+        h.pop("content-type", None)
+        return h
+
+    def for_sub_agent(self, agent_key: str, delegation: DelegationContext) -> "Gateway":
+        """A client for a sub-agent that runs in this process (an in-process harness), sharing
+        the HTTP connection pool. Use the context ``delegate()`` returned for that sub-agent."""
+        return Gateway(self.url, agent_key, timeout=self.timeout, fail_open=self.fail_open, client=self._http, delegation=delegation)
 
     def decide(self, phase: str, *, tool: str | None = None, operation: str | None = None, model: str | None = None,
                content: Iterable[str] | None = None, resource: dict[str, Any] | None = None, trace_id: str | None = None,
-               context: dict[str, Any] | None = None) -> Decision:
-        if phase not in ("model_call", "tool_call", "output"):
-            raise ValueError("phase must be model_call, tool_call or output")
+               context: dict[str, Any] | None = None, target_agent: str | None = None) -> Decision:
+        if phase not in ("model_call", "tool_call", "output", "delegate"):
+            raise ValueError("phase must be model_call, tool_call, output or delegate")
+        if phase == "delegate" and not target_agent:
+            raise ValueError("phase delegate needs target_agent")
         body: dict[str, Any] = {"phase": phase, "action": {k: v for k, v in (("tool", tool), ("operation", operation)) if v}}
+        if target_agent:
+            body["target_agent"] = target_agent
         if model:
             body["model"] = model
         if content is not None:
@@ -121,6 +199,23 @@ class Gateway:
         if d.decision in ("deny", "throttle"):
             raise Blocked(d)
         return d
+
+    def delegate(self, target_agent: str, *, trace_id: str | None = None, wait: bool = True) -> DelegationContext:
+        """Ask before handing work to a sub-agent (id or slug).
+
+        Raises ``Blocked`` when the gateway refuses (not a registered member, too deep, too
+        many sub-agents in this run, a loop, or a policy), waits for a person when the
+        delegation needs approval, and returns the context to pass to the sub-agent.
+        """
+        d = self.decide("delegate", target_agent=target_agent, trace_id=trace_id)
+        if d.decision == "require_approval" and wait:
+            d = self.wait_for_approval(d)
+        elif d.decision in ("deny", "throttle", "require_approval"):
+            raise Blocked(d)
+        ctx = d.sub_agent_context()
+        if ctx is None:
+            raise Blocked(Decision(decision_id=d.decision_id, decision="deny", reasons=["gateway returned no delegation context"], raw=d.raw))
+        return ctx
 
     def guard_tool(self, tool: str, *, operation: str | None = None, resource: Callable[..., dict[str, Any]] | None = None):
         """Decorator: govern a tool function. ``resource`` maps the call's arguments to resource attributes."""
