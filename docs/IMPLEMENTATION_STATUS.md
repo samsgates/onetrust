@@ -9,17 +9,17 @@ measured. Nothing here has run against real customer tenants of Microsoft, Servi
 
 | Component | Checks | Result |
 |---|---|---|
-| API | `tsc`, 55 Vitest tests (unit and integration against real PostgreSQL 16 with RLS) | pass |
-| Gateway | `go vet`, `go test` (policy engine, bundle signature incl. a bundle signed by the Node API, detectors, decision pipeline, proxies, delegation enforcement, streamed output checks, native Bedrock and Vertex, Vault credentials and rotation, SigV4 test vector) | pass |
+| API | `tsc`, 73 Vitest tests (unit and integration against real PostgreSQL 16 with RLS) | pass |
+| Gateway | `go vet`, `go test` (policy engine, bundle signature incl. a bundle signed by the Node API, detectors, decision pipeline, proxies, delegation enforcement, MCP registry enforcement and proxy, streamed output checks, native Bedrock and Vertex, Vault credentials and rotation, SigV4 test vector) | pass |
 | Ingest | `go vet`, `go test` (OTLP HTTP/gRPC, mapping, attribution, assembly incl. multi-agent traces, schema parity) | pass |
 | Intelligence | pytest, 7 tests | pass |
-| Web | `tsc`, 11 Vitest tests (API client, components, CSP hash), Vite production build | pass |
-| Python SDK | pytest, 10 tests | pass |
-| TypeScript SDK | `tsc`, 9 Vitest tests | pass |
-| Java SDK | Maven, JUnit 5, 10 tests | pass |
-| .NET SDK | `dotnet test`, xUnit, 10 tests | pass |
+| Web | `tsc`, 14 Vitest tests (API client, components, CSP hash), Vite production build | pass |
+| Python SDK | pytest, 12 tests | pass |
+| TypeScript SDK | `tsc`, 10 Vitest tests | pass |
+| Java SDK | Maven, JUnit 5, 11 tests | pass |
+| .NET SDK | `dotnet test`, xUnit, 11 tests | pass |
 | Sidecar | `go vet`, `go test` (base URL, forward proxy with interception and tunnelling, transparent SNI mode) | pass |
-| CLI | `tsc`, 11 Vitest tests | pass |
+| CLI | `tsc`, 13 Vitest tests | pass |
 | Compose | `docker compose config` validates | pass |
 | Helm | `helm lint` and `helm template` (including the egress lock and Cilium policy) | pass |
 
@@ -99,6 +99,14 @@ Legend: ✅ built and tested · 🟡 built, partial or not load-tested · ⛔ no
 - ✅ Ledger: sub-agent cost posted to the orchestrator as `metered_delegated` lines with `sub_agent_id`, and removed from the sub-agent's own metered cost to avoid double counting; `cost_by_sub_agent` on the value API
 - ✅ Console: Multi-agent tab (members, orchestrators, limits, call graph, cost by sub-agent), member badges in the agent list, MAS fields in intake, sub-agent attribution in the ledger
 - ✅ SDKs (Python, TypeScript): `DelegationContext`, `delegate()`, `for_sub_agent()` / `forSubAgent()`, parent agent span attribute
+
+### MCP servers (MCP)
+- ✅ Registry of MCP servers and tools: owner, business unit, risk tier, data classes, lifecycle (Discovered, Intake, Approved, Restricted, Suspended, Rejected, Retired) with reasons and history, per-tool status (Pending, Approved, Blocked), operation, risk, price and "needs a person"; approved tools mirrored into the tool catalogue and agent dependencies
+- ✅ Intake and approval through the shared approval workflow (separation of duties, sequential steps for tiers 1 and 2), recertification dates, permissions `mcp:read`, `mcp:write`, `mcp:approve`
+- ✅ Discovery of unregistered servers from gateway traffic, OpenTelemetry `mcp.*` spans and agent `mcp:` declarations, with findings, register and ignore actions; tool-definition drift detection (rug-pull protection) that returns changed tools to Pending
+- ✅ Gateway enforcement in the decision API and the `/mcp/<slug>` proxy (`enforce`, `monitor`, `off` per tenant), `tools/list` filtering, registry endpoints, per-call rows and hourly per-tool rollups with cost
+- ✅ Console (MCP servers list, discovered, usage and cost, server detail, agent MCP tab), API, CLI (`mcp …`, `kind: McpServer` manifests), SDK helpers in Python, TypeScript, Java and .NET
+- ⚠️ stdio servers can be registered and governed through `/v1/decide`, but the gateway proxies only HTTP transports
 
 ## Deliberate deviations from the PRD architecture
 

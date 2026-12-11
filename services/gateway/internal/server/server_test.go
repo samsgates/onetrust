@@ -49,6 +49,9 @@ type fakeControl struct {
 	events  []string
 	blocked []string
 	approve string
+	// MCP governance reports.
+	sightings []control.MCPSighting
+	toolsSeen map[string][]control.MCPToolSeen
 }
 
 func (f *fakeControl) handler() http.Handler {
@@ -79,6 +82,28 @@ func (f *fakeControl) handler() http.Handler {
 		f.blocked = append(f.blocked, b.Decision)
 		f.mu.Unlock()
 		writeJSON(w, 202, map[string]any{"ok": true})
+	})
+	mux.HandleFunc("POST /internal/mcp/sightings", func(w http.ResponseWriter, r *http.Request) {
+		var b struct{ Items []control.MCPSighting }
+		_ = json.NewDecoder(r.Body).Decode(&b)
+		f.mu.Lock()
+		f.sightings = append(f.sightings, b.Items...)
+		f.mu.Unlock()
+		writeJSON(w, 202, map[string]any{"servers": 1})
+	})
+	mux.HandleFunc("POST /internal/mcp/tools-seen", func(w http.ResponseWriter, r *http.Request) {
+		var b struct {
+			Server string
+			Tools  []control.MCPToolSeen
+		}
+		_ = json.NewDecoder(r.Body).Decode(&b)
+		f.mu.Lock()
+		if f.toolsSeen == nil {
+			f.toolsSeen = map[string][]control.MCPToolSeen{}
+		}
+		f.toolsSeen[b.Server] = b.Tools
+		f.mu.Unlock()
+		writeJSON(w, 202, map[string]any{"added": len(b.Tools)})
 	})
 	return mux
 }

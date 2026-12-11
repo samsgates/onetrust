@@ -128,6 +128,17 @@ checked per message.
 `OPENFGA_REQUIRED=true` makes OpenFGA the only source of tool permissions: the gateway will not
 start without it, and a failed check denies for every risk tier.
 
+### MCP registry enforcement
+
+Upgrading turns on the MCP registry with `mcp_enforcement=enforce`: from then on the gateway refuses
+MCP servers that are not registered and approved, and tools that are not approved. To find what
+agents already use first, set the tenant to `monitor` (Admin, Tenant, or
+`PATCH /v1/admin/tenant {"settings":{"mcp_enforcement":"monitor"}}`), let traffic run, register what
+shows under **MCP servers → Discovered in use**, then switch back to `enforce`. `off` skips the
+registry entirely. `MCP_REGISTRY_ENDPOINTS=false` keeps the gateway to the servers in `MCP_SERVERS`
+even when the registry knows another endpoint. Credentials for registry servers come from Vault
+(`mcp-<slug>`) or `MCP_AUTH_<SLUG>`.
+
 ## 6. Operations
 
 - Health: `/healthz` (liveness) and `/readyz` (readiness) on api, gateway, ingest; `/metrics`

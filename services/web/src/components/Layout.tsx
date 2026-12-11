@@ -11,6 +11,7 @@ const NAV: { to: string; label: string; icon: string; perm?: string }[] = [
   { to: '/', label: 'Overview', icon: 'overview' },
   { to: '/intake', label: 'Intake', icon: 'intake', perm: 'intake:read' },
   { to: '/agents', label: 'Agents', icon: 'agents', perm: 'agents:read' },
+  { to: '/mcp', label: 'MCP servers', icon: 'mcp', perm: 'mcp:read' },
   { to: '/ledger', label: 'Value ledger', icon: 'ledger', perm: 'ledger:read' },
   { to: '/contracts', label: 'Contracts', icon: 'contract', perm: 'contracts:read' },
   { to: '/policies', label: 'Policies', icon: 'policies', perm: 'policies:read' },

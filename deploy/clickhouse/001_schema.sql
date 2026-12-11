@@ -181,6 +181,67 @@ SELECT tenant_id, root_agent_id, parent_agent_id, agent_id, toStartOfHour(start_
        sum(duration_ms) AS duration_sum, max(delegation_depth) AS max_depth
 FROM telemetry.runs WHERE parent_agent_id != '' GROUP BY tenant_id, root_agent_id, parent_agent_id, agent_id, hour;
 
+-- MCP tool calls through the gateway: one row per tools/call, allowed or blocked, with the
+-- upstream outcome, latency and the per-call price from the MCP registry.
+CREATE TABLE IF NOT EXISTS telemetry.mcp_calls
+(
+    tenant_id       UUID,
+    ts              DateTime64(3, 'UTC'),
+    decision_id     String,
+    agent_id        UUID,
+    agent_slug      LowCardinality(String),
+    parent_agent_id String DEFAULT '',
+    server          LowCardinality(String),            -- registry slug (gateway path /mcp/<server>)
+    tool            String,                            -- tool name on the server
+    operation       LowCardinality(String),            -- read | write
+    registered      UInt8,                             -- the server is in the registry
+    catalogued      UInt8,                             -- the tool is in the server's catalogue
+    server_status   LowCardinality(String),
+    decision        LowCardinality(String),
+    outcome         LowCardinality(String),            -- ok | error | blocked
+    upstream_status UInt16,
+    latency_ms      UInt32,
+    request_bytes   UInt32,
+    response_bytes  UInt32,
+    cost            Float64,
+    currency        LowCardinality(String),
+    trace_id        String
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(ts)
+ORDER BY (tenant_id, server, ts)
+TTL toDateTime(ts) + INTERVAL 90 DAY;
+
+-- Hourly roll-up per server, tool and agent for the MCP registry, Cost and agent screens. Counters
+-- are SimpleAggregateFunction(sum) so background merges add them up.
+CREATE TABLE IF NOT EXISTS telemetry.mcp_tool_hourly
+(
+    tenant_id     UUID,
+    server        LowCardinality(String),
+    tool          String,
+    agent_id      UUID,
+    registered    UInt8,
+    hour          DateTime('UTC'),
+    calls         SimpleAggregateFunction(sum, UInt64),
+    errors        SimpleAggregateFunction(sum, UInt64),
+    blocked       SimpleAggregateFunction(sum, UInt64),
+    cost          SimpleAggregateFunction(sum, Float64),
+    latency_sum   SimpleAggregateFunction(sum, UInt64),
+    bytes_out     SimpleAggregateFunction(sum, UInt64),
+    latency_q     AggregateFunction(quantiles(0.5, 0.95), UInt32)
+)
+ENGINE = AggregatingMergeTree
+PARTITION BY toYYYYMM(hour)
+ORDER BY (tenant_id, server, tool, agent_id, registered, hour)
+TTL hour + INTERVAL 400 DAY;
+
+CREATE MATERIALIZED VIEW IF NOT EXISTS telemetry.mcp_tool_hourly_mv TO telemetry.mcp_tool_hourly AS
+SELECT tenant_id, server, tool, agent_id, registered, toStartOfHour(ts) AS hour,
+       count() AS calls, countIf(outcome = 'error') AS errors, countIf(outcome = 'blocked') AS blocked, sum(cost) AS cost,
+       sumIf(latency_ms, outcome != 'blocked') AS latency_sum, sum(response_bytes) AS bytes_out,
+       quantilesStateIf(0.5, 0.95)(latency_ms, outcome != 'blocked') AS latency_q
+FROM telemetry.mcp_calls GROUP BY tenant_id, server, tool, agent_id, registered, hour;
+
 -- Unattributed telemetry kept for discovery and attribution review.
 CREATE TABLE IF NOT EXISTS telemetry.unattributed
 (

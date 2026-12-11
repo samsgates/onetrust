@@ -44,9 +44,21 @@
 
 ## Decision path (gateway)
 
-identify agent by key → check lifecycle (Paused/Retired denied) → bundle staleness → FGA tool check
+identify agent by key → check lifecycle (Paused/Retired denied) → bundle staleness → MCP registry
+(server registered and Approved or Restricted, tool Approved, read-only on Restricted servers, tools
+that need a person held for approval) → FGA tool check
 → detectors (PII, secrets, prompt injection) → OPA policies for the phase → combine with precedence
 deny > require_approval > throttle > route > redact > transform > allow → act (forward, redact,
 re-route, hold for approval) → guardrail event to ClickHouse.
+
+## MCP servers
+
+The API keeps the registry (`mcp_server`, `mcp_tool`, `mcp_sighting`) and publishes approved servers
+and their tools in the signed bundle, with each tool's definition hash and price. The gateway applies
+it on `/v1/decide` (tool names `<slug>.<tool>` or `mcp_server`) and on the `/mcp/<slug>` proxy, where
+it also filters `tools/list` to approved tools, reports unregistered servers and new or changed tool
+definitions to `/internal/mcp/*`, and writes one `mcp_calls` row per JSON-RPC call. A worker job
+every six hours scans telemetry spans and agent declarations for servers nobody registered.
+Approvals use the same workflow as agents (security analyst then governance lead for tiers 1 and 2).
 
 See `IMPLEMENTATION_STATUS.md` for deviations from the PRD's reference architecture.

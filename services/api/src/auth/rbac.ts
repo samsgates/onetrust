@@ -9,6 +9,7 @@ export type Role = (typeof ROLES)[number];
 export const PERMISSIONS = [
   'agents:read', 'agents:write', 'agents:transition', 'agents:import', 'agents:keys',
   'discovery:run', 'discovery:resolve',
+  'mcp:read', 'mcp:write', 'mcp:approve',
   'intake:read', 'intake:submit', 'intake:review', 'intake:approve', 'intake:cohorts',
   'policies:read', 'policies:write', 'policies:activate',
   'access:read', 'access:write',
@@ -29,7 +30,7 @@ export const PERMISSIONS = [
 export type Permission = (typeof PERMISSIONS)[number];
 
 const READ_ALL: Permission[] = [
-  'agents:read', 'intake:read', 'policies:read', 'access:read', 'compliance:read', 'contracts:read',
+  'agents:read', 'mcp:read', 'intake:read', 'policies:read', 'access:read', 'compliance:read', 'contracts:read',
   'ledger:read', 'telemetry:read', 'costs:read', 'findings:read', 'recommendations:read', 'actions:read',
   'portfolio:read', 'connectors:read', 'approvals:read', 'notifications:read'
 ];
@@ -38,14 +39,14 @@ const READ_ALL: Permission[] = [
 export const ROLE_PERMISSIONS: Record<Role, Permission[]> = {
   tenant_admin: [...PERMISSIONS],
   governance_lead: [
-    ...READ_ALL, 'agents:write', 'agents:transition', 'agents:import', 'discovery:run', 'discovery:resolve',
+    ...READ_ALL, 'agents:write', 'agents:transition', 'agents:import', 'discovery:run', 'discovery:resolve', 'mcp:write', 'mcp:approve',
     'intake:submit', 'intake:review', 'intake:approve', 'intake:cohorts', 'policies:write', 'policies:activate',
     'access:write', 'risk:assess', 'risk:override', 'compliance:write', 'evidence:generate', 'contracts:write',
     'findings:write', 'recommendations:decide', 'actions:create', 'actions:approve', 'portfolio:write',
     'approvals:decide', 'audit:read'
   ],
   security_analyst: [
-    ...READ_ALL, 'agents:transition', 'agents:keys', 'access:write', 'risk:assess', 'intake:review',
+    ...READ_ALL, 'agents:transition', 'agents:keys', 'mcp:approve', 'access:write', 'risk:assess', 'intake:review',
     'findings:write', 'actions:create', 'actions:approve', 'killswitch:execute', 'approvals:decide', 'audit:read'
   ],
   business_owner: [
@@ -53,7 +54,7 @@ export const ROLE_PERMISSIONS: Record<Role, Permission[]> = {
     'recommendations:decide', 'actions:create', 'actions:approve', 'approvals:decide', 'events:ingest'
   ],
   agent_owner: [
-    ...READ_ALL, 'agents:write', 'agents:transition', 'agents:keys', 'intake:submit', 'contracts:write',
+    ...READ_ALL, 'agents:write', 'agents:transition', 'agents:keys', 'mcp:write', 'intake:submit', 'contracts:write',
     'recommendations:decide', 'actions:create', 'actions:approve', 'approvals:decide', 'risk:assess', 'experiments:write'
   ],
   finops_analyst: [
@@ -61,11 +62,11 @@ export const ROLE_PERMISSIONS: Record<Role, Permission[]> = {
     'events:ingest', 'approvals:decide'
   ],
   platform_engineer: [
-    ...READ_ALL, 'agents:write', 'agents:import', 'agents:keys', 'discovery:run', 'discovery:resolve',
+    ...READ_ALL, 'agents:write', 'agents:import', 'agents:keys', 'discovery:run', 'discovery:resolve', 'mcp:write',
     'connectors:write', 'events:ingest', 'costs:write', 'experiments:write', 'intake:submit'
   ],
   auditor: [...READ_ALL, 'audit:read', 'evidence:generate', 'ledger:export'],
-  viewer: ['agents:read', 'ledger:read', 'portfolio:read', 'contracts:read', 'notifications:read', 'telemetry:read']
+  viewer: ['agents:read', 'mcp:read', 'ledger:read', 'portfolio:read', 'contracts:read', 'notifications:read', 'telemetry:read']
 };
 
 export interface RoleGrant { role: Role; bu_ids: string[] | null }

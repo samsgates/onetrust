@@ -55,6 +55,19 @@ public class GatewayTests
     }
 
     [Fact]
+    public async Task ChecksMcpToolCallsAgainstTheRegistry()
+    {
+        var (gw, h) = Make();
+        h.Decide.Enqueue((200, """{"decision":"deny","decision_id":"d1","reasons":["MCP tool not approved"]}"""));
+        Assert.Equal("https://gw.example.com/mcp/github%20tools", gw.McpUrl("github tools"));
+        await Assert.ThrowsAsync<BlockedException>(() => gw.CheckMcpToolAsync("github", "create_issue", new Dictionary<string, object?> { ["repo"] = "a/b" }, "write"));
+        var body = h.Seen[0].Body;
+        Assert.Contains("\"action\":{\"tool\":\"github.create_issue\",\"operation\":\"write\"}", body);
+        Assert.Contains("\"mcp_server\":\"github\"", body);
+        Assert.Throws<ArgumentException>(() => DecideRequest.McpToolCall("", "x"));
+    }
+
+    [Fact]
     public async Task CheckThrowsOnDeny()
     {
         var (gw, h) = Make();

@@ -78,6 +78,20 @@ public final class Gateway {
         return h;
     }
 
+    /**
+     * The governed URL of a registered MCP server: point the agent's MCP client here (streamable
+     * HTTP) with {@link #proxyHeaders()}. The gateway lets through approved servers and tools only.
+     */
+    public String mcpUrl(String server) { return url + "/mcp/" + URLEncoder.encode(server, StandardCharsets.UTF_8).replace("+", "%20"); }
+
+    /** Checks one MCP tool call made directly to the server; throws {@link Blocked} when refused. */
+    public Decision checkMcpTool(String server, String tool, Map<String, Object> arguments, String operation) {
+        DecideRequest r = DecideRequest.mcpToolCall(server, tool);
+        if (arguments != null) r.resource(arguments);
+        if (operation != null) r.operation(operation);
+        return check(r);
+    }
+
     /** A client for a sub-agent running in this process, with the context {@link #delegate} returned. */
     public Gateway forSubAgent(String subAgentKey, Delegation ctx) {
         Builder b = new Builder();

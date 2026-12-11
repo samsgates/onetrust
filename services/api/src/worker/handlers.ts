@@ -20,6 +20,7 @@ import { intelligence } from '../services/intelligence.js';
 import { telemetry } from '../services/clickhouse.js';
 import { raiseFinding } from '../domain/change/findings.js';
 import { dispatchOutbox, deliverWebhooks } from './webhooks.js';
+import { runMcpDiscovery } from '../domain/mcp/discovery.js';
 
 export type Handler = (db: Db, tenantId: string, payload: any) => Promise<unknown>;
 
@@ -67,6 +68,8 @@ export const HANDLERS: Record<string, Handler> = {
     const recs = await generateRecommendations(db, t);
     return { findings: found, recommendations: recs };
   },
+  // Shadow MCP: servers seen in agent telemetry or declarations that are not in the registry.
+  'mcp.discovery': async (db, t, p) => runMcpDiscovery(db, t, p.hours),
   'action.execute': async (db, t, p) => executeAction(db, t, p.action_id),
   'action.verify': async (db, t, p) => verifyAction(db, t, p.action_id, p.window_days),
   'experiments.guard': async (db, t) => checkExperiments(db, t),

@@ -49,6 +49,7 @@ storage:
 
 gateway:
   mcpServers: ""                 # name=url,name=url; credentials from Vault (mcp-<name>) or secret key mcp-auth-<name>
+  mcpRegistryEndpoints: true     # also reach servers registered in the MCP registry at their endpoint URL
   upstreamsJson: ""              # override model upstreams (JSON); styles openai, anthropic, bedrock, vertex
   # Agents never hold provider keys. Leave false so an agent's own x-provider-authorization is
   # never forwarded; tenants must also opt in (Admin, Tenant) when this is true.

@@ -114,3 +114,38 @@ def test_delegation_context_from_incoming_headers():
     assert ctx == DelegationContext(parent_agent="mid", root_agent="root", depth=2, chain=("root", "mid"))
     assert DelegationContext.from_headers({"content-type": "x"}) is None
     assert ctx.headers()["x-agent-delegation-chain"] == "root,mid"
+
+
+def test_check_mcp_tool_sends_server_and_blocks():
+    seen = {}
+    def h(req: httpx.Request):
+        import json
+        seen["body"] = json.loads(req.read())
+        return httpx.Response(200, json={"decision_id": "d", "decision": "deny", "reasons": ["MCP server not registered"]})
+    g = gw(h)
+    assert g.mcp_url("github tools") == "https://gw.test/mcp/github%20tools"
+    with pytest.raises(Blocked):
+        g.check_mcp_tool("github", "create_issue", arguments={"repo": "a/b"}, operation="write")
+    assert seen["body"]["mcp_server"] == "github"
+    assert seen["body"]["action"] == {"tool": "github.create_issue", "operation": "write"}
+    assert seen["body"]["resource"] == {"repo": "a/b"}
+
+
+def test_guard_mcp_tool_and_control_plane_registry():
+    g = gw(lambda r: httpx.Response(200, json={"decision_id": "d", "decision": "allow", "reasons": []}))
+
+    @g.guard_mcp_tool("github", "search")
+    def search(q: str) -> int:
+        return len(q)
+    assert search(q="abc") == 3
+
+    seen = []
+    def h(req: httpx.Request):
+        import json
+        seen.append((req.method, req.url.path, json.loads(req.read() or b"null")))
+        return httpx.Response(201, json={"server_id": "s1", "slug": "github"})
+    cp = ControlPlane("https://cp.test", "tok", client=httpx.Client(transport=httpx.MockTransport(h)))
+    cp.register_mcp_server(name="GitHub", endpoint_url="https://mcp.example/github", tools=["search", {"name": "create_issue", "operation": "write"}], submit=True, owner_id="o1")
+    m, path, body = seen[0]
+    assert (m, path) == ("POST", "/v1/mcp-servers")
+    assert body["tools"] == [{"name": "search"}, {"name": "create_issue", "operation": "write"}] and body["submit"] is True

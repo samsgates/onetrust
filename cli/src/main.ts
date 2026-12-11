@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Api, loadConfig, saveConfig } from './client.js';
-import { parseManifest } from './manifest.js';
+import { parseManifest, parseMcpManifest } from './manifest.js';
 import { connect, writeSecretFile } from './connect.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -31,6 +31,15 @@ const HELP = `${brand.cliName}: command line for ${brand.name}
   audit verify                               Check the tamper-evident hash chain
   audit export -o audit.jsonl
   bundles rebuild                            Rebuild and sign the policy bundle now
+  mcp list [--status Approved]               MCP servers in the registry
+  mcp get <id|slug>                          One server with its tools, agents and sightings
+  mcp apply -f server.yaml [--submit]        Register or update a server and its tools (kind McpServer)
+  mcp submit <id|slug> [--note "..."]        Send for approval; the catalogued tools are approved with it
+  mcp suspend|reinstate|restrict|retire <id|slug> --reason "..."
+  mcp approve-tool|block-tool <id|slug> <tool> [--note "..."]
+  mcp sightings [--status open|all]          MCP servers agents use that are not registered
+  mcp scan                                   Look for unregistered MCP servers in telemetry now
+  mcp usage <id|slug> [--hours 168]          Calls, blocks, errors, latency and cost per tool
 
 Environment: CT_API_URL and CT_API_KEY override the saved login. Output is JSON when --json is given.`;
 
@@ -46,6 +55,7 @@ export function args(argv: string[]) {
   return { pos, opt };
 }
 
+const enc = encodeURIComponent;
 const need = (v: unknown, what: string): string => { if (typeof v !== 'string' || !v) throw new Error(`Missing ${what}`); return v; };
 
 function table(rows: Record<string, unknown>[], cols: string[]) {
@@ -174,6 +184,53 @@ export async function run(argv: string[], api?: Api, fetchImpl: typeof fetch = f
       return 0;
     }
     case 'bundles rebuild': out(await a.post('/v1/bundles/rebuild')); return 0;
+    case 'mcp list': {
+      const r = await a.get(`/v1/mcp-servers${opt.status ? `?status=${encodeURIComponent(String(opt.status))}` : ''}`);
+      if (opt.json) out(r.items); else table(r.items, ['slug', 'name', 'status', 'risk_tier', 'tools_approved', 'tools_pending', 'owner_name']);
+      return 0;
+    }
+    case 'mcp get': out(await a.get(`/v1/mcp-servers/${enc(need(arg, 'server id or slug'))}`)); return 0;
+    case 'mcp apply': {
+      const m = parseMcpManifest(readFileSync(need(opt.f, '-f file'), 'utf8'), brand.manifestApiVersion);
+      const existing = m.slug ? await a.get(`/v1/mcp-servers/${enc(m.slug)}`).catch((e: Error) => { if (/^404/.test(e.message)) return null; throw e; }) : null;
+      if (!existing) {
+        const r = await a.post('/v1/mcp-servers', { ...m, ...(opt.submit ? { submit: true } : {}) });
+        console.log(`Registered ${r.name} (${r.slug}), status ${r.status}. Gateway path /mcp/${r.slug}`);
+        return 0;
+      }
+      const { tools, slug: _slug, ...fields } = m;
+      await a.patch(`/v1/mcp-servers/${existing.server_id}`, fields);
+      if (tools.length) await a.put(`/v1/mcp-servers/${existing.server_id}/tools`, { tools });
+      const r = opt.submit && ['Discovered', 'Rejected'].includes(existing.status) ? await a.post(`/v1/mcp-servers/${existing.server_id}/submit`, {}) : await a.get(`/v1/mcp-servers/${existing.server_id}`);
+      console.log(`Updated ${r.name} (${r.slug}), status ${r.status}`);
+      return 0;
+    }
+    case 'mcp submit': {
+      const r = await a.post(`/v1/mcp-servers/${enc(need(arg, 'server id or slug'))}/submit`, opt.note ? { note: opt.note } : {});
+      console.log(`${r.name} is ${r.status}${r.approval_request_id ? `; approval request ${r.approval_request_id}` : ''}`);
+      return 0;
+    }
+    case 'mcp suspend': case 'mcp reinstate': case 'mcp restrict': case 'mcp retire': {
+      const to = { suspend: 'Suspended', reinstate: 'Approved', restrict: 'Restricted', retire: 'Retired' }[cmd as 'suspend'];
+      const r = await a.post(`/v1/mcp-servers/${enc(need(arg, 'server id or slug'))}/transitions`, { to, reason: need(opt.reason, '--reason') });
+      console.log(`${r.name ?? arg} is ${r.status ?? to}`);
+      return 0;
+    }
+    case 'mcp approve-tool': case 'mcp block-tool': {
+      const tool = need(pos[3], 'tool name');
+      const r = await a.post(`/v1/mcp-servers/${enc(need(arg, 'server id or slug'))}/tools/${enc(tool)}/decision`,
+        { status: cmd === 'approve-tool' ? 'Approved' : 'Blocked', ...(opt.note ? { note: opt.note } : {}) });
+      console.log(`${tool}: ${r.status}`);
+      return 0;
+    }
+    case 'mcp sightings': {
+      const r = await a.get(`/v1/mcp/sightings?status=${encodeURIComponent(String(opt.status ?? 'open'))}`);
+      if (opt.json) out(r.items);
+      else table(r.items.map((s: any) => ({ ...s, agents: (s.agent_names ?? []).join(', '), tools: (s.tools ?? []).length })), ['sighting_id', 'server_key', 'source', 'calls', 'tools', 'agents', 'status']);
+      return 0;
+    }
+    case 'mcp scan': out(await a.post('/v1/mcp/discovery/scan', {})); return 0;
+    case 'mcp usage': out(await a.get(`/v1/mcp-servers/${enc(need(arg, 'server id or slug'))}/usage?hours=${Number(opt.hours ?? 168)}`)); return 0;
     default:
       console.error(`Unknown command "${pos.join(' ')}"\n\n${HELP}`);
       return 64;

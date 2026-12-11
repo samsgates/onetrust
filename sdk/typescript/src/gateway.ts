@@ -57,6 +57,8 @@ export interface DecideInput {
   resource?: Record<string, unknown>;
   traceId?: string;
   context?: Record<string, unknown>;
+  /** The registered MCP server (slug) the tool belongs to. Implied for "<slug>.<tool>" names on registered servers. */
+  mcpServer?: string;
 }
 
 export interface GatewayOptions {
@@ -105,6 +107,14 @@ export class Gateway {
     return { 'x-agent-key': this.key, ...(this.delegation ? delegationHeaders(this.delegation) : {}) };
   }
 
+  /**
+   * The governed URL of a registered MCP server: point the agent's MCP client here (streamable
+   * HTTP) with `proxyHeaders()`. The gateway lets through approved servers and tools only.
+   */
+  mcpUrl(server: string): string {
+    return `${this.url}/mcp/${encodeURIComponent(server)}`;
+  }
+
   /** A client for a sub-agent running in this process, with the context `delegate()` returned. */
   forSubAgent(agentKey: string, delegation: DelegationContext): Gateway {
     return new Gateway({ url: this.url, agentKey, timeoutMs: this.timeoutMs, failOpen: this.failOpen, fetch: this.f, delegation });
@@ -119,7 +129,7 @@ export class Gateway {
     if (i.tool) action.tool = i.tool;
     if (i.operation) action.operation = i.operation;
     if (i.phase === 'delegate' && !i.targetAgent) throw new Error('phase delegate needs targetAgent');
-    const body = { phase: i.phase, action, model: i.model, content: i.content, resource: i.resource, trace_id: i.traceId, context: i.context, target_agent: i.targetAgent };
+    const body = { phase: i.phase, action, model: i.model, content: i.content, resource: i.resource, trace_id: i.traceId, context: i.context, target_agent: i.targetAgent, mcp_server: i.mcpServer };
     let r: Response;
     try {
       r = await this.call('/v1/decide', { method: 'POST', body: JSON.stringify(body) });
@@ -172,6 +182,23 @@ export class Gateway {
     const ctx = d.delegation?.headers ? delegationFromHeaders(d.delegation.headers) : undefined;
     if (!ctx) throw new Blocked({ ...d, decision: 'deny', reasons: ['gateway returned no delegation context'] });
     return ctx;
+  }
+
+  /**
+   * Check one MCP tool call when the agent talks to the server directly (not through `mcpUrl()`):
+   * the registry (server approved, tool approved, read-only when restricted), the agent's own
+   * tool permissions and policies. Throws Blocked when refused; waits when a person must approve.
+   */
+  async checkMcpTool(server: string, tool: string, o: { arguments?: Record<string, unknown>; operation?: 'read' | 'write'; traceId?: string } = {}): Promise<Decision> {
+    return this.check({ phase: 'tool_call', tool: `${server}.${tool}`, mcpServer: server, operation: o.operation, resource: o.arguments, traceId: o.traceId });
+  }
+
+  /** Wrap an MCP tool invocation so every call is governed (see `checkMcpTool`). */
+  guardMcpTool<A extends Record<string, unknown>, R>(server: string, tool: string, fn: (args: A) => Promise<R> | R, o: { operation?: 'read' | 'write' } = {}) {
+    return async (args: A): Promise<R> => {
+      await this.checkMcpTool(server, tool, { arguments: args, operation: o.operation });
+      return fn(args);
+    };
   }
 
   /** Wrap a tool function so every call is governed. */

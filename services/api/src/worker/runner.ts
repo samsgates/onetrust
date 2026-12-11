@@ -41,6 +41,7 @@ const SCHEDULES: { name: string; everySeconds: number; kind: string; payload?: (
   { name: 'ledger.nightly', everySeconds: 86400, kind: 'ledger.compute_all', payload: () => { const d = new Date(Date.now() - 86400_000); const f = new Date(Date.now() - 8 * 86400_000); return { from: f.toISOString().slice(0, 10), to: d.toISOString().slice(0, 10) }; } },
   { name: 'findings.detect', everySeconds: 6 * 3600, kind: 'findings.detect' },
   { name: 'discovery', everySeconds: 6 * 3600, kind: 'discovery.start' },
+  { name: 'mcp.discovery', everySeconds: 6 * 3600, kind: 'mcp.discovery' },
   { name: 'recertification', everySeconds: 86400, kind: 'governance.recertification_scan' },
   { name: 'audit.anchor', everySeconds: 86400, kind: 'audit.anchor' },
   { name: 'retention', everySeconds: 86400, kind: 'maintenance.retention' }

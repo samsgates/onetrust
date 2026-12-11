@@ -5,6 +5,7 @@ import os
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Mapping
+from urllib.parse import quote
 
 import httpx
 
@@ -133,6 +134,12 @@ class Gateway:
         h.pop("content-type", None)
         return h
 
+    def mcp_url(self, server: str) -> str:
+        """The governed URL of a registered MCP server. Point the agent's MCP client here
+        (streamable HTTP) with ``proxy_headers()``; the gateway lets through approved servers and
+        tools only."""
+        return f"{self.url}/mcp/{quote(server, safe='')}"
+
     def for_sub_agent(self, agent_key: str, delegation: DelegationContext) -> "Gateway":
         """A client for a sub-agent that runs in this process (an in-process harness), sharing
         the HTTP connection pool. Use the context ``delegate()`` returned for that sub-agent."""
@@ -140,7 +147,7 @@ class Gateway:
 
     def decide(self, phase: str, *, tool: str | None = None, operation: str | None = None, model: str | None = None,
                content: Iterable[str] | None = None, resource: dict[str, Any] | None = None, trace_id: str | None = None,
-               context: dict[str, Any] | None = None, target_agent: str | None = None) -> Decision:
+               context: dict[str, Any] | None = None, target_agent: str | None = None, mcp_server: str | None = None) -> Decision:
         if phase not in ("model_call", "tool_call", "output", "delegate"):
             raise ValueError("phase must be model_call, tool_call, output or delegate")
         if phase == "delegate" and not target_agent:
@@ -158,6 +165,8 @@ class Gateway:
             body["trace_id"] = trace_id
         if context:
             body["context"] = context
+        if mcp_server:
+            body["mcp_server"] = mcp_server
         try:
             r = self._http.post(f"{self.url}/v1/decide", json=body, headers=self._headers())
         except httpx.HTTPError:
@@ -216,6 +225,23 @@ class Gateway:
         if ctx is None:
             raise Blocked(Decision(decision_id=d.decision_id, decision="deny", reasons=["gateway returned no delegation context"], raw=d.raw))
         return ctx
+
+    def check_mcp_tool(self, server: str, tool: str, *, arguments: dict[str, Any] | None = None, operation: str | None = None,
+                       trace_id: str | None = None) -> Decision:
+        """Check one MCP tool call when the agent talks to the server directly: the registry
+        (server and tool approved, read-only when restricted), the agent's tool permissions and
+        policies. Raises ``Blocked`` when refused; waits when a person must approve."""
+        return self.check("tool_call", tool=f"{server}.{tool}", mcp_server=server, operation=operation, resource=arguments, trace_id=trace_id)
+
+    def guard_mcp_tool(self, server: str, tool: str, *, operation: str | None = None):
+        """Decorator: govern a function that calls one MCP tool with keyword arguments."""
+        def wrap(fn: Callable[..., Any]) -> Callable[..., Any]:
+            @functools.wraps(fn)
+            def inner(**kwargs: Any) -> Any:
+                self.check_mcp_tool(server, tool, arguments=kwargs, operation=operation)
+                return fn(**kwargs)
+            return inner
+        return wrap
 
     def guard_tool(self, tool: str, *, operation: str | None = None, resource: Callable[..., dict[str, Any]] | None = None):
         """Decorator: govern a tool function. ``resource`` maps the call's arguments to resource attributes."""

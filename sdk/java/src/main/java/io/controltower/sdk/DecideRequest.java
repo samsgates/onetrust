@@ -16,6 +16,7 @@ public final class DecideRequest {
     String traceId;
     Map<String, Object> context;
     String targetAgent;
+    String mcpServer;
 
     private DecideRequest(String phase) { this.phase = phase; }
 
@@ -26,6 +27,15 @@ public final class DecideRequest {
     public static DecideRequest delegate(String targetAgent) {
         if (targetAgent == null || targetAgent.isBlank()) throw new IllegalArgumentException("phase delegate needs a target agent");
         DecideRequest r = new DecideRequest("delegate"); r.targetAgent = targetAgent; return r;
+    }
+
+    /**
+     * A call to one tool of a registered MCP server, checked against the registry (server and tool
+     * approved, read-only when restricted) as well as the agent's permissions and policies.
+     */
+    public static DecideRequest mcpToolCall(String server, String tool) {
+        if (server == null || server.isBlank() || tool == null || tool.isBlank()) throw new IllegalArgumentException("an MCP tool call needs a server and a tool");
+        DecideRequest r = toolCall(server + "." + tool); r.mcpServer = server; return r;
     }
 
     /** read or write; inferred from the tool name by the gateway when omitted. */
@@ -51,6 +61,7 @@ public final class DecideRequest {
         if (traceId != null) body.put("trace_id", traceId);
         if (context != null) body.put("context", context);
         if (targetAgent != null) body.put("target_agent", targetAgent);
+        if (mcpServer != null) body.put("mcp_server", mcpServer);
         return body;
     }
 }

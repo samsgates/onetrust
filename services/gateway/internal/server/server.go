@@ -19,6 +19,7 @@ import (
 	"platform/gateway/internal/bundle"
 	"platform/gateway/internal/config"
 	"platform/gateway/internal/creds"
+	"platform/gateway/internal/events"
 	"platform/gateway/internal/fga"
 	"platform/gateway/internal/policy"
 )
@@ -33,6 +34,8 @@ type Server struct {
 	Registry *prometheus.Registry
 	Creds    *creds.Resolver
 	Google   *creds.GoogleTokens
+	// MCPCalls records every MCP tools/call (telemetry.mcp_calls); nil or disabled skips it.
+	MCPCalls *events.MCPSink
 
 	decisions *prometheus.CounterVec
 	latency   *prometheus.HistogramVec
@@ -107,7 +110,8 @@ func (s *Server) Internal() http.Handler {
 		var out []map[string]any
 		for _, t := range s.Store.All() {
 			out = append(out, map[string]any{"tenant_id": t.Manifest.TenantID, "revision": t.Revision, "sha256": t.SHA256, "loaded_at": t.LoadedAt, "checked_at": t.CheckedAt,
-				"stale": t.Stale(time.Now()), "policies": len(t.Manifest.Policies), "agents": len(t.Manifest.Agents), "policy_errors": t.Policies.Errors})
+				"stale": t.Stale(time.Now()), "policies": len(t.Manifest.Policies), "agents": len(t.Manifest.Agents), "policy_errors": t.Policies.Errors,
+				"mcp_enforcement": t.MCPMode(), "mcp_servers": len(t.Manifest.MCPServers)})
 		}
 		writeJSON(w, 200, map[string]any{"items": out})
 	}))

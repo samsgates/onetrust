@@ -28,7 +28,8 @@ export function Pill({ tone, children, dot = true }: { tone?: Tone; children: Re
 const STATUS_TONES: Record<string, Tone> = {
   'On target': 'pos', Active: 'pos', Healthy: 'pos', healthy: 'pos', approved: 'pos', Met: 'pos', met: 'pos', verified: 'pos', executed: 'pos', live: 'pos', completed: 'pos', enforce: 'info', allow: 'pos', ok: 'pos', succeeded: 'pos', Allowed: 'pos',
   Watch: 'warn', Estimated: 'info', 'Partly met': 'warn', partial: 'warn', Lagging: 'warn', degraded: 'warn', pending: 'warn', in_review: 'warn', pending_approval: 'warn', monitor: 'warn', Intake: 'info', Registered: 'info', Approved: 'info', redact: 'warn', route: 'info', throttle: 'warn', require_approval: 'warn', medium: 'warn', open: 'warn', planned: undefined, Restricted: 'warn', draft: undefined, executing: 'info', Discovered: 'info',
-  'Below target': 'neg', Error: 'neg', error: 'neg', failed: 'neg', rejected: 'neg', Gap: 'neg', gap: 'neg', deny: 'neg', high: 'neg', critical: 'neg', Paused: 'neg', Retired: undefined, 'No contract': undefined, breached: 'neg', expired: 'neg'
+  'Below target': 'neg', Error: 'neg', error: 'neg', failed: 'neg', rejected: 'neg', Gap: 'neg', gap: 'neg', deny: 'neg', high: 'neg', critical: 'neg', Paused: 'neg', Retired: undefined, 'No contract': undefined, breached: 'neg', expired: 'neg',
+  Suspended: 'neg', Rejected: 'neg', Blocked: 'neg', Unregistered: 'neg', Pending: 'warn', Uncatalogued: 'warn', low: undefined
 };
 export function StatusPill({ status, label }: { status: string | null | undefined; label?: string }) {
   if (!status) return <span className="muted">—</span>;

@@ -37,4 +37,39 @@ describe('cli', () => {
     expect(code).toBe(2);
     log.mockRestore();
   });
+  it('applies an MCP server manifest: registers when new, updates and re-catalogues when it exists', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cli-'));
+    const file = join(dir, 'gh.yaml');
+    writeFileSync(file, 'apiVersion: controltower/v1\nkind: McpServer\nmetadata: { name: GitHub, slug: github }\nspec:\n  endpoint_url: https://mcp.example.com/github\n  tools: [search_issues, { name: create_issue, operation: write }]\n');
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const fresh = vi.fn()
+      .mockResolvedValueOnce(res({ type: 'about:blank', title: 'Not found' }, 404))
+      .mockResolvedValueOnce(res({ server_id: 's1', name: 'GitHub', slug: 'github', status: 'Intake' }, 201));
+    expect(await run(['mcp', 'apply', '-f', file, '--submit'], new Api({ url: 'https://api', apiKey: 'k' }, fresh))).toBe(0);
+    const created = JSON.parse(fresh.mock.calls[1][1].body);
+    expect(created).toMatchObject({ name: 'GitHub', slug: 'github', submit: true, tools: [{ name: 'search_issues' }, { name: 'create_issue', operation: 'write' }] });
+
+    const existing = vi.fn()
+      .mockResolvedValueOnce(res({ server_id: 's1', slug: 'github', status: 'Approved' }))
+      .mockResolvedValueOnce(res({ server_id: 's1' }))
+      .mockResolvedValueOnce(res({ tools: [] }))
+      .mockResolvedValueOnce(res({ server_id: 's1', name: 'GitHub', slug: 'github', status: 'Approved' }));
+    expect(await run(['mcp', 'apply', '-f', file, '--submit'], new Api({ url: 'https://api', apiKey: 'k' }, existing))).toBe(0);
+    expect(existing.mock.calls.map((c) => `${c[1].method} ${c[0]}`)).toEqual([
+      'GET https://api/v1/mcp-servers/github', 'PATCH https://api/v1/mcp-servers/s1', 'PUT https://api/v1/mcp-servers/s1/tools', 'GET https://api/v1/mcp-servers/s1'
+    ]);
+    expect(JSON.parse(existing.mock.calls[1][1].body)).not.toHaveProperty('tools');
+    log.mockRestore();
+  });
+  it('suspends a server and decides on a tool', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const f = vi.fn().mockResolvedValueOnce(res({ name: 'GitHub', status: 'Suspended' })).mockResolvedValueOnce(res({ status: 'Blocked' }));
+    const api = new Api({ url: 'https://api', apiKey: 'k' }, f);
+    expect(await run(['mcp', 'suspend', 'github', '--reason', 'incident 42'], api)).toBe(0);
+    expect(JSON.parse(f.mock.calls[0][1].body)).toEqual({ to: 'Suspended', reason: 'incident 42' });
+    expect(await run(['mcp', 'block-tool', 'github', 'delete_repo'], api)).toBe(0);
+    expect(f.mock.calls[1][0]).toBe('https://api/v1/mcp-servers/github/tools/delete_repo/decision');
+    await expect(run(['mcp', 'suspend', 'github'], api)).rejects.toThrow(/--reason/);
+    log.mockRestore();
+  });
 });
