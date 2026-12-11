@@ -32,12 +32,13 @@ export function internalRoutes(r: Router) {
   });
   r.route('GET', '/internal/signing-key', null, async () => ({ key_id: signer().keyId, public_key_pem: signer().publicKeyPem }));
 
-  // Directory for telemetry attribution: links, key prefixes, sampling, content capture, model prices.
+  // Directory for telemetry attribution: links, key prefixes, sub-agent members, sampling, content capture, model prices.
   r.route('GET', '/internal/directory', null, async (ctx) => ctx.tx(async (db) => ({
     tenant_id: ctx.tenantId,
     agents: await many(db, `SELECT a.agent_id, a.slug, a.name, a.platform, a.lifecycle_state, a.sampling_rate, a.content_capture, a.content_retention_days, a.current_version_id,
         coalesce((SELECT jsonb_agg(jsonb_build_object('platform', pl.platform, 'platform_agent_id', pl.platform_agent_id, 'identity_id', pl.identity_id, 'fingerprint', pl.endpoint_fingerprint)) FROM platform_link pl WHERE pl.agent_id = a.agent_id), '[]') AS links,
-        coalesce((SELECT jsonb_agg(jsonb_build_object('prefix', k.prefix, 'sha256', k.key_hash)) FROM agent_key k WHERE k.agent_id = a.agent_id AND k.revoked_at IS NULL AND k.expires_at > now()), '[]') AS keys
+        coalesce((SELECT jsonb_agg(jsonb_build_object('prefix', k.prefix, 'sha256', k.key_hash)) FROM agent_key k WHERE k.agent_id = a.agent_id AND k.revoked_at IS NULL AND k.expires_at > now()), '[]') AS keys,
+        coalesce((SELECT jsonb_agg(m.member_agent_id) FROM agent_member m WHERE m.parent_agent_id = a.agent_id), '[]') AS members
       FROM agent a WHERE a.lifecycle_state <> 'Retired'`),
     models: await many(db, `SELECT provider, name, input_price_per_1k, output_price_per_1k, currency FROM model`)
   })));

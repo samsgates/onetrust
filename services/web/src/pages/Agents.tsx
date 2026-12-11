@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { RegisterAgent } from '../components/AgentForm';
 import { Page } from '../components/Layout';
-import { Card, Empty, ErrorBox, Field, Loading, Modal, StatusPill } from '../components/ui';
+import { Card, Empty, ErrorBox, Field, Loading, Modal, Pill, StatusPill } from '../components/ui';
 import { download, get, post, qs } from '../lib/api';
 import { CATEGORY_LABELS, categoryLabel, money, PLATFORM_LABELS, platformLabel } from '../lib/format';
 import { useSession } from '../lib/session';
@@ -84,7 +84,7 @@ export default function Agents() {
                 {(list.data?.items ?? []).map((a: any) => (
                   <tr key={a.agent_id} className="clickable" onClick={() => nav(`/agents/${a.agent_id}`)}>
                     <td onClick={(e) => e.stopPropagation()}><input type="checkbox" aria-label={`Select ${a.name}`} checked={selected.has(a.agent_id)} onChange={() => toggle(a.agent_id)} /></td>
-                    <td><strong>{a.name}</strong><div className="muted small">{a.bu_name ?? 'No business unit'}</div></td>
+                    <td><strong>{a.name}</strong>{a.member_count > 0 && <> <Pill>Orchestrates {a.member_count}</Pill></>}<div className="muted small">{a.bu_name ?? 'No business unit'}{(a.member_of ?? []).length > 0 ? ` · member of ${a.member_of.join(', ')}` : ''}</div></td>
                     <td>{platformLabel(a.platform)}</td>
                     <td>{categoryLabel(a.category)}</td>
                     <td>{a.owner_name ?? <span className="warn">Unassigned</span>}{a.owner_status && a.owner_status !== 'active' ? <div className="small neg">Owner {a.owner_status}</div> : null}</td>

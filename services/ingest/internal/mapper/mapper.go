@@ -6,6 +6,8 @@ package mapper
 
 import (
 	"encoding/hex"
+	"hash/fnv"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -15,7 +17,7 @@ import (
 )
 
 // Version identifies this mapping table; it is stored on every run.
-const Version = "genai-map-3"
+const Version = "genai-map-4"
 
 // Names is the attribute lookup table. The prefix "{brand}" is replaced with the brand slug.
 var Names = map[string][]string{
@@ -26,19 +28,21 @@ var Names = map[string][]string{
 	"output_tokens": {"gen_ai.usage.output_tokens", "gen_ai.usage.completion_tokens", "llm.token_count.completion"},
 	"agent_id":      {"{brand}.agent.id", "gen_ai.agent.id", "agent.id"},
 	"agent_name":    {"gen_ai.agent.name", "agent.name"},
-	"tool":          {"gen_ai.tool.name", "tool.name"},
-	"content_in":    {"gen_ai.input.messages", "gen_ai.prompt", "llm.input_messages", "input.value"},
-	"content_out":   {"gen_ai.output.messages", "gen_ai.completion", "llm.output_messages", "output.value"},
-	"environment":   {"deployment.environment.name", "deployment.environment"},
-	"service":       {"service.name"},
-	"platform":      {"{brand}.platform", "cloud.platform"},
-	"identity":      {"{brand}.identity.id", "microsoft.agent.identity_id", "aws.iam.role.arn", "gcp.service_account"},
-	"endpoint":      {"server.address", "url.full", "http.url"},
-	"experiment":    {"{brand}.experiment.key"},
-	"variant":       {"{brand}.experiment.variant"},
-	"quality":       {"{brand}.quality.score", "gen_ai.evaluation.score.value", "gen_ai.evaluation.score"},
-	"hitl":          {"{brand}.hitl"},
-	"run_id":        {"{brand}.run.id", "gen_ai.conversation.id"},
+	// Multi-agent systems: the agent that delegated work to this span's agent (when the span says so).
+	"parent_agent_id": {"{brand}.agent.parent.id", "agent.parent.id"},
+	"tool":            {"gen_ai.tool.name", "tool.name"},
+	"content_in":      {"gen_ai.input.messages", "gen_ai.prompt", "llm.input_messages", "input.value"},
+	"content_out":     {"gen_ai.output.messages", "gen_ai.completion", "llm.output_messages", "output.value"},
+	"environment":     {"deployment.environment.name", "deployment.environment"},
+	"service":         {"service.name"},
+	"platform":        {"{brand}.platform", "cloud.platform"},
+	"identity":        {"{brand}.identity.id", "microsoft.agent.identity_id", "aws.iam.role.arn", "gcp.service_account"},
+	"endpoint":        {"server.address", "url.full", "http.url"},
+	"experiment":      {"{brand}.experiment.key"},
+	"variant":         {"{brand}.experiment.variant"},
+	"quality":         {"{brand}.quality.score", "gen_ai.evaluation.score.value", "gen_ai.evaluation.score"},
+	"hitl":            {"{brand}.hitl"},
+	"run_id":          {"{brand}.run.id", "gen_ai.conversation.id"},
 }
 
 // legacy names, used to report which convention generation a span used.
@@ -61,7 +65,12 @@ type Span struct {
 	Platform, Identity, Endpoint  string
 	RunRef                        string
 	Semconv                       string
-	Attributes                    map[string]string
+	// Multi-agent attribution: OwnAgentRef is an agent id set on the span itself (not inherited
+	// from the resource), ParentAgentRef the delegating agent when the span names it, and
+	// ResourceKey identifies the process (resource) that exported the span.
+	OwnAgentRef, ParentAgentRef string
+	ResourceKey                 string
+	Attributes                  map[string]string
 }
 
 type Mapper struct {
@@ -159,6 +168,7 @@ func (m *Mapper) Map(rs *tracepb.ResourceSpans) []Span {
 	if r != nil {
 		attrs(r.Attributes, res)
 	}
+	rk := resourceKey(res)
 	var out []Span
 	for _, ss := range rs.GetScopeSpans() {
 		schema := ss.GetSchemaUrl()
@@ -171,10 +181,34 @@ func (m *Mapper) Map(rs *tracepb.ResourceSpans) []Span {
 				a[k] = v
 			}
 			attrs(sp.Attributes, a)
-			out = append(out, m.span(sp, a, schema))
+			s := m.span(sp, a, schema)
+			s.ResourceKey = rk
+			if len(sp.Attributes) > 0 {
+				own := make(map[string]string, len(sp.Attributes))
+				attrs(sp.Attributes, own)
+				s.OwnAgentRef, _ = m.first(own, "agent_id")
+			}
+			out = append(out, s)
 		}
 	}
 	return out
+}
+
+// resourceKey is a stable fingerprint of the exporting process's resource attributes.
+func resourceKey(res map[string]string) string {
+	keys := make([]string, 0, len(res))
+	for k := range res {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	h := fnv.New64a()
+	for _, k := range keys {
+		_, _ = h.Write([]byte(k))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(res[k]))
+		_, _ = h.Write([]byte{0})
+	}
+	return strconv.FormatUint(h.Sum64(), 36)
 }
 
 func (m *Mapper) span(sp *tracepb.Span, a map[string]string, schema string) Span {
@@ -209,6 +243,7 @@ func (m *Mapper) span(sp *tracepb.Span, a map[string]string, schema string) Span
 	s.OutputTokens, _ = strconv.ParseUint(get("output_tokens"), 10, 64)
 	s.AgentRef = get("agent_id")
 	s.AgentName = get("agent_name")
+	s.ParentAgentRef = get("parent_agent_id")
 	s.Tool = get("tool")
 	s.ContentIn = get("content_in")
 	s.ContentOut = get("content_out")

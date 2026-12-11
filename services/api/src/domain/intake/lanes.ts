@@ -1,3 +1,4 @@
+import { parseMemberAnswers } from './templates.js';
 import type { RiskSignals } from '../governance/risk.js';
 import { addBusinessDays } from '../../lib/time.js';
 
@@ -36,6 +37,12 @@ export function nextStage(stage: Stage, kind: 'new_build' | 'existing'): Stage |
 
 export interface CompletenessItem { key: string; label: string; done: boolean; required: boolean }
 
+/** The multi-agent template needs at least one valid member agent. */
+function validMembers(v: unknown): boolean {
+  const { members, errors } = parseMemberAnswers(v);
+  return members.length > 0 && errors.length === 0;
+}
+
 /** Completeness score (FR-INTK-04): lists missing fields and documents. */
 export function completeness(item: any, agent: any | null, opts: { contractReady: boolean; templateQuestions: string[] }): { score: number; items: CompletenessItem[] } {
   const a = { ...(item.answers ?? {}) };
@@ -47,7 +54,8 @@ export function completeness(item: any, agent: any | null, opts: { contractReady
     { key: 'data', label: 'Data classes and regions', required: true, done: Array.isArray(a.data_classes) && a.data_classes.length > 0 && Array.isArray(a.regions) && a.regions.length > 0 },
     { key: 'classification', label: 'Regulatory classification confirmed', required: true, done: !!item.confirmed_classification },
     { key: 'contract', label: 'Intent contract and evidence source', required: tier <= 2, done: opts.contractReady },
-    ...opts.templateQuestions.map((q) => ({ key: `q:${q}`, label: `Answer: ${q.replace(/_/g, ' ')}`, required: true, done: a[q] !== undefined && a[q] !== '' })),
+    ...opts.templateQuestions.map((q) => ({ key: `q:${q}`, label: `Answer: ${q.replace(/_/g, ' ')}`, required: true,
+      done: a[q] !== undefined && a[q] !== '' && !(Array.isArray(a[q]) && a[q].length === 0) && (q !== 'member_agents' || validMembers(a[q])) })),
     ...(item.channel === 'vendor' ? [
       { key: 'doc:vendor_questionnaire', label: 'Vendor questionnaire', required: true, done: docs.includes('vendor_questionnaire') },
       { key: 'doc:model_card', label: 'Model card', required: true, done: docs.includes('model_card') },

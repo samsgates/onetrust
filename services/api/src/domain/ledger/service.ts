@@ -100,14 +100,30 @@ export async function loadCosts(db: Db, tenantId: string, contract: any, day: st
     costs.push({ component: l.component, amount: Math.round(amount * 10000) / 10000, currency: l.currency, method: l.allocation_method === 'tag' ? 'billing_tag' : 'billing_rule',
       confidence: l.allocation_method === 'tag' ? 0.95 : 0.85, source_refs: [{ type: 'cost_line', id: l.cost_line_id }] });
   }
-  // Metered model cost from spans when no billed model lines exist for the day.
+  // Metered model cost from spans when no billed model lines exist for the day. Work this agent
+  // did as a sub-agent of another orchestrator is charged to that orchestrator, not here.
   if (!billedModel) {
+    const tp = { tenant_id: tenantId, agent_id: contract.agent_id, agent: contract.agent_id, day };
     const m = await telemetry().query<{ cost: number; tokens: number }>(
-      `SELECT sum(cost) AS cost, sum(tokens_in + tokens_out) AS tokens FROM agent_hourly WHERE tenant_id = {tenant_id:UUID} AND agent_id = {agent_id:UUID} AND toDate(hour) = toDate({day:String})`,
-      { tenant_id: tenantId, agent_id: contract.agent_id, day });
-    const cost = Number(m[0]?.cost ?? 0);
-    if (cost > 0) costs.push({ component: 'model', amount: Math.round(cost * 10000) / 10000, currency: 'USD', quantity: Number(m[0].tokens), unit: 'tokens', method: 'metered', confidence: 0.9,
+      `SELECT sum(cost) AS cost, sum(tokens_in + tokens_out) AS tokens FROM agent_hourly WHERE tenant_id = {tenant_id:UUID} AND agent_id = {agent_id:UUID} AND toDate(hour) = toDate({day:String})`, tp);
+    const out = await telemetry().query<{ cost: number; tokens: number }>(
+      `SELECT sum(cost) AS cost, sum(tokens) AS tokens FROM agent_edges_hourly WHERE tenant_id = {tenant_id:UUID} AND agent_id = {agent_id:UUID}
+       AND root_agent_id != {agent:String} AND toDate(hour) = toDate({day:String})`, tp);
+    const cost = Math.max(0, Number(m[0]?.cost ?? 0) - Number(out[0]?.cost ?? 0));
+    const tokens = Math.max(0, Number(m[0]?.tokens ?? 0) - Number(out[0]?.tokens ?? 0));
+    if (cost > 0) costs.push({ component: 'model', amount: Math.round(cost * 10000) / 10000, currency: 'USD', quantity: tokens, unit: 'tokens', method: 'metered', confidence: 0.9,
       source_refs: [{ type: 'agent_hourly', id: `${contract.agent_id}:${day}` }] });
+  }
+  // Multi-agent systems: model cost of sub-agents working for this orchestrator, one line per sub-agent.
+  const subs = await telemetry().query<{ agent_id: string; cost: number; tokens: number; runs: number }>(
+    `SELECT toString(agent_id) AS agent_id, sum(cost) AS cost, sum(tokens) AS tokens, sum(runs) AS runs FROM agent_edges_hourly
+     WHERE tenant_id = {tenant_id:UUID} AND root_agent_id = {agent:String} AND agent_id != {agent_id:UUID} AND toDate(hour) = toDate({day:String})
+     GROUP BY agent_id ORDER BY agent_id`, { tenant_id: tenantId, agent_id: contract.agent_id, agent: contract.agent_id, day });
+  for (const s of subs) {
+    const cost = Number(s.cost ?? 0);
+    if (cost <= 0) continue;
+    costs.push({ component: 'model', sub_agent_id: s.agent_id, amount: Math.round(cost * 10000) / 10000, currency: 'USD', quantity: Number(s.tokens ?? 0), unit: 'tokens',
+      method: 'metered_delegated', confidence: 0.9, source_refs: [{ type: 'agent_edges_hourly', id: `${contract.agent_id}>${s.agent_id}:${day}`, count: Number(s.runs ?? 0) }] });
   }
   // People in the loop.
   const hitl = contract.hitl ?? {};
@@ -168,23 +184,23 @@ export async function computeContractDay(db: Db, tenantId: string, contract: any
   }
   const desired: EntryDraft[] = [...benefitEntries(kpis, conf), ...costEntries(costs, contract.cost_components as CostComponent[])];
   const version = await one(db, `SELECT agent_version_id FROM agent_version WHERE agent_id = $1 AND valid_from < $2::date + 1 ORDER BY valid_from DESC LIMIT 1`, [contract.agent_id, day]);
-  const active = await many(db, `SELECT e.entry_id, e.entry_type, e.component, e.kpi_id, e.amount FROM ledger_entry e
+  const active = await many(db, `SELECT e.entry_id, e.entry_type, e.component, e.kpi_id, e.amount, e.sub_agent_id FROM ledger_entry e
     WHERE e.contract_id = $1 AND e.period_date = $2 AND e.reverses_entry_id IS NULL
       AND NOT EXISTS (SELECT 1 FROM ledger_entry r WHERE r.reverses_entry_id = e.entry_id AND r.period_date = e.period_date)`, [contract.contract_id, day]);
   const plan = reconcileEntries(active, desired);
   const rate = await fxRate(db, period, contract.currency, tenant.reporting_currency);
   for (const id of plan.reverse) {
     await db.query(`INSERT INTO ledger_entry (tenant_id, contract_id, agent_id, agent_version_id, kpi_id, period_date, entry_type, component, amount, currency, amount_reporting,
-        quantity, unit, method, confidence, source_refs, reverses_entry_id, reason, created_by)
-      SELECT tenant_id, contract_id, agent_id, agent_version_id, kpi_id, period_date, entry_type, component, -amount, currency, -amount_reporting, quantity, unit, method, confidence,
+        quantity, unit, method, confidence, sub_agent_id, source_refs, reverses_entry_id, reason, created_by)
+      SELECT tenant_id, contract_id, agent_id, agent_version_id, kpi_id, period_date, entry_type, component, -amount, currency, -amount_reporting, quantity, unit, method, confidence, sub_agent_id,
         jsonb_build_array(jsonb_build_object('type','ledger_entry','id',entry_id)) || source_refs, entry_id, 'recomputed from updated evidence', 'value-engine'
       FROM ledger_entry WHERE entry_id = $1 AND period_date = $2`, [id, day]);
   }
   for (const e of plan.post) {
     await db.query(`INSERT INTO ledger_entry (tenant_id, contract_id, agent_id, agent_version_id, kpi_id, period_date, entry_type, component, amount, currency, amount_reporting,
-        quantity, unit, method, confidence, source_refs) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+        quantity, unit, method, confidence, source_refs, sub_agent_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
       [tenantId, contract.contract_id, contract.agent_id, version?.agent_version_id ?? null, e.kpi_id, day, e.entry_type, e.component, e.amount, e.currency,
-        Math.round(e.amount * rate * 10000) / 10000, e.quantity, e.unit, e.method, e.confidence, JSON.stringify(e.source_refs)]);
+        Math.round(e.amount * rate * 10000) / 10000, e.quantity, e.unit, e.method, e.confidence, JSON.stringify(e.source_refs), e.sub_agent_id ?? null]);
   }
   const snap = await refreshSnapshot(db, tenantId, contract, day, kpis);
   return { day, posted: plan.post.length, reversed: plan.reverse.length, net_value: snap.net_value };

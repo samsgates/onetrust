@@ -9,13 +9,13 @@ measured. Nothing here has run against real customer tenants of Microsoft, Servi
 
 | Component | Checks | Result |
 |---|---|---|
-| API | `tsc`, 40 Vitest tests (unit and integration against real PostgreSQL 16 with RLS) | pass |
-| Gateway | `go vet`, `go test` (policy engine, bundle signature incl. a bundle signed by the Node API, detectors, decision pipeline, proxies) | pass |
-| Ingest | `go vet`, `go test` (OTLP HTTP/gRPC, mapping, attribution, assembly, schema parity) | pass |
+| API | `tsc`, 53 Vitest tests (unit and integration against real PostgreSQL 16 with RLS) | pass |
+| Gateway | `go vet`, `go test` (policy engine, bundle signature incl. a bundle signed by the Node API, detectors, decision pipeline, proxies, delegation enforcement) | pass |
+| Ingest | `go vet`, `go test` (OTLP HTTP/gRPC, mapping, attribution, assembly incl. multi-agent traces, schema parity) | pass |
 | Intelligence | pytest, 7 tests | pass |
 | Web | `tsc`, 11 Vitest tests (API client, components, CSP hash), Vite production build | pass |
-| Python SDK | pytest, 7 tests | pass |
-| TypeScript SDK | `tsc`, 6 Vitest tests | pass |
+| Python SDK | pytest, 10 tests | pass |
+| TypeScript SDK | `tsc`, 9 Vitest tests | pass |
 | CLI | `tsc`, 4 Vitest tests | pass |
 | Compose | `docker compose config` validates | pass |
 | Helm | templates rendered with an offline renderer and parsed as Kubernetes YAML | pass |
@@ -84,6 +84,15 @@ Legend: ✅ built and tested · 🟡 built, partial or not load-tested · ⛔ no
 ### Intake (INTK)
 - ✅ INTK-01..09, 12, 13: one queue for all channels, configurable questionnaires with branching, similar-agent check, completeness score, parallel reviews with SLA, approval producing registry record, risk tier, policy bundle and contract, ready-to-monitor checklist, rejected requests kept, cohorts
 - ⛔ INTK-10 intake assistant and INTK-11 intake inside Teams, ServiceNow, Slack (R2).
+
+### Multi-agent systems (MAS)
+- ✅ Orchestrator and member links in the registry (`agent_member`, cycle-checked, mirrored to the dependency graph and OpenFGA `delegated_by`), per-agent delegation limits (max depth, max fan-out, allow unlisted); API `GET/PUT/POST /v1/agents/:id/members`, `DELETE /v1/agents/:id/members/:memberId`
+- ✅ Intake "Multi-agent system" template: on approval, `member_agents` are linked (existing) or registered (new, inheriting owner, BU and data classes) and `delegation_rules` become the orchestrator's limits
+- ✅ Gateway: `delegate` decision phase and `x-agent-parent` / `x-agent-root` / `x-agent-delegation-depth` / `x-agent-delegation-chain` headers; built-in checks for undeclared members, loops, depth and fan-out; cost accrues to the root agent's budget; reference policy `delegation-tracking`
+- ✅ Ingest: per-span agent attribution inside one trace (span identity, resource inheritance, then key), delegated sub-runs with parent and root, `agent_edges_hourly` call-graph rollup; a key can only attribute to its own agent or its declared members
+- ✅ Ledger: sub-agent cost posted to the orchestrator as `metered_delegated` lines with `sub_agent_id`, and removed from the sub-agent's own metered cost to avoid double counting; `cost_by_sub_agent` on the value API
+- ✅ Console: Multi-agent tab (members, orchestrators, limits, call graph, cost by sub-agent), member badges in the agent list, MAS fields in intake, sub-agent attribution in the ledger
+- ✅ SDKs (Python, TypeScript): `DelegationContext`, `delegate()`, `for_sub_agent()` / `forSubAgent()`, parent agent span attribute
 
 ## Deliberate deviations from the PRD architecture
 

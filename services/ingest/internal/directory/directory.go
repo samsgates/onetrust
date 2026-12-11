@@ -44,6 +44,8 @@ type Agent struct {
 	VersionID            *string `json:"current_version_id"`
 	Links                []Link  `json:"links"`
 	Keys                 []Key   `json:"keys"`
+	// Members are the sub-agents this agent may delegate to (multi-agent systems).
+	Members []string `json:"members"`
 }
 
 // flexNum accepts numbers that Postgres numeric columns return as strings.
@@ -144,6 +146,34 @@ func (t *Tenant) Attribute(h Hints) (*Agent, string) {
 		}
 	}
 	return nil, "unattributed"
+}
+
+// Delegates reports whether parent reaches agent through registered member links (directly
+// or through nested orchestrators). An agent key may attribute spans only to itself and to
+// agents it delegates to, so one agent cannot book its usage to an unrelated agent.
+func (t *Tenant) Delegates(parent, agent *Agent) bool {
+	if parent == nil || agent == nil {
+		return false
+	}
+	seen := map[string]bool{parent.AgentID: true}
+	queue := []string{parent.AgentID}
+	for len(queue) > 0 && len(seen) < 10_000 {
+		cur := t.Agents[queue[0]]
+		queue = queue[1:]
+		if cur == nil {
+			continue
+		}
+		for _, m := range cur.Members {
+			if m == agent.AgentID {
+				return true
+			}
+			if !seen[m] {
+				seen[m] = true
+				queue = append(queue, m)
+			}
+		}
+	}
+	return false
 }
 
 // Cost prices tokens with the tenant's model table (USD per 1,000 tokens).

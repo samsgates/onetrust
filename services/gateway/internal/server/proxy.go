@@ -237,7 +237,7 @@ func (s *Server) proxyModel(def string) http.HandlerFunc {
 			model = dep
 		}
 		stream, _ := m["stream"].(bool)
-		req := DecideRequest{Phase: "model_call", Model: model, Content: collectText(m["messages"]), TraceID: traceID(r)}
+		req := DecideRequest{Phase: "model_call", Model: model, Content: collectText(m["messages"]), TraceID: traceID(r), Delegation: delegationFrom(r)}
 		for _, k := range []string{"system", "input", "prompt", "instructions"} {
 			req.Content = append(req.Content, collectText(map[string]any{k: m[k]})...)
 		}
@@ -302,7 +302,7 @@ func (s *Server) proxyModel(def string) http.HandlerFunc {
 								in, out = in+i2, out+o2
 							}
 						}
-						s.accrue(t, a, model, in, out)
+						s.accrue(t, billTo(t, a, req.Delegation), model, in, out)
 					}
 				}
 			})
@@ -326,10 +326,10 @@ func (s *Server) proxyModel(def string) http.HandlerFunc {
 			return
 		}
 		in, out := usageOf(resp)
-		s.accrue(t, a, model, in, out)
+		s.accrue(t, billTo(t, a, req.Delegation), model, in, out)
 		// Output phase.
 		texts := collectText(resp)
-		oo := s.Engine.Decide(r.Context(), t, a, DecideRequest{Phase: "output", Model: model, Content: texts, TraceID: req.TraceID})
+		oo := s.Engine.Decide(r.Context(), t, a, DecideRequest{Phase: "output", Model: model, Content: texts, TraceID: req.TraceID, Delegation: req.Delegation})
 		s.observe(oo, "output")
 		w.Header().Set("x-guardrail-output-decision", oo.Decision)
 		switch {
@@ -435,7 +435,7 @@ func (s *Server) proxyMCP(w http.ResponseWriter, r *http.Request) {
 		if meta, ok := params["_meta"].(map[string]any); ok {
 			op, _ = meta["operation"].(string)
 		}
-		req := DecideRequest{Phase: "tool_call", Action: Action{Tool: tool, Operation: op}, Resource: args, Content: content, TraceID: traceID(r)}
+		req := DecideRequest{Phase: "tool_call", Action: Action{Tool: tool, Operation: op}, Resource: args, Content: content, TraceID: traceID(r), Delegation: delegationFrom(r)}
 		o := s.Engine.Decide(r.Context(), t, a, req)
 		s.observe(o, "tool_call")
 		blocked := false
@@ -509,7 +509,7 @@ func (s *Server) proxyMCP(w http.ResponseWriter, r *http.Request) {
 		}
 		var content []string
 		collectAll(rm["result"], &content)
-		oo := s.Engine.Decide(r.Context(), t, a, DecideRequest{Phase: "output", Action: Action{Tool: tool}, Content: content, TraceID: traceID(r)})
+		oo := s.Engine.Decide(r.Context(), t, a, DecideRequest{Phase: "output", Action: Action{Tool: tool}, Content: content, TraceID: traceID(r), Delegation: delegationFrom(r)})
 		s.observe(oo, "output")
 		switch {
 		case oo.Decision == "deny" || oo.Decision == "throttle" || oo.Decision == "require_approval":

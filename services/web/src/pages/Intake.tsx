@@ -92,6 +92,12 @@ function ItemDialog({ id, onClose, onChange }: { id: string; onClose: () => void
               {can('intake:review') && !i.confirmed_classification && <button className="btn sm" onClick={() => act('classification', { confirm: true }, 'Classification confirmed')}>Confirm classification</button>}
             </div>
           )}
+          {Array.isArray(i.answers?.member_agents) && i.answers.member_agents.length > 0 && (
+            <div className="stack"><h3>Member agents</h3>
+              <div className="row">{i.answers.member_agents.map((m: any, n: number) => <Pill key={n}>{typeof m === 'string' ? m : m.name ?? m.agent_id}</Pill>)}</div>
+              {(i.answers.member_agent_ids ?? []).length > 0 && <span className="small muted">{i.answers.member_agent_ids.length} registered and linked{i.agent_id ? <> to <Link to={`/agents/${i.agent_id}?tab=team`}>the orchestrator</Link></> : ''}.</span>}
+            </div>
+          )}
           {(i.reuse_candidates ?? []).length > 0 && (
             <div className="stack"><h3>Reuse candidates</h3>{i.reuse_candidates.map((r: any) => (
               <div key={r.agent_id} className="list-row"><span style={{ flex: 1 }}><Link to={`/agents/${r.agent_id}`}>{r.name}</Link> · similarity {Number(r.similarity).toFixed(2)}</span>
@@ -125,12 +131,17 @@ function ItemDialog({ id, onClose, onChange }: { id: string; onClose: () => void
 }
 
 function NewRequest({ onClose, onDone }: { onClose: () => void; onDone: (id: string) => void }) {
-  const [f, setF] = useState({ title: '', description: '', category: 'TASK', platform: '', use_case_type: '' });
+  const [f, setF] = useState({ title: '', description: '', category: 'TASK', platform: '', use_case_type: '', members: '', max_depth: '3', max_fan_out: '10' });
+  const mas = f.category === 'MAS';
+  const masAnswers = () => ({
+    member_agents: f.members.split(/[\n,]/).map((x) => x.trim()).filter(Boolean),
+    delegation_rules: { max_depth: Number(f.max_depth) || 3, max_fan_out: Number(f.max_fan_out) || 10 }
+  });
   const toast = useToast();
   const set = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => setF({ ...f, [k]: e.target.value });
   return (
     <Modal title="New use-case request" onClose={onClose} footer={<><button className="btn" onClick={onClose}>Cancel</button><button className="btn primary" disabled={f.title.length < 3} onClick={async () => {
-      try { const r = await post('/v1/intake/items', { channel: 'use_case_request', title: f.title, description: f.description, category: f.category, platform: f.platform || undefined, use_case_type: f.use_case_type || undefined }); toast(`INT-${r.ref_no} submitted`); onDone(r.item_id); }
+      try { const r = await post('/v1/intake/items', { channel: 'use_case_request', title: f.title, description: f.description, category: f.category, platform: f.platform || undefined, use_case_type: f.use_case_type || undefined, ...(mas ? { answers: masAnswers() } : {}) }); toast(`INT-${r.ref_no} submitted`); onDone(r.item_id); }
       catch (e) { toast((e as Error).message, true); }
     }}>Submit</button></>}>
       <Field label="What should the agent do?"><input className="input" value={f.title} onChange={set('title')} autoFocus /></Field>
@@ -139,6 +150,15 @@ function NewRequest({ onClose, onDone }: { onClose: () => void; onDone: (id: str
         <Field label="Category"><select className="input" value={f.category} onChange={set('category')}>{Object.entries(CATEGORY_LABELS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select></Field>
         <Field label="Preferred platform"><select className="input" value={f.platform} onChange={set('platform')}><option value="">No preference</option>{Object.entries(PLATFORM_LABELS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select></Field>
       </div>
+      {mas && (
+        <div className="stack">
+          <Field label="Member agents" hint="One per line. Name an agent already registered to link it, or describe a new one; new members are registered when the request is approved."><textarea className="input" value={f.members} onChange={set('members')} placeholder={'invoice-reader\nPolicy checker\nPayment executor'} /></Field>
+          <div className="grid g2">
+            <Field label="Maximum delegation depth"><input className="input" type="number" min={1} max={10} value={f.max_depth} onChange={set('max_depth')} /></Field>
+            <Field label="Maximum fan-out per parent"><input className="input" type="number" min={1} max={200} value={f.max_fan_out} onChange={set('max_fan_out')} /></Field>
+          </div>
+        </div>
+      )}
       <p className="small muted">The request is triaged automatically and checked against agents already in the estate before anything is built.</p>
     </Modal>
   );

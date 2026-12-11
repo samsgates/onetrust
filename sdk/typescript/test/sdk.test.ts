@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { Blocked, ControlPlane, Gateway } from '../src/index.js';
+import { Blocked, ControlPlane, Gateway, delegationFromHeaders } from '../src/index.js';
 
 const res = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
@@ -45,5 +45,30 @@ describe('ControlPlane', () => {
     expect(n).toBe(5);
     expect(f).toHaveBeenCalledTimes(3);
     expect(f.mock.calls[0][1].headers.authorization).toBe('Bearer sk.c.s');
+  });
+});
+
+describe('multi-agent delegation', () => {
+  const headers = { 'x-agent-parent': 'orch', 'x-agent-root': 'orch', 'x-agent-delegation-depth': '1', 'x-agent-delegation-chain': 'orch' };
+  it('asks before delegating and passes the context on to the sub-agent', async () => {
+    const f = vi.fn()
+      .mockResolvedValueOnce(res({ decision_id: 'd', decision: 'allow', reasons: [], delegation: { parent_agent: 'orch', root_agent: 'orch', target_agent: 'w', depth: 1, declared: true, headers } }))
+      .mockResolvedValueOnce(res({ decision_id: 'e', decision: 'allow', reasons: [] }));
+    const orch = new Gateway({ url: 'https://gw', agentKey: 'ak_o.x', fetch: f });
+    const ctx = await orch.delegate('report-writer', { traceId: 't1' });
+    expect(ctx).toEqual({ parentAgent: 'orch', rootAgent: 'orch', depth: 1, chain: ['orch'] });
+    expect(JSON.parse(f.mock.calls[0][1].body)).toMatchObject({ phase: 'delegate', target_agent: 'report-writer', trace_id: 't1' });
+    const writer = orch.forSubAgent('ak_w.y', ctx);
+    await writer.check({ phase: 'model_call', model: 'gpt-4.1' });
+    expect(f.mock.calls[1][1].headers).toMatchObject({ 'x-agent-key': 'ak_w.y', 'x-agent-parent': 'orch', 'x-agent-delegation-chain': 'orch' });
+    expect(writer.proxyHeaders()['x-agent-root']).toBe('orch');
+  });
+  it('throws Blocked when the gateway refuses the delegation', async () => {
+    const g = new Gateway({ url: 'https://gw', agentKey: 'k', fetch: vi.fn().mockResolvedValue(res({ decision_id: 'd', decision: 'deny', reasons: ['not a registered sub-agent'] })) });
+    await expect(g.delegate('stranger')).rejects.toBeInstanceOf(Blocked);
+  });
+  it('reads the context from incoming request headers', () => {
+    expect(delegationFromHeaders(new Headers({ 'X-Agent-Delegation-Chain': 'root, mid' }))).toEqual({ parentAgent: 'mid', rootAgent: undefined, depth: 2, chain: ['root', 'mid'] });
+    expect(delegationFromHeaders({ 'content-type': 'x' })).toBeUndefined();
   });
 });

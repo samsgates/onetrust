@@ -51,10 +51,17 @@ async function baseline(db: Db, tenantId: string) {
   // Reference policies (appendix 16.2, 16.3) as drafts: tenants test, dry-run and activate them.
   const here = dirname(fileURLToPath(import.meta.url));
   const dirs = [process.env.POLICY_REFERENCE_DIR, resolve(here, '../../../../policies/reference'), resolve(here, '../../../../../policies/reference'), '/app/policies/reference'].filter(Boolean) as string[];
-  for (const [key, name, phases] of [['itsm_high_impact', 'High-impact ITSM writes need approval', ['tool_call']], ['cost_cap', 'Cost cap enforcement', ['model_call']], ['pii_redaction', 'PII redaction and secret blocking', ['model_call', 'tool_call', 'output']]] as const) {
+  const refs: [key: string, file: string, name: string, phases: string[]][] = [
+    ['itsm_high_impact', 'itsm_high_impact', 'High-impact ITSM writes need approval', ['tool_call']],
+    ['cost_cap', 'cost_cap', 'Cost cap enforcement', ['model_call']],
+    ['pii_redaction', 'pii_redaction', 'PII redaction and secret blocking', ['model_call', 'tool_call', 'output']],
+    // Bound by the multi-agent (MAS) intake template.
+    ['delegation-tracking', 'delegation_tracking', 'Multi-agent delegation tracking', ['delegate', 'model_call', 'tool_call']]
+  ];
+  for (const [key, file, name, phases] of refs) {
     if (await one(db, `SELECT 1 FROM policy WHERE key = $1`, [key])) continue;
     let rego = '', tests = '';
-    for (const d of dirs) { try { rego = await readFile(`${d}/${key}.rego`, 'utf8'); tests = await readFile(`${d}/${key}_test.rego`, 'utf8'); break; } catch { /* next */ } }
+    for (const d of dirs) { try { rego = await readFile(`${d}/${file}.rego`, 'utf8'); tests = await readFile(`${d}/${file}_test.rego`, 'utf8'); break; } catch { /* next */ } }
     if (!rego) { console.warn(`reference policy ${key} not found; skipped`); continue; }
     const p = await one(db, `INSERT INTO policy (tenant_id, key, name, description, scope, phases, mode, fail_mode, latest_version, status) VALUES ($1,$2,$3,$4,'{}',$5,'monitor','closed',1,'draft') RETURNING policy_id`,
       [tenantId, key, name, 'Reference policy shipped with the platform', phases]);

@@ -19,8 +19,8 @@ func TestSchemaMatchesDeployCopy(t *testing.T) {
 
 func TestStatements(t *testing.T) {
 	st := Statements(Schema)
-	if len(st) != 7 {
-		t.Fatalf("expected 7 statements, got %d", len(st))
+	if len(st) != 18 {
+		t.Fatalf("expected 18 statements, got %d", len(st))
 	}
 	for _, s := range st {
 		if strings.HasSuffix(s, ";") || strings.HasPrefix(strings.TrimSpace(s), "--") {

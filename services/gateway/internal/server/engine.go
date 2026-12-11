@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -30,6 +31,21 @@ type DecideRequest struct {
 	Content  []string       `json:"content,omitempty"`
 	TraceID  string         `json:"trace_id,omitempty"`
 	Context  map[string]any `json:"context,omitempty"`
+	// Multi-agent systems: who delegated this work (headers x-agent-parent and friends), and
+	// for phase "delegate" the sub-agent the caller is about to hand work to.
+	Delegation  *Delegation `json:"delegation,omitempty"`
+	TargetAgent string      `json:"target_agent,omitempty"`
+}
+
+// DelegationOutcome tells an orchestrator how to call the sub-agent it asked about: the
+// headers to forward so the sub-agent's own calls are attributed and checked.
+type DelegationOutcome struct {
+	ParentAgent string            `json:"parent_agent"`
+	RootAgent   string            `json:"root_agent"`
+	TargetAgent string            `json:"target_agent,omitempty"`
+	Depth       int               `json:"depth"`
+	Declared    bool              `json:"declared"`
+	Headers     map[string]string `json:"headers,omitempty"`
 }
 
 type Action struct {
@@ -48,20 +64,21 @@ type Approval struct {
 
 // Outcome is the decision API response.
 type Outcome struct {
-	DecisionID      string            `json:"decision_id"`
-	Decision        string            `json:"decision"`
-	Reasons         []string          `json:"reasons"`
-	Decisions       []policy.Decision `json:"decisions"`
-	Monitored       []policy.Decision `json:"monitored"`
-	TargetModel     string            `json:"target_model,omitempty"`
-	RedactEntities  []string          `json:"redact_entities,omitempty"`
-	RedactedContent []string          `json:"redacted_content,omitempty"`
-	Approval        *Approval         `json:"approval,omitempty"`
-	RetryAfterS     int               `json:"retry_after_s,omitempty"`
-	Detectors       detect.Result     `json:"detectors"`
-	BundleRevision  int64             `json:"bundle_revision"`
-	LatencyMS       float64           `json:"latency_ms"`
-	FGAChecked      bool              `json:"-"`
+	DecisionID      string             `json:"decision_id"`
+	Decision        string             `json:"decision"`
+	Reasons         []string           `json:"reasons"`
+	Decisions       []policy.Decision  `json:"decisions"`
+	Monitored       []policy.Decision  `json:"monitored"`
+	TargetModel     string             `json:"target_model,omitempty"`
+	RedactEntities  []string           `json:"redact_entities,omitempty"`
+	RedactedContent []string           `json:"redacted_content,omitempty"`
+	Approval        *Approval          `json:"approval,omitempty"`
+	RetryAfterS     int                `json:"retry_after_s,omitempty"`
+	Detectors       detect.Result      `json:"detectors"`
+	BundleRevision  int64              `json:"bundle_revision"`
+	LatencyMS       float64            `json:"latency_ms"`
+	Delegation      *DelegationOutcome `json:"delegation,omitempty"`
+	FGAChecked      bool               `json:"-"`
 }
 
 // Engine runs the per-request pipeline of FR-GRD-02: identity is resolved by the caller;
@@ -77,6 +94,7 @@ type Engine struct {
 
 	relayMu   sync.Mutex
 	lastRelay map[string]time.Time
+	fanOut    fanOutTracker
 }
 
 func NewEngine(store *bundle.Store, f fga.Checker, sink *events.Sink, ctl *control.Client, log *slog.Logger, record bool) *Engine {
@@ -140,10 +158,19 @@ func (e *Engine) BuildInput(t *bundle.Tenant, a *bundle.Agent, req DecideRequest
 			"approval_channel": a.ApprovalChan, "timezone": orDefault(a.Timezone, "UTC"), "fallback_model": a.FallbackModel,
 			"contract":     map[string]any{"cost_cap_monthly": a.Contract.CostCapMonthly, "currency": a.Contract.Currency},
 			"data_classes": a.DataClasses, "data_classes_allow_pii": allowsPII(a.DataClasses),
+			"members": nonNilStrings(a.Members), "orchestrators": nonNilStrings(a.Orchestrators),
+			"delegation": map[string]any{"max_depth": a.Delegation.Depth(), "max_fan_out": a.Delegation.FanOut(), "allow_unlisted": a.Delegation.AllowUnlisted},
 		},
 		"context":   ctxMap,
 		"detectors": det,
 	}
+}
+
+func nonNilStrings(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
 }
 
 func orDefault(s, d string) string {
@@ -203,11 +230,18 @@ func (e *Engine) Decide(ctx context.Context, t *bundle.Tenant, a *bundle.Agent, 
 	if req.Phase == "model_call" && req.Model != "" && len(a.Models) > 0 && !slices.Contains(a.Models, req.Model) && req.Model != a.FallbackModel {
 		enforced = append(enforced, builtin("deny", "model_not_declared", "The model is not in the agent's declared models"))
 	}
+	// 3b. Delegation (multi-agent systems): registered members, depth, fan-out, loops.
+	dres := e.checkDelegation(ctx, t, a, req)
+	enforced = append(enforced, dres.Decisions...)
+	if dres.Parent != nil {
+		out.Delegation = delegationOutcome(a, req, dres)
+	}
 
 	// 4. Detectors.
 	det := detect.Text(req.Content...)
 	out.Detectors = det
 	input := e.BuildInput(t, a, req, det)
+	input["delegation"] = dres.Input
 
 	// 5. Policies bound to the agent for this phase.
 	var monitored []policy.Decision
@@ -289,6 +323,26 @@ func (e *Engine) Decide(ctx context.Context, t *bundle.Tenant, a *bundle.Agent, 
 	return out
 }
 
+func delegationOutcome(a *bundle.Agent, req DecideRequest, d delegationResult) *DelegationOutcome {
+	o := &DelegationOutcome{ParentAgent: d.Parent.AgentID, Depth: d.Depth}
+	if dec, ok := d.Input["declared"].(bool); ok {
+		o.Declared = dec
+	}
+	if d.Root != nil {
+		o.RootAgent = d.Root.AgentID
+	} else {
+		o.RootAgent = d.Parent.AgentID
+	}
+	if req.Phase == "delegate" {
+		if d.Target != nil {
+			o.TargetAgent = d.Target.AgentID
+		}
+		chain, _ := d.Input["chain"].([]string)
+		o.Headers = map[string]string{HeaderParent: a.AgentID, HeaderRoot: o.RootAgent, HeaderDepth: strconv.Itoa(d.Depth), HeaderChain: strings.Join(chain, ",")}
+	}
+	return o
+}
+
 // rankOK: redaction is applied when the final decision lets the call proceed.
 func rankOK(decision string) bool {
 	return decision == "allow" || decision == "route" || decision == "redact" || decision == "transform"
@@ -312,6 +366,17 @@ func (e *Engine) emit(t *bundle.Tenant, a *bundle.Agent, req DecideRequest, inpu
 	base := events.Row{TenantID: t.Manifest.TenantID, TS: now, DecisionID: out.DecisionID, AgentID: a.AgentID, AgentSlug: a.Slug, Phase: req.Phase,
 		Decision: out.Decision, LatencyUS: uint32(out.LatencyMS * 1000), Model: req.Model, Tool: req.Action.Tool, BundleRevision: uint64(t.Revision),
 		TraceID: req.TraceID, InputJSON: inputJSON}
+	if d := out.Delegation; d != nil {
+		base.DelegationDepth = uint8(min(d.Depth, 255))
+		if req.Phase == "delegate" {
+			base.TargetAgentID = d.TargetAgent
+			if d.TargetAgent == "" {
+				base.TargetAgentID = req.TargetAgent
+			}
+		} else {
+			base.ParentAgentID = d.ParentAgent
+		}
+	}
 	if out.FGAChecked {
 		base.FGAChecked = 1
 	}

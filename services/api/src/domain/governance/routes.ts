@@ -93,7 +93,7 @@ export function governanceRoutes(r: Router) {
     const b = ctx.body(z.object({
       key: z.string().regex(/^[a-z0-9][a-z0-9._-]{1,80}$/), name: z.string().min(2), description: z.string().default(''),
       owner_id: z.string().uuid().optional(), scope: scopeSchema.default({ all: true }),
-      phases: z.array(z.enum(['model_call', 'tool_call', 'output'])).default(['model_call', 'tool_call', 'output']),
+      phases: z.array(z.enum(['model_call', 'tool_call', 'output', 'delegate'])).default(['model_call', 'tool_call', 'output']),
       fail_mode: z.enum(['open', 'closed']).default('open'),
       rego: z.string().max(200_000).optional(), builder: z.array(builderSchema).optional(), tests_rego: z.string().max(200_000).default('')
     }));
@@ -117,7 +117,7 @@ export function governanceRoutes(r: Router) {
 
   r.route('PATCH', '/v1/policies/:id', 'policies:write', async (ctx) => {
     const b = ctx.body(z.object({ name: z.string().optional(), description: z.string().optional(), scope: scopeSchema.optional(),
-      fail_mode: z.enum(['open', 'closed']).optional(), phases: z.array(z.enum(['model_call', 'tool_call', 'output'])).optional(),
+      fail_mode: z.enum(['open', 'closed']).optional(), phases: z.array(z.enum(['model_call', 'tool_call', 'output', 'delegate'])).optional(),
       disable: z.boolean().optional(), reason: z.string().optional() }));
     return ctx.tx(async (db) => {
       const p = await getPolicy(db, ctx.params.id);

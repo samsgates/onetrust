@@ -33,12 +33,27 @@ CREATE TABLE IF NOT EXISTS telemetry.runs
     variant          LowCardinality(String),
     sampled          UInt8,                            -- whether spans were kept
     semconv_version  LowCardinality(String),
-    ingested_at      DateTime64(3, 'UTC') DEFAULT now64(3)
+    ingested_at      DateTime64(3, 'UTC') DEFAULT now64(3),
+    -- Multi-agent systems: a run of a sub-agent inside an orchestrator's trace. Empty for top-level runs.
+    parent_agent_id  String DEFAULT '',                -- agent that delegated this run
+    root_agent_id    String DEFAULT '',                -- orchestrator at the top of the trace
+    root_run_id      String DEFAULT '',
+    delegation_depth UInt8 DEFAULT 0,                  -- 0 top-level, 1 direct sub-agent, ...
+    delegated_cost   Float64 DEFAULT 0,                -- on the root run: cost of all sub-agent runs in the trace
+    sub_agent_runs   UInt16 DEFAULT 0                  -- on the root run: number of sub-agent runs in the trace
 )
 ENGINE = ReplacingMergeTree(ingested_at)
 PARTITION BY toYYYYMM(start_ts)
 ORDER BY (tenant_id, agent_id, start_ts, run_id)
 TTL toDateTime(start_ts) + INTERVAL 400 DAY;
+
+-- Columns added for multi-agent attribution; no-ops on tables created with them.
+ALTER TABLE telemetry.runs ADD COLUMN IF NOT EXISTS parent_agent_id String DEFAULT '';
+ALTER TABLE telemetry.runs ADD COLUMN IF NOT EXISTS root_agent_id String DEFAULT '';
+ALTER TABLE telemetry.runs ADD COLUMN IF NOT EXISTS root_run_id String DEFAULT '';
+ALTER TABLE telemetry.runs ADD COLUMN IF NOT EXISTS delegation_depth UInt8 DEFAULT 0;
+ALTER TABLE telemetry.runs ADD COLUMN IF NOT EXISTS delegated_cost Float64 DEFAULT 0;
+ALTER TABLE telemetry.runs ADD COLUMN IF NOT EXISTS sub_agent_runs UInt16 DEFAULT 0;
 
 -- Spans (sampled per agent sampling_rate; error runs are always kept).
 CREATE TABLE IF NOT EXISTS telemetry.spans
@@ -94,12 +109,19 @@ CREATE TABLE IF NOT EXISTS telemetry.guardrail_events
     tool            LowCardinality(String),
     bundle_revision UInt64,
     trace_id        String,
-    input_json      String TTL toDateTime(ts) + INTERVAL 30 DAY  -- redacted decision input, kept 30 days for policy dry runs
+    input_json      String TTL toDateTime(ts) + INTERVAL 30 DAY, -- redacted decision input, kept 30 days for policy dry runs
+    parent_agent_id String DEFAULT '',                 -- multi-agent: the agent that delegated the call
+    target_agent_id String DEFAULT '',                 -- multi-agent: the sub-agent of a delegate decision
+    delegation_depth UInt8 DEFAULT 0
 )
 ENGINE = MergeTree
 PARTITION BY toYYYYMM(ts)
 ORDER BY (tenant_id, ts, decision_id)
 TTL toDateTime(ts) + INTERVAL 400 DAY;
+
+ALTER TABLE telemetry.guardrail_events ADD COLUMN IF NOT EXISTS parent_agent_id String DEFAULT '';
+ALTER TABLE telemetry.guardrail_events ADD COLUMN IF NOT EXISTS target_agent_id String DEFAULT '';
+ALTER TABLE telemetry.guardrail_events ADD COLUMN IF NOT EXISTS delegation_depth UInt8 DEFAULT 0;
 
 -- Hourly roll-up per agent, maintained by a materialised view over runs.
 CREATE TABLE IF NOT EXISTS telemetry.agent_hourly
@@ -131,6 +153,33 @@ SELECT tenant_id, agent_id, toStartOfHour(start_ts) AS hour,
        sum(ifNull(quality_score, 0)) AS quality_sum, countIf(quality_score IS NOT NULL) AS quality_n,
        quantilesState(0.5, 0.95, 0.99)(duration_ms) AS duration_q
 FROM telemetry.runs GROUP BY tenant_id, agent_id, hour;
+
+-- Agent-to-agent call graph: one row per (root orchestrator, delegating agent, sub-agent, hour),
+-- maintained from sub-agent runs. Feeds the call graph and the per-sub-agent cost in the ledger.
+CREATE TABLE IF NOT EXISTS telemetry.agent_edges_hourly
+(
+    tenant_id       UUID,
+    root_agent_id   String,
+    parent_agent_id String,
+    agent_id        UUID,
+    hour            DateTime('UTC'),
+    runs            UInt64,
+    errors          UInt64,
+    tokens          UInt64,
+    cost            Float64,
+    duration_sum    UInt64,
+    max_depth       SimpleAggregateFunction(max, UInt8)
+)
+ENGINE = SummingMergeTree((runs, errors, tokens, cost, duration_sum))
+PARTITION BY toYYYYMM(hour)
+ORDER BY (tenant_id, root_agent_id, parent_agent_id, agent_id, hour)
+TTL hour + INTERVAL 400 DAY;
+
+CREATE MATERIALIZED VIEW IF NOT EXISTS telemetry.agent_edges_hourly_mv TO telemetry.agent_edges_hourly AS
+SELECT tenant_id, root_agent_id, parent_agent_id, agent_id, toStartOfHour(start_ts) AS hour,
+       count() AS runs, countIf(status = 'error') AS errors, sum(total_tokens) AS tokens, sum(cost) AS cost,
+       sum(duration_ms) AS duration_sum, max(delegation_depth) AS max_depth
+FROM telemetry.runs WHERE parent_agent_id != '' GROUP BY tenant_id, root_agent_id, parent_agent_id, agent_id, hour;
 
 -- Unattributed telemetry kept for discovery and attribution review.
 CREATE TABLE IF NOT EXISTS telemetry.unattributed

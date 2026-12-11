@@ -17,6 +17,8 @@ type agent
   relations
     define owner: [user]
     define unit: [business_unit]
+    # Multi-agent systems: agent:<orchestrator> delegated_by agent:<member> lets the
+    # orchestrator hand work to the member (written by the registry, checked by the gateway).
     define delegated_by: [user, agent]
     define can_manage: owner or admin from unit
 
