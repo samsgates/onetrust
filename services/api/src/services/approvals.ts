@@ -6,7 +6,7 @@ import { audit, type Actor } from './audit.js';
 import { emit } from './outbox.js';
 import { notify } from './notifications.js';
 
-export type SubjectType = 'agent_transition' | 'contract' | 'change_action' | 'intake' | 'gateway_hold' | 'policy_activation' | 'elevation' | 'ledger_correction';
+export type SubjectType = 'agent_transition' | 'contract' | 'change_action' | 'intake' | 'gateway_hold' | 'policy_activation' | 'elevation' | 'ledger_correction' | 'mcp_server';
 
 export interface StepSpec { role?: string; userId?: string; order?: number; dueHours?: number }
 

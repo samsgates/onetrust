@@ -126,6 +126,13 @@ public sealed class Gateway
         throw new ApprovalTimeoutException(d with { Result = "deny", Reasons = new() { "approval timed out" } });
     }
 
+    /// <summary>The governed URL of a registered MCP server; use it with <see cref="ProxyHeaders"/>.</summary>
+    public string McpUrl(string server) => $"{Url}/mcp/{Uri.EscapeDataString(server)}";
+
+    /// <summary>Checks one MCP tool call made directly to the server; throws when refused.</summary>
+    public Task<Decision> CheckMcpToolAsync(string server, string tool, IReadOnlyDictionary<string, object?>? arguments = null, string? operation = null, CancellationToken ct = default) =>
+        CheckAsync(DecideRequest.McpToolCall(server, tool, operation, arguments), ct);
+
     /// <summary>DecideAsync plus enforcement: waits for approvals and throws on deny or throttle.</summary>
     public async Task<Decision> CheckAsync(DecideRequest request, CancellationToken ct = default)
     {

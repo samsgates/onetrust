@@ -25,6 +25,8 @@ const Portfolio = lazy(() => import('./pages/Portfolio'));
 const Integrations = lazy(() => import('./pages/Integrations'));
 const Inbox = lazy(() => import('./pages/Inbox'));
 const Admin = lazy(() => import('./pages/Admin'));
+const McpServers = lazy(() => import('./pages/McpServers'));
+const McpServerDetail = lazy(() => import('./pages/McpServerDetail'));
 
 function Guarded() {
   const { me, ready } = useSession();
@@ -44,6 +46,8 @@ function Routed() {
           <Route path="agents" element={<Agents />} />
           <Route path="agents/:id" element={<AgentDetail />} />
           <Route path="agents/:id/ledger" element={<Ledger />} />
+          <Route path="mcp" element={<McpServers />} />
+          <Route path="mcp/:id" element={<McpServerDetail />} />
           <Route path="ledger" element={<Ledger />} />
           <Route path="contracts" element={<Contracts />} />
           <Route path="contracts/new" element={<ContractNew />} />

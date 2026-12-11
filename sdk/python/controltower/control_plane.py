@@ -72,5 +72,35 @@ class ControlPlane:
     def agents(self, q: str | None = None) -> list[dict[str, Any]]:
         return self._req("GET", "/v1/agents", params={"q": q} if q else None)["items"]
 
+    # ---- MCP server registry ----
+
+    def mcp_servers(self, status: str | None = None) -> list[dict[str, Any]]:
+        """Registered MCP servers, optionally filtered by status."""
+        return self._req("GET", "/v1/mcp-servers", params={"status": status} if status else None)["items"]
+
+    def register_mcp_server(self, *, name: str, tools: Iterable[dict[str, Any] | str] = (), submit: bool = False, note: str | None = None,
+                            **fields: Any) -> dict[str, Any]:
+        """Register an MCP server with its tool catalogue (names or dicts). ``submit=True`` sends
+        it for approval at once, which needs ``owner_id``."""
+        body: dict[str, Any] = {"name": name, **fields, "tools": [t if isinstance(t, dict) else {"name": t} for t in tools]}
+        if submit:
+            body["submit"] = True
+        if note:
+            body["note"] = note
+        return self._req("POST", "/v1/mcp-servers", json=body)
+
+    def submit_mcp_server(self, server: str, *, tools: Iterable[str] | None = None, note: str | None = None) -> dict[str, Any]:
+        """Submit a server for approval; the tools named (default: all not blocked) are approved with it."""
+        body: dict[str, Any] = {}
+        if tools is not None:
+            body["tools"] = list(tools)
+        if note:
+            body["note"] = note
+        return self._req("POST", f"/v1/mcp-servers/{server}/submit", json=body)
+
+    def mcp_usage(self, server: str, hours: int = 168) -> dict[str, Any]:
+        """Calls, blocks, errors, latency and cost per tool and agent for one server."""
+        return self._req("GET", f"/v1/mcp-servers/{server}/usage", params={"hours": hours})
+
     def close(self) -> None:
         self._http.close()

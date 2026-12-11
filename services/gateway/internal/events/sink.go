@@ -1,4 +1,4 @@
-// Package events writes guardrail decision events to ClickHouse asynchronously. The request
+// Package events writes guardrail decision events and MCP call records to ClickHouse asynchronously. The request
 // path only enqueues; a full queue drops events and counts them rather than adding latency.
 package events
 
@@ -43,24 +43,32 @@ type Row struct {
 	DelegationDepth uint8  `json:"delegation_depth"`
 }
 
-type Sink struct {
-	url, user, password, database string
-	http                          *http.Client
-	q                             chan Row
-	log                           *slog.Logger
-	Dropped                       atomic.Int64
-	Written                       atomic.Int64
-	Failed                        atomic.Int64
+// Queue batches rows of one ClickHouse table and inserts them asynchronously.
+type Queue[T any] struct {
+	url, user, password, database, table string
+	http                                 *http.Client
+	q                                    chan T
+	log                                  *slog.Logger
+	Dropped                              atomic.Int64
+	Written                              atomic.Int64
+	Failed                               atomic.Int64
 }
+
+// Sink writes guardrail decision events (telemetry.guardrail_events).
+type Sink = Queue[Row]
 
 func NewSink(chURL, user, password, database string, log *slog.Logger) *Sink {
-	return &Sink{url: chURL, user: user, password: password, database: database, http: &http.Client{Timeout: 10 * time.Second}, q: make(chan Row, 100_000), log: log}
+	return NewQueue[Row](chURL, user, password, database, "guardrail_events", log)
 }
 
-func (s *Sink) Enabled() bool { return s.url != "" }
+func NewQueue[T any](chURL, user, password, database, table string, log *slog.Logger) *Queue[T] {
+	return &Queue[T]{url: chURL, user: user, password: password, database: database, table: table, http: &http.Client{Timeout: 10 * time.Second}, q: make(chan T, 100_000), log: log}
+}
+
+func (s *Queue[T]) Enabled() bool { return s != nil && s.url != "" }
 
 // Add enqueues rows without blocking.
-func (s *Sink) Add(rows ...Row) {
+func (s *Queue[T]) Add(rows ...T) {
 	if !s.Enabled() {
 		return
 	}
@@ -74,12 +82,12 @@ func (s *Sink) Add(rows ...Row) {
 }
 
 // Run flushes every second or every 5,000 rows until ctx ends, then drains.
-func (s *Sink) Run(ctx context.Context) {
+func (s *Queue[T]) Run(ctx context.Context) {
 	if !s.Enabled() {
 		<-ctx.Done()
 		return
 	}
-	buf := make([]Row, 0, 5000)
+	buf := make([]T, 0, 5000)
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
 	flush := func() {
@@ -88,7 +96,7 @@ func (s *Sink) Run(ctx context.Context) {
 		}
 		if err := s.insert(context.Background(), buf); err != nil {
 			s.Failed.Add(int64(len(buf)))
-			s.log.Error("guardrail event insert failed", "rows", len(buf), "error", err)
+			s.log.Error("telemetry insert failed", "table", s.table, "rows", len(buf), "error", err)
 		} else {
 			s.Written.Add(int64(len(buf)))
 		}
@@ -117,7 +125,7 @@ func (s *Sink) Run(ctx context.Context) {
 	}
 }
 
-func (s *Sink) insert(ctx context.Context, rows []Row) error {
+func (s *Queue[T]) insert(ctx context.Context, rows []T) error {
 	var b bytes.Buffer
 	enc := json.NewEncoder(&b)
 	for _, r := range rows {
@@ -126,7 +134,7 @@ func (s *Sink) insert(ctx context.Context, rows []Row) error {
 		}
 	}
 	q := url.Values{}
-	q.Set("query", fmt.Sprintf("INSERT INTO %s.guardrail_events FORMAT JSONEachRow", s.database))
+	q.Set("query", fmt.Sprintf("INSERT INTO %s.%s FORMAT JSONEachRow", s.database, s.table))
 	q.Set("date_time_input_format", "best_effort")
 	q.Set("async_insert", "1")
 	q.Set("wait_for_async_insert", "1")

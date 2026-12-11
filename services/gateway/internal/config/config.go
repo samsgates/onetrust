@@ -75,6 +75,9 @@ type Config struct {
 	StreamOutputCheck string
 	StreamWindowChars int
 	MCPAuthEnv        map[string]string
+	// MCPRegistryEndpoints lets the gateway call a registered server at the endpoint URL in the
+	// signed bundle when MCP_SERVERS does not name it. On by default; MCP_SERVERS always wins.
+	MCPRegistryEndpoints bool
 }
 
 // VaultSettings configure per-tenant provider keys from HashiCorp Vault (KV v2).
@@ -122,32 +125,33 @@ func DefaultUpstreams() map[string]Upstream {
 // Load reads and validates the configuration.
 func Load() (*Config, error) {
 	c := &Config{
-		ListenAddr:          env("GATEWAY_LISTEN_ADDR", ":8443"),
-		InternalListenAddr:  env("GATEWAY_INTERNAL_LISTEN_ADDR", ":8081"),
-		APIURL:              strings.TrimRight(env("API_INTERNAL_URL", "http://api:8080"), "/"),
-		InternalToken:       env("INTERNAL_SERVICE_TOKEN", ""),
-		BundlePublicKeyPEM:  os.Getenv("BUNDLE_PUBLIC_KEY_PEM"),
-		BundleRefresh:       dur("BUNDLE_REFRESH_INTERVAL", 30*time.Second),
-		DirectoryRefresh:    dur("DIRECTORY_REFRESH_INTERVAL", 5*time.Minute),
-		ClickHouseURL:       strings.TrimRight(os.Getenv("CLICKHOUSE_URL"), "/"),
-		ClickHouseUser:      env("CLICKHOUSE_USER", "default"),
-		ClickHousePassword:  env("CLICKHOUSE_PASSWORD", ""),
-		ClickHouseDatabase:  env("CLICKHOUSE_DATABASE", "telemetry"),
-		OpenFGAURL:          strings.TrimRight(os.Getenv("OPENFGA_API_URL"), "/"),
-		OpenFGAStoreID:      os.Getenv("OPENFGA_STORE_ID"),
-		OpenFGAModelID:      os.Getenv("OPENFGA_MODEL_ID"),
-		OpenFGAToken:        env("OPENFGA_API_TOKEN", ""),
-		FGACacheTTL:         dur("FGA_CACHE_TTL", 60*time.Second),
-		UpstreamTimeout:     dur("UPSTREAM_TIMEOUT", 300*time.Second),
-		RecordDecisionInput: env("RECORD_DECISION_INPUT", "true") == "true",
-		GatewayID:           env("GATEWAY_ID", hostname()),
-		LogLevel:            env("LOG_LEVEL", "info"),
-		Upstreams:           DefaultUpstreams(),
-		MCPServers:          map[string]string{},
-		MCPAuthEnv:          map[string]string{},
-		ProviderPassthrough: env("PROVIDER_PASSTHROUGH", "false") == "true",
-		OpenFGARequired:     env("OPENFGA_REQUIRED", "false") == "true",
-		StreamOutputCheck:   env("STREAM_OUTPUT_CHECK", "window"),
+		ListenAddr:           env("GATEWAY_LISTEN_ADDR", ":8443"),
+		InternalListenAddr:   env("GATEWAY_INTERNAL_LISTEN_ADDR", ":8081"),
+		APIURL:               strings.TrimRight(env("API_INTERNAL_URL", "http://api:8080"), "/"),
+		InternalToken:        env("INTERNAL_SERVICE_TOKEN", ""),
+		BundlePublicKeyPEM:   os.Getenv("BUNDLE_PUBLIC_KEY_PEM"),
+		BundleRefresh:        dur("BUNDLE_REFRESH_INTERVAL", 30*time.Second),
+		DirectoryRefresh:     dur("DIRECTORY_REFRESH_INTERVAL", 5*time.Minute),
+		ClickHouseURL:        strings.TrimRight(os.Getenv("CLICKHOUSE_URL"), "/"),
+		ClickHouseUser:       env("CLICKHOUSE_USER", "default"),
+		ClickHousePassword:   env("CLICKHOUSE_PASSWORD", ""),
+		ClickHouseDatabase:   env("CLICKHOUSE_DATABASE", "telemetry"),
+		OpenFGAURL:           strings.TrimRight(os.Getenv("OPENFGA_API_URL"), "/"),
+		OpenFGAStoreID:       os.Getenv("OPENFGA_STORE_ID"),
+		OpenFGAModelID:       os.Getenv("OPENFGA_MODEL_ID"),
+		OpenFGAToken:         env("OPENFGA_API_TOKEN", ""),
+		FGACacheTTL:          dur("FGA_CACHE_TTL", 60*time.Second),
+		UpstreamTimeout:      dur("UPSTREAM_TIMEOUT", 300*time.Second),
+		RecordDecisionInput:  env("RECORD_DECISION_INPUT", "true") == "true",
+		GatewayID:            env("GATEWAY_ID", hostname()),
+		LogLevel:             env("LOG_LEVEL", "info"),
+		Upstreams:            DefaultUpstreams(),
+		MCPServers:           map[string]string{},
+		MCPAuthEnv:           map[string]string{},
+		ProviderPassthrough:  env("PROVIDER_PASSTHROUGH", "false") == "true",
+		OpenFGARequired:      env("OPENFGA_REQUIRED", "false") == "true",
+		StreamOutputCheck:    env("STREAM_OUTPUT_CHECK", "window"),
+		MCPRegistryEndpoints: env("MCP_REGISTRY_ENDPOINTS", "true") == "true",
 		Vault: VaultSettings{
 			Addr: strings.TrimRight(env("VAULT_ADDR", ""), "/"), Token: env("VAULT_TOKEN", ""), Namespace: env("VAULT_NAMESPACE", ""),
 			Mount: env("VAULT_KV_MOUNT", "secret"), Path: env("VAULT_PROVIDER_PATH", "agent-gateway/providers"),

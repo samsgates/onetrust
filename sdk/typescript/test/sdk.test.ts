@@ -35,6 +35,16 @@ describe('Gateway', () => {
     const t = g.guardTool('sum', async (a: number, b: number) => a + b);
     expect(await t(2, 3)).toBe(5);
   });
+  it('checks MCP tool calls against the registry', async () => {
+    const f = vi.fn().mockResolvedValue(res({ decision_id: 'd', decision: 'deny', reasons: ['tool not approved'], rule_ids: ['mcp_tool_not_approved'] }));
+    const g = new Gateway({ url: 'https://gw/', agentKey: 'k', fetch: f });
+    expect(g.mcpUrl('github tools')).toBe('https://gw/mcp/github%20tools');
+    await expect(g.checkMcpTool('github', 'create_issue', { arguments: { repo: 'a/b' }, operation: 'write' })).rejects.toBeInstanceOf(Blocked);
+    const body = JSON.parse(f.mock.calls[0][1].body);
+    expect(body).toMatchObject({ phase: 'tool_call', action: { tool: 'github.create_issue', operation: 'write' }, mcp_server: 'github', resource: { repo: 'a/b' } });
+    const allow = new Gateway({ url: 'https://gw', agentKey: 'k', fetch: vi.fn().mockResolvedValue(res({ decision_id: 'd', decision: 'allow', reasons: [] })) });
+    expect(await allow.guardMcpTool('github', 'search', async (a: { q: string }) => a.q.length)({ q: 'abc' })).toBe(3);
+  });
 });
 
 describe('ControlPlane', () => {

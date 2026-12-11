@@ -13,6 +13,7 @@ const P: Record<string, string> = {
   change: 'M20 4v5h-5M4 20v-5h5M4 12a8 8 0 0114-5l2 2M20 12a8 8 0 01-14 5l-2-2',
   portfolio: 'M3 3h8v8H3zM13 3h8v8h-8zM3 13h8v8H3zM13 13h8v8h-8z',
   integrations: 'M9 7V3M15 7V3M7 7h10v5a5 5 0 01-10 0zM12 17v4',
+  mcp: 'M4 5h16v5H4zM4 14h16v5H4zM8 7.5h.01M8 16.5h.01M12 10v4',
   inbox: 'M4 4h16v12h-5l-3 3-3-3H4z',
   admin: 'M12 8a4 4 0 100 8 4 4 0 000-8zM3 12h2M19 12h2M12 3v2M12 19v2M5.6 5.6l1.4 1.4M17 17l1.4 1.4M5.6 18.4L7 17M17 7l1.4-1.4',
   search: 'M11 4a7 7 0 110 14 7 7 0 010-14zM21 21l-5-5',

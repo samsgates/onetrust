@@ -62,10 +62,17 @@ public sealed record DecideRequest
     public IReadOnlyDictionary<string, object?>? Context { get; init; }
     /// <summary>Phase delegate: the sub-agent (id or slug) about to receive work.</summary>
     public string? TargetAgent { get; init; }
+    /// <summary>The registered MCP server (slug) the tool belongs to; checked against the MCP registry.</summary>
+    public string? McpServer { get; init; }
 
     public static DecideRequest ModelCall(string model, params string[] content) => new() { Phase = "model_call", Model = model, Content = content.Length > 0 ? content : null };
     public static DecideRequest ToolCall(string tool, string? operation = null, IReadOnlyDictionary<string, object?>? resource = null) => new() { Phase = "tool_call", Tool = tool, Operation = operation, Resource = resource };
     public static DecideRequest Output(params string[] content) => new() { Phase = "output", Content = content };
+    /// <summary>A call to one tool of a registered MCP server.</summary>
+    public static DecideRequest McpToolCall(string server, string tool, string? operation = null, IReadOnlyDictionary<string, object?>? arguments = null) =>
+        string.IsNullOrWhiteSpace(server) || string.IsNullOrWhiteSpace(tool)
+            ? throw new ArgumentException("an MCP tool call needs a server and a tool")
+            : new() { Phase = "tool_call", Tool = $"{server}.{tool}", McpServer = server, Operation = operation, Resource = arguments };
     public static DecideRequest Delegate(string targetAgent) => string.IsNullOrWhiteSpace(targetAgent)
         ? throw new ArgumentException("phase delegate needs a target agent") : new() { Phase = "delegate", TargetAgent = targetAgent };
 
@@ -81,6 +88,7 @@ public sealed record DecideRequest
         if (TraceId is not null) body["trace_id"] = TraceId;
         if (Context is not null) body["context"] = Context;
         if (TargetAgent is not null) body["target_agent"] = TargetAgent;
+        if (McpServer is not null) body["mcp_server"] = McpServer;
         return body;
     }
 }

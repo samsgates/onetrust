@@ -115,6 +115,8 @@ export async function syncDependencies(db: Db, tenantId: string, agentId: string
   for (const m of models) {
     await db.query(`INSERT INTO dependency (tenant_id, from_type, from_id, to_type, to_id, relation) VALUES ($1,'agent',$2,'model',$3,'uses_model') ON CONFLICT DO NOTHING`, [tenantId, agentId, m]);
   }
+  const { syncAgentMcpDependencies } = await import('../mcp/service.js');
+  await syncAgentMcpDependencies(db, tenantId, agentId, tools);
 }
 
 export async function createAgent(db: Db, tenantId: string, input: AgentInput, actor: Actor, initialState: State = 'Intake'): Promise<any> {

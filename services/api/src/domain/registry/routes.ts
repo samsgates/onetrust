@@ -233,7 +233,7 @@ export function registryRoutes(r: Router) {
   });
 
   r.route('GET', '/v1/impact', 'agents:read', async (ctx) => {
-    const q = ctx.query(z.object({ type: z.enum(['model', 'tool', 'data_source', 'agent']), id: z.string().min(1) }));
+    const q = ctx.query(z.object({ type: z.enum(['model', 'tool', 'data_source', 'agent', 'mcp_server']), id: z.string().min(1) }));
     return ctx.tx(async (db) => ({
       items: await many(db, `SELECT a.agent_id, a.name, a.platform, a.risk_tier, a.lifecycle_state, d.relation
         FROM dependency d JOIN agent a ON a.agent_id::text = d.from_id AND d.from_type = 'agent'

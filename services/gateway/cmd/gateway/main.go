@@ -73,6 +73,8 @@ func main() {
 	eng := server.NewEngine(store, f, sink, ctl, log, cfg.RecordDecisionInput)
 	eng.FGARequired = cfg.OpenFGARequired
 	srv := server.New(cfg, eng, store, f, log)
+	mcpSink := events.NewMCPSink(cfg.ClickHouseURL, cfg.ClickHouseUser, cfg.ClickHousePassword, cfg.ClickHouseDatabase, log)
+	srv.MCPCalls = mcpSink
 	if cfg.Vault.Addr != "" {
 		v, err := creds.NewVault(creds.VaultConfig{Addr: cfg.Vault.Addr, Mount: cfg.Vault.Mount, Namespace: cfg.Vault.Namespace, Token: cfg.Vault.Token,
 			K8sRole: cfg.Vault.K8sRole, K8sMount: cfg.Vault.K8sMount})
@@ -90,7 +92,9 @@ func main() {
 	defer stop()
 	go store.Run(ctx, cfg.BundleRefresh, cfg.DirectoryRefresh)
 	sinkDone := make(chan struct{})
+	mcpDone := make(chan struct{})
 	go func() { sink.Run(ctx); close(sinkDone) }()
+	go func() { mcpSink.Run(ctx); close(mcpDone) }()
 
 	public := &http.Server{Addr: cfg.ListenAddr, Handler: srv.Public(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
 	internal := &http.Server{Addr: cfg.InternalListenAddr, Handler: srv.Internal(), ReadHeaderTimeout: 10 * time.Second}
@@ -112,6 +116,7 @@ func main() {
 	_ = internal.Shutdown(shutdown)
 	stop()
 	<-sinkDone
+	<-mcpDone
 	log.Info("gateway stopped")
 }
 

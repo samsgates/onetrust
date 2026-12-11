@@ -613,17 +613,21 @@ func (s *Server) relayStream(w http.ResponseWriter, body io.Reader, onLine func(
 	}
 }
 
-// proxyMCP governs MCP tool calls over streamable HTTP (JSON-RPC 2.0).
+// proxyMCP governs MCP traffic over streamable HTTP (JSON-RPC 2.0): the server must be registered
+// and approved, every tools/call is decided (registry, OpenFGA, detectors, policies), tool
+// results get the output phase, tools/list responses are catalogued and filtered to approved
+// tools, and every call is recorded with its outcome, latency and price.
 func (s *Server) proxyMCP(w http.ResponseWriter, r *http.Request) {
 	t, a, ok := s.identify(w, r)
 	if !ok {
 		return
 	}
 	server := r.PathValue("server")
-	target, ok := s.Cfg.MCPServers[server]
-	if !ok {
-		writeJSON(w, 404, errBody("unknown MCP server "+server))
-		return
+	mode := t.MCPMode()
+	reg := t.MCPServer(server)
+	target, known := s.Cfg.MCPServers[server]
+	if !known && reg != nil && reg.Endpoint != "" && s.Cfg.MCPRegistryEndpoints {
+		target, known = strings.TrimRight(reg.Endpoint, "/"), true
 	}
 	raw, err := readAll(r)
 	if err != nil {
@@ -646,13 +650,53 @@ func (s *Server) proxyMCP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	toolOf := map[any]string{}
+	rec := s.newMCPRecorder(r, t, a, server, reg, len(raw))
+	defer rec.flush()
+
+	// Registry gate for the whole request: an unregistered or unapproved server gets nothing,
+	// not even initialize or tools/list.
+	if mode != bundle.MCPOff && (reg == nil || !reg.Callable()) {
+		if reg == nil {
+			s.reportMCPServer(t, a, server, calls)
+		}
+		if mode == bundle.MCPEnforce {
+			why := "The MCP server " + server + " is not registered. Register it and submit it for approval."
+			rule := "mcp_server_unregistered"
+			if reg != nil {
+				why = "The MCP server " + server + " is " + strings.ToLower(reg.Status) + " in the registry."
+				rule = "mcp_server_" + strings.ToLower(reg.Status)
+			}
+			for _, c := range calls {
+				if c["method"] == "tools/call" {
+					name, _ := toolCallName(c)
+					o := s.Engine.Decide(r.Context(), t, a, DecideRequest{Phase: "tool_call", Action: Action{Tool: server + "." + name}, MCPServer: server, TraceID: traceID(r), Delegation: delegationFrom(r)})
+					s.observe(o, "tool_call")
+					rec.add(c["id"], name, o).outcome = "blocked"
+				}
+			}
+			w.Header().Set("x-guardrail-decision", "deny")
+			w.Header().Set("x-guardrail-rule", rule)
+			writeJSON(w, 403, rpcError(firstID(calls), -32002, why, ""))
+			return
+		}
+	}
+	if !known {
+		writeJSON(w, 404, errBody("unknown MCP server "+server))
+		return
+	}
+
+	toolOf := map[any]*mcpCall{}
+	listIDs := map[any]bool{}
 	for _, c := range calls {
+		if c["method"] == "tools/list" {
+			listIDs[idKey(c["id"])] = true
+			continue
+		}
 		if c["method"] != "tools/call" {
 			continue
 		}
 		params, _ := c["params"].(map[string]any)
-		name, _ := params["name"].(string)
+		name, _ := toolCallName(c)
 		args, _ := params["arguments"].(map[string]any)
 		tool := server + "." + name
 		var content []string
@@ -661,21 +705,28 @@ func (s *Server) proxyMCP(w http.ResponseWriter, r *http.Request) {
 		if meta, ok := params["_meta"].(map[string]any); ok {
 			op, _ = meta["operation"].(string)
 		}
-		req := DecideRequest{Phase: "tool_call", Action: Action{Tool: tool, Operation: op}, Resource: args, Content: content, TraceID: traceID(r), Delegation: delegationFrom(r)}
+		if reg != nil && reg.Tool(name) == nil {
+			s.reportMCPTool(t, a, server, name)
+		}
+		req := DecideRequest{Phase: "tool_call", Action: Action{Tool: tool, Operation: op}, Resource: args, Content: content, TraceID: traceID(r), Delegation: delegationFrom(r), MCPServer: server}
 		o := s.Engine.Decide(r.Context(), t, a, req)
 		s.observe(o, "tool_call")
+		call := rec.add(c["id"], name, o)
 		blocked := false
 		if !s.gate(w, r, t, a, &o, req, func(code int, m string) {
 			blocked = true
 			w.Header().Set("x-guardrail-decision", o.Decision)
 			writeJSON(w, 200, rpcError(c["id"], -32001-boolInt(code == 429), m, o.DecisionID))
 		}) || blocked {
+			call.outcome, call.decision = "blocked", o.Decision
 			return
 		}
+		call.decision = o.Decision
 		if len(o.RedactEntities) > 0 && args != nil {
 			params["arguments"] = redactAll(args, o.RedactEntities)
 		}
-		toolOf[idKey(c["id"])] = tool
+		call.called = true
+		toolOf[idKey(c["id"])] = call
 		w.Header().Set("x-guardrail-decision-id", o.DecisionID)
 	}
 	fwd := raw
@@ -685,9 +736,15 @@ func (s *Server) proxyMCP(w http.ResponseWriter, r *http.Request) {
 	// MCP server credentials come from Vault (mcp-<server>) or MCP_AUTH_<SERVER>; an agent's own
 	// x-provider-authorization is forwarded only when passthrough is allowed. Servers that need
 	// no credential are called without one.
-	mcpUp := config.Upstream{Name: "mcp-" + server, Style: "mcp", APIKeyEnv: s.Cfg.MCPAuthEnv[server], AuthHeader: "authorization", NoAuth: true}
+	authEnv, ok := s.Cfg.MCPAuthEnv[server]
+	if !ok {
+		authEnv = "MCP_AUTH_" + strings.ToUpper(strings.NewReplacer("-", "_", ".", "_").Replace(server))
+	}
+	mcpUp := config.Upstream{Name: "mcp-" + server, Style: "mcp", APIKeyEnv: authEnv, AuthHeader: "authorization", NoAuth: true}
+	rec.start()
 	res, err := s.sendUpstream(r, t, mcpUp, target, fwd, []string{"content-type", "accept", "mcp-session-id", "mcp-protocol-version", "last-event-id", "traceparent"})
 	if err != nil {
+		rec.fail()
 		if errors.Is(err, errNoUpstreamCredential) {
 			writeJSON(w, 502, rpcError(nil, -32003, "MCP server credential unavailable", ""))
 			return
@@ -697,22 +754,39 @@ func (s *Server) proxyMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer res.Body.Close()
+	rec.status = res.StatusCode
 	s.upstreams.WithLabelValues("mcp:"+server, strconv.Itoa(res.StatusCode/100)+"xx").Inc()
 	copyResponseHeaders(w, res)
-	// checkResult applies the output phase to one JSON-RPC response. It reports whether it changed.
+	cw := &countingWriter{ResponseWriter: w}
+	rec.out = cw
+	// checkResult applies the output phase to one JSON-RPC response, and catalogues and filters
+	// tools/list results. It reports whether it changed the message.
 	checkResult := func(rm map[string]any) bool {
-		tool, ok := toolOf[idKey(rm["id"])]
-		if !ok || rm["result"] == nil {
+		if listIDs[idKey(rm["id"])] {
+			return s.mcpToolsList(t, a, server, reg, mode, rm)
+		}
+		call, ok := toolOf[idKey(rm["id"])]
+		if !ok {
 			return false
+		}
+		if rm["error"] != nil {
+			call.outcome = "error"
+		}
+		if rm["result"] == nil {
+			return false
+		}
+		if res, ok := rm["result"].(map[string]any); ok && res["isError"] == true {
+			call.outcome = "error"
 		}
 		var content []string
 		collectAll(rm["result"], &content)
-		oo := s.Engine.Decide(r.Context(), t, a, DecideRequest{Phase: "output", Action: Action{Tool: tool}, Content: content, TraceID: traceID(r), Delegation: delegationFrom(r)})
+		oo := s.Engine.Decide(r.Context(), t, a, DecideRequest{Phase: "output", Action: Action{Tool: call.tool}, Content: content, TraceID: traceID(r), Delegation: delegationFrom(r), MCPServer: server})
 		s.observe(oo, "output")
 		switch {
 		case oo.Decision == "deny" || oo.Decision == "throttle" || oo.Decision == "require_approval":
 			delete(rm, "result")
 			rm["error"] = map[string]any{"code": -32001, "message": "Tool result blocked by policy: " + reasonText(oo, "denied"), "data": map[string]any{"decision_id": oo.DecisionID}}
+			call.outcome, call.decision = "blocked", oo.Decision
 			return true
 		case len(oo.RedactEntities) > 0:
 			rm["result"] = redactAll(rm["result"], oo.RedactEntities)
@@ -720,16 +794,16 @@ func (s *Server) proxyMCP(w http.ResponseWriter, r *http.Request) {
 		}
 		return false
 	}
-	if len(toolOf) == 0 || (strings.HasPrefix(res.Header.Get("content-type"), "text/event-stream") && s.Cfg.StreamOutputCheck == "off") {
-		w.WriteHeader(res.StatusCode)
-		s.relayStream(w, res.Body, func([]byte) {})
+	isSSE := strings.HasPrefix(res.Header.Get("content-type"), "text/event-stream")
+	if (len(toolOf) == 0 && len(listIDs) == 0) || (isSSE && s.Cfg.StreamOutputCheck == "off") {
+		cw.WriteHeader(res.StatusCode)
+		s.relayStream(cw, res.Body, func([]byte) {})
 		return
 	}
-	if strings.HasPrefix(res.Header.Get("content-type"), "text/event-stream") {
+	if isSSE {
 		// Streamable HTTP: each SSE event is a complete JSON-RPC message, checked before release.
 		w.Header().Del("content-length")
-		w.WriteHeader(res.StatusCode)
-		fl, _ := w.(http.Flusher)
+		cw.WriteHeader(res.StatusCode)
 		br := bufio.NewReaderSize(res.Body, 64<<10)
 		for {
 			ev, err := readSSE(br)
@@ -738,12 +812,10 @@ func (s *Server) proxyMCP(w http.ResponseWriter, r *http.Request) {
 				if ev.obj != nil && checkResult(ev.obj) {
 					ev.dirty = true
 				}
-				if _, werr := w.Write(ev.Encode()); werr != nil {
+				if _, werr := cw.Write(ev.Encode()); werr != nil {
 					return
 				}
-				if fl != nil {
-					fl.Flush()
-				}
+				cw.Flush()
 			}
 			if err != nil {
 				return
@@ -753,8 +825,8 @@ func (s *Server) proxyMCP(w http.ResponseWriter, r *http.Request) {
 	respRaw, _ := io.ReadAll(io.LimitReader(res.Body, 64<<20))
 	resp, err := decodeJSON(respRaw)
 	if err != nil {
-		w.WriteHeader(res.StatusCode)
-		_, _ = w.Write(respRaw)
+		cw.WriteHeader(res.StatusCode)
+		_, _ = cw.Write(respRaw)
 		return
 	}
 	// Output phase on tool results: injection hidden in tool output is the main risk here.
@@ -774,8 +846,8 @@ func (s *Server) proxyMCP(w http.ResponseWriter, r *http.Request) {
 	}
 	out, _ := json.Marshal(resp)
 	w.Header().Del("content-length")
-	w.WriteHeader(res.StatusCode)
-	_, _ = w.Write(out)
+	cw.WriteHeader(res.StatusCode)
+	_, _ = cw.Write(out)
 }
 
 func boolInt(b bool) int {

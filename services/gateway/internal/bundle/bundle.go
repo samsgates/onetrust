@@ -111,6 +111,9 @@ type Manifest struct {
 	Policies            []Policy         `json:"policies"`
 	Agents              []Agent          `json:"agents"`
 	Experiments         []map[string]any `json:"experiments"`
+	// MCP server registry and the tenant's enforcement mode (enforce, monitor, off).
+	MCPEnforcement string      `json:"mcp_enforcement,omitempty"`
+	MCPServers     []MCPServer `json:"mcp_servers,omitempty"`
 }
 
 // Envelope is the control plane's response for GET /internal/bundle.
@@ -169,9 +172,10 @@ type Tenant struct {
 	PolicyMeta map[string]Policy
 	Agents     map[string]*Agent // by agent_id
 	BySlug     map[string]*Agent
-	KeyIndex   map[string]*Agent // by key prefix
-	LoadedAt   time.Time         // when this revision was verified and loaded
-	CheckedAt  time.Time         // last successful contact with the control plane
+	KeyIndex   map[string]*Agent     // by key prefix
+	MCP        map[string]*MCPServer // registered MCP servers by slug
+	LoadedAt   time.Time             // when this revision was verified and loaded
+	CheckedAt  time.Time             // last successful contact with the control plane
 }
 
 // Compile builds the in-memory structures for a verified manifest.
@@ -183,7 +187,12 @@ func Compile(ctx context.Context, rev int64, digest string, m *Manifest) *Tenant
 		meta[p.Key] = p
 	}
 	t := &Tenant{Revision: rev, SHA256: digest, Manifest: m, Policies: policy.NewSet(ctx, mods), PolicyMeta: meta,
-		Agents: map[string]*Agent{}, BySlug: map[string]*Agent{}, KeyIndex: map[string]*Agent{}, LoadedAt: time.Now(), CheckedAt: time.Now()}
+		Agents: map[string]*Agent{}, BySlug: map[string]*Agent{}, KeyIndex: map[string]*Agent{}, MCP: map[string]*MCPServer{}, LoadedAt: time.Now(), CheckedAt: time.Now()}
+	for i := range m.MCPServers {
+		s := &m.MCPServers[i]
+		s.index()
+		t.MCP[s.Slug] = s
+	}
 	for i := range m.Agents {
 		a := &m.Agents[i]
 		t.Agents[a.AgentID] = a

@@ -8,7 +8,8 @@ export const EVENT_TYPES = [
   'agent.discovered', 'agent.registered', 'agent.updated', 'agent.state_changed', 'agent.version_created', 'agent.members_changed',
   'policy.activated', 'policy.violation', 'guardrail.blocked', 'approval.requested', 'approval.decided',
   'contract.approved', 'contract.breached', 'ledger.updated', 'ledger.period_closed',
-  'finding.created', 'recommendation.created', 'action.executed', 'action.verified', 'connector.degraded'
+  'finding.created', 'recommendation.created', 'action.executed', 'action.verified', 'connector.degraded',
+  'mcp.server_registered', 'mcp.server_state_changed', 'mcp.server_discovered', 'mcp.tool_changed'
 ] as const;
 export type EventType = (typeof EVENT_TYPES)[number];
 

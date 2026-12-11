@@ -34,6 +34,9 @@ export const tenantSettingsSchema = z.object({
   // Off by default: with it off, agents never hold provider credentials. The gateway must also
   // allow it (PROVIDER_PASSTHROUGH=true).
   gateway_provider_passthrough: z.boolean().optional(),
+  // MCP governance at the gateway: enforce (only approved servers and tools; the default), monitor
+  // (allow, record and discover), off (registry not consulted).
+  mcp_enforcement: z.enum(['enforce', 'monitor', 'off']).optional(),
   recertification_days: z.object({ tier1: z.number().int(), tier2: z.number().int(), tier3: z.number().int(), tier4: z.number().int() }).partial().optional(),
   oidc_default_role: z.enum(ROLES).optional()
 }).strict();
@@ -108,7 +111,7 @@ export function adminRoutes(r: Router) {
         RETURNING tenant_id, slug, name, reporting_currency, settings`, [ctx.tenantId, b.name ?? null, b.reporting_currency?.toUpperCase() ?? null, b.kms_key_ref ?? null, JSON.stringify(b.settings ?? {})]);
       await ctx.audit(db, { action: 'tenant.settings_changed', subjectType: 'tenant', subjectId: ctx.tenantId, payload: { before: before?.settings, changes: b } });
       // Gateway-facing settings travel in the signed bundle.
-      if (b.settings && ['bundle_staleness_hours', 'gateway_hold_timeout_minutes', 'gateway_provider_passthrough'].some((k) => k in b.settings!)) {
+      if (b.settings && ['bundle_staleness_hours', 'gateway_hold_timeout_minutes', 'gateway_provider_passthrough', 'mcp_enforcement'].some((k) => k in b.settings!)) {
         await enqueue(db, ctx.tenantId, 'policy.bundle_build', {}, { dedupeKey: `bundle:${ctx.tenantId}` });
       }
       return t;

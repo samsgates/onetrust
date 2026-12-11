@@ -35,6 +35,9 @@ type DecideRequest struct {
 	// for phase "delegate" the sub-agent the caller is about to hand work to.
 	Delegation  *Delegation `json:"delegation,omitempty"`
 	TargetAgent string      `json:"target_agent,omitempty"`
+	// MCPServer is the registered MCP server (slug) the tool belongs to. The MCP proxy sets it;
+	// SDK callers may, and a tool named "<slug>.<tool>" on a registered server implies it.
+	MCPServer string `json:"mcp_server,omitempty"`
 }
 
 // DelegationOutcome tells an orchestrator how to call the sub-agent it asked about: the
@@ -195,6 +198,8 @@ func (e *Engine) Decide(ctx context.Context, t *bundle.Tenant, a *bundle.Agent, 
 	if req.Phase == "" {
 		req.Phase = "model_call"
 	}
+	resolveMCP(t, &req)
+	mcp := mcpCheck(t, &req)
 	if req.Phase == "tool_call" && req.Action.Operation == "" {
 		req.Action.Operation = InferOperation(req.Action.Tool)
 	}
@@ -244,15 +249,23 @@ func (e *Engine) Decide(ctx context.Context, t *bundle.Tenant, a *bundle.Agent, 
 	if dres.Parent != nil {
 		out.Delegation = delegationOutcome(a, req, dres)
 	}
+	// 3c. MCP registry: only approved servers and tools.
+	var monitored []policy.Decision
+	if mcp != nil {
+		enforced = append(enforced, mcp.Enforced...)
+		monitored = append(monitored, mcp.Monitored...)
+	}
 
 	// 4. Detectors.
 	det := detect.Text(req.Content...)
 	out.Detectors = det
 	input := e.BuildInput(t, a, req, det)
 	input["delegation"] = dres.Input
+	if mcp != nil {
+		input["mcp"] = mcp.Input
+	}
 
 	// 5. Policies bound to the agent for this phase.
-	var monitored []policy.Decision
 	for _, key := range a.Policies {
 		meta, ok := t.PolicyMeta[key]
 		if !ok || !slices.Contains(meta.Phases, req.Phase) {

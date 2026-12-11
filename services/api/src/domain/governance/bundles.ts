@@ -6,6 +6,7 @@ import { signer } from '../../services/signing.js';
 import { policyAppliesTo } from '../registry/service.js';
 import { brand } from '../../brand.js';
 import { effectiveDelegation } from '../registry/members.js';
+import { enforcementMode } from '../mcp/lifecycle.js';
 
 /**
  * Build the signed bundle gateways load (section 7.2, threat "policy tampering in transit"):
@@ -28,6 +29,11 @@ export async function buildBundle(db: Db, tenantId: string): Promise<{ revision:
     FROM agent a LEFT JOIN intent_contract c ON c.agent_id = a.agent_id AND c.status = 'approved'
     WHERE a.lifecycle_state <> 'Retired' ORDER BY a.agent_id`);
   const keys = await many(db, `SELECT agent_id, prefix, key_hash, expires_at FROM agent_key WHERE revoked_at IS NULL AND expires_at > now() ORDER BY prefix`);
+  // MCP registry: every server not retired, with its catalogue. Gateways let calls through only to
+  // Approved and Restricted servers, and only to Approved tools (Restricted: read tools only).
+  const mcpServers = await many(db, `SELECT server_id, slug, name, status, risk_tier, endpoint_url, auth_mode, unlisted_tools, price_per_call, currency, data_classes
+    FROM mcp_server WHERE status <> 'Retired' ORDER BY slug`);
+  const mcpTools = await many(db, `SELECT server_id, name, status, operation, risk, requires_approval, price_per_call, definition_sha256 FROM mcp_tool ORDER BY server_id, name`);
   const experiments = await many(db, `SELECT experiment_id, agent_id, variants, guard FROM experiment WHERE status = 'running' ORDER BY experiment_id`);
   const keysBy = new Map<string, any[]>();
   for (const k of keys) keysBy.set(k.agent_id, [...(keysBy.get(k.agent_id) ?? []), { prefix: k.prefix, sha256: k.key_hash, expires_at: k.expires_at }]);
@@ -50,6 +56,15 @@ export async function buildBundle(db: Db, tenantId: string): Promise<{ revision:
       cost_mtd: Number(a.cost_mtd), keys: keysBy.get(a.agent_id) ?? [],
       // Multi-agent systems: who this agent may delegate to, who delegates to it, and its limits.
       members: a.members, orchestrators: a.orchestrators, delegation: effectiveDelegation(a.delegation)
+    })),
+    mcp_enforcement: enforcementMode(tenant.settings?.mcp_enforcement),
+    mcp_servers: mcpServers.map((s) => ({
+      server_id: s.server_id, slug: s.slug, name: s.name, status: s.status, risk_tier: s.risk_tier, endpoint: s.endpoint_url ?? '', auth_mode: s.auth_mode,
+      unlisted_tools: s.unlisted_tools, price_per_call: Number(s.price_per_call), currency: s.currency, data_classes: s.data_classes,
+      tools: mcpTools.filter((t) => t.server_id === s.server_id).map((t) => ({
+        name: t.name, status: t.status, operation: t.operation, risk: t.risk, requires_approval: t.requires_approval,
+        price_per_call: t.price_per_call === null ? Number(s.price_per_call) : Number(t.price_per_call), definition_sha256: t.definition_sha256 ?? ''
+      }))
     })),
     experiments: experiments.map((e) => ({ experiment_id: e.experiment_id, agent_id: e.agent_id, variants: e.variants, guard: e.guard }))
   };

@@ -9,6 +9,7 @@ import { raiseFinding } from '../domain/change/findings.js';
 import { transitionAgent } from '../domain/registry/service.js';
 import { signer } from '../services/signing.js';
 import { emit } from '../services/outbox.js';
+import { recordSightings, recordToolsSeen } from '../domain/mcp/service.js';
 
 /**
  * Service-to-service API for the gateway and the ingest service. Authenticated with the
@@ -103,6 +104,25 @@ export function internalRoutes(r: Router) {
       return { accepted: b.events.length };
     });
   });
+
+  // MCP governance: servers and tools the gateway saw in use that the registry does not know
+  // (rate limited per server and tool by the gateway), and tool catalogues it relayed from tools/list.
+  r.route('POST', '/internal/mcp/sightings', null, async (ctx) => {
+    const b = ctx.body(z.object({ items: z.array(z.object({
+      server: z.string().min(1).max(200), endpoint: z.string().max(2000).nullable().optional(), agent_id: z.string().uuid().nullable().optional(),
+      tool: z.string().max(128).nullable().optional(), calls: z.number().int().min(0).max(1e9).optional()
+    })).max(1000) }));
+    return ctx.tx((db) => recordSightings(db, ctx.tenantId, b.items.map((x) => ({ ...x, source: 'gateway' as const }))));
+  }, { status: 202 });
+  r.route('POST', '/internal/mcp/tools-seen', null, async (ctx) => {
+    const b = ctx.body(z.object({ server: z.string().min(1).max(63), tools: z.array(z.object({
+      name: z.string().min(1).max(128), description: z.string().max(20000).optional(), input_schema: z.record(z.string(), z.unknown()).nullable().optional(),
+      annotations: z.record(z.string(), z.unknown()).optional(), sha256: z.string().regex(/^[0-9a-f]{64}$/)
+    })).max(1000) }));
+    const out = await ctx.tx((db) => recordToolsSeen(db, ctx.tenantId, b.server, b.tools));
+    if (!out) throw notFound('MCP server');
+    return out;
+  }, { status: 202 });
 
   // Guardrail block events for webhooks (sampled by the gateway to avoid floods).
   r.route('POST', '/internal/gateway/blocked', null, async (ctx) => {

@@ -143,3 +143,31 @@ func (c *Client) Blocked(ctx context.Context, tenantID string, b Blocked) error 
 	_, err := c.Do(ctx, http.MethodPost, "/internal/gateway/blocked", tenantID, b, nil)
 	return err
 }
+
+// MCPSighting is an MCP server or tool the gateway saw in use that the registry does not know.
+type MCPSighting struct {
+	Server   string  `json:"server"`
+	Endpoint *string `json:"endpoint,omitempty"`
+	AgentID  *string `json:"agent_id,omitempty"`
+	Tool     *string `json:"tool,omitempty"`
+	Calls    int     `json:"calls"`
+}
+
+func (c *Client) MCPSightings(ctx context.Context, tenantID string, items []MCPSighting) error {
+	_, err := c.Do(ctx, http.MethodPost, "/internal/mcp/sightings", tenantID, map[string]any{"items": items}, nil)
+	return err
+}
+
+// MCPToolSeen is one tool definition relayed from a server's tools/list response.
+type MCPToolSeen struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description,omitempty"`
+	InputSchema map[string]any `json:"input_schema,omitempty"`
+	Annotations map[string]any `json:"annotations,omitempty"`
+	SHA256      string         `json:"sha256"`
+}
+
+func (c *Client) MCPToolsSeen(ctx context.Context, tenantID, server string, tools []MCPToolSeen) error {
+	_, err := c.Do(ctx, http.MethodPost, "/internal/mcp/tools-seen", tenantID, map[string]any{"server": server, "tools": tools}, nil)
+	return err
+}

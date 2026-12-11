@@ -19,7 +19,7 @@ custom code and model APIs.
 | `services/web` | Web console: all 17 screens from the UI design, light and dark | React 19, Vite 8 |
 | `services/sidecar` | Transparent sidecar: routes an agent's provider and MCP calls through the gateway with no code change | Go 1.26 |
 | `sdk/python`, `sdk/typescript`, `sdk/java`, `sdk/dotnet` | Agent SDKs: decisions, approvals, tool guards, outcome events, OpenTelemetry helpers | Python, TypeScript, Java 17, .NET 8 |
-| `cli` | `onetrust-cli`: agent manifests, one-step `agents connect`, policy push and activate, events, cost import, audit verify | Node 22 |
+| `cli` | `onetrust-cli`: agent and MCP server manifests, one-step `agents connect`, policy push and activate, MCP registry, events, cost import, audit verify | Node 22 |
 | `policies/reference` | Reference Rego policies with tests (ITSM high-impact approval, cost cap, PII redaction) | Rego v1 |
 | `deploy/` | ClickHouse schema, OpenFGA model, Postgres init, Helm chart | |
 | `docs/` | Architecture, deployment, operations, and the **implementation status** | |
@@ -81,3 +81,32 @@ gw.check("tool_call", tool="servicenow.update_incident", operation="write", reso
 
 Or point an OpenAI-compatible client at `https://<gateway>/v1` with the agent key as the API key:
 the gateway applies policies, redacts, routes and forwards to the real provider.
+
+## Governing MCP servers
+
+MCP servers are registered and approved like agents (console **MCP servers**, `/v1/mcp-servers`,
+`onetrust-cli mcp …`, `ControlPlane.registerMcpServer` in the SDKs). Each server has an owner, a risk tier, a
+status (Discovered, Intake, Approved, Restricted, Suspended, Rejected, Retired) and a tool catalogue
+in which every tool is Pending, Approved or Blocked.
+
+```yaml
+# onetrust-cli mcp apply -f github.yaml --submit
+apiVersion: onetrust/v1
+kind: McpServer
+metadata: { name: GitHub, slug: github }
+spec:
+  endpoint_url: https://mcp.example.com/github
+  owner_id: 7d1c…            # required to submit for approval
+  risk_tier: 2
+  tools: [search_issues, { name: create_issue, operation: write, requires_approval: true }]
+```
+
+Agents reach an approved server through the gateway at `https://<gateway>/mcp/<slug>`
+(`gw.mcp_url("github")`), or check each call themselves (`gw.check_mcp_tool("github", "create_issue", arguments=…)`).
+With the tenant setting `mcp_enforcement=enforce` (the default) the gateway refuses unregistered or
+non-approved servers and tools that are not approved; `monitor` records what would be refused
+without blocking. Servers that agents use but nobody registered show up under **Discovered in use**,
+from gateway traffic, OpenTelemetry `mcp.*` spans and agents' declared `mcp:` tools. Calls, blocks,
+errors, latency and cost are kept per server, tool and agent in ClickHouse (`mcp_calls`,
+`mcp_tool_hourly`). A change to an approved tool's definition (description or input schema) sends
+it back to Pending when the server pins definitions.

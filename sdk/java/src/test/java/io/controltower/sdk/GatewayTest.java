@@ -72,6 +72,18 @@ class GatewayTest {
     }
 
     @Test
+    void checksMcpToolCallsAgainstTheRegistry() {
+        decideAnswers.add("{\"decision\":\"deny\",\"decision_id\":\"d1\",\"reasons\":[\"MCP tool not approved\"]}");
+        Gateway g = gw();
+        assertEquals(base + "/mcp/github%20tools", g.mcpUrl("github tools"));
+        assertThrows(Blocked.class, () -> g.checkMcpTool("github", "create_issue", Map.of("repo", "a/b"), "write"));
+        String sent = bodies.get(0);
+        assertTrue(sent.contains("\"action\":{\"tool\":\"github.create_issue\",\"operation\":\"write\"}"), sent);
+        assertTrue(sent.contains("\"mcp_server\":\"github\""), sent);
+        assertThrows(IllegalArgumentException.class, () -> DecideRequest.mcpToolCall("", "x"));
+    }
+
+    @Test
     void checkThrowsBlockedOnDeny() {
         decideAnswers.add("{\"decision\":\"deny\",\"decision_id\":\"d1\",\"reasons\":[\"The tool is not declared\"]}");
         Blocked b = assertThrows(Blocked.class, () -> gw().check(DecideRequest.toolCall("x.delete")));

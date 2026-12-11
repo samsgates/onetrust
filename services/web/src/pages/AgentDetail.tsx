@@ -10,9 +10,9 @@ import { useSession } from '../lib/session';
 import { useToast } from '../lib/toast';
 import { useApi } from '../lib/useApi';
 
-type TabKey = 'overview' | 'value' | 'team' | 'governance' | 'guardrails' | 'telemetry' | 'changes' | 'versions' | 'audit';
+type TabKey = 'overview' | 'value' | 'team' | 'mcp' | 'governance' | 'guardrails' | 'telemetry' | 'changes' | 'versions' | 'audit';
 const TABS: { key: TabKey; label: string }[] = [
-  { key: 'overview', label: 'Overview' }, { key: 'value', label: 'Value' }, { key: 'team', label: 'Multi-agent' }, { key: 'governance', label: 'Governance' }, { key: 'guardrails', label: 'Guardrails' },
+  { key: 'overview', label: 'Overview' }, { key: 'value', label: 'Value' }, { key: 'team', label: 'Multi-agent' }, { key: 'mcp', label: 'MCP servers' }, { key: 'governance', label: 'Governance' }, { key: 'guardrails', label: 'Guardrails' },
   { key: 'telemetry', label: 'Telemetry' }, { key: 'changes', label: 'Changes' }, { key: 'versions', label: 'Versions' }, { key: 'audit', label: 'Audit' }
 ];
 const COMP: Record<string, string> = { hitl: 'People in the loop', build: 'Build, amortised', model: 'Model tokens', licence: 'Licence share', cloud: 'Cloud compute', platform: 'Platform share' };
@@ -57,6 +57,7 @@ export default function AgentDetail() {
       {tab === 'overview' && <OverviewTab ag={ag} />}
       {tab === 'value' && <ValueTab ag={ag} />}
       {tab === 'team' && <TeamTab ag={ag} reload={a.reload} />}
+      {tab === 'mcp' && <McpTab ag={ag} />}
       {tab === 'governance' && <GovernanceTab ag={ag} reload={a.reload} />}
       {tab === 'guardrails' && <GuardrailsTab ag={ag} />}
       {tab === 'telemetry' && <TelemetryTab ag={ag} />}
@@ -467,5 +468,31 @@ function AuditTab({ ag }: { ag: any }) {
       <div className="table-wrap"><table className="t"><thead><tr><th>When</th><th>Who</th><th>Action</th><th>Detail</th></tr></thead>
         <tbody>{(a.data?.items ?? []).map((x: any) => <tr key={x.seq}><td className="num">{dateTime(x.at)}</td><td>{x.actor_name ?? x.actor_id}</td><td>{x.action}</td><td className="mono small">{JSON.stringify(x.payload).slice(0, 120)}</td></tr>)}</tbody></table></div>
     </Card>
+  );
+}
+
+/** The MCP servers and tools this agent declares or was seen calling, with each tool's registry status. */
+function McpTab({ ag }: { ag: any }) {
+  const [hours, setHours] = useState(168);
+  const m = useApi<any>(`/v1/agents/${ag.agent_id}/mcp${qs({ hours })}`, [hours]);
+  const items: any[] = m.data?.items ?? [];
+  return (
+    <div className="stack lg">
+      <div className="row between">
+        <span className="muted small">Declared tools named <span className="mono">&lt;server&gt;.&lt;tool&gt;</span> and calls seen at the gateway. A call goes through only when the server and the tool are approved in the MCP registry.</span>
+        <select className="input" style={{ width: 140 }} value={hours} onChange={(e) => setHours(Number(e.target.value))} aria-label="Window"><option value={24}>24 hours</option><option value={168}>7 days</option><option value={720}>30 days</option></select>
+      </div>
+      <ErrorBox error={m.error} onRetry={m.reload} />
+      {!m.data ? <Loading /> : items.length === 0 ? <Card><Empty>This agent declares no MCP tools and no MCP calls were seen.</Empty></Card> : items.map((s) => (
+        <Card flush key={s.slug} title={<div className="row">{s.server_id ? <Link to={`/mcp/${s.server_id}`}><strong>{s.name}</strong></Link> : <strong className="mono">{s.slug}</strong>}<StatusPill status={s.status} />{s.risk_tier && <span className="muted small">Tier {s.risk_tier}</span>}</div>}>
+          <div className="table-wrap"><table className="t">
+            <thead><tr><th>Tool</th><th>Declared</th><th>Registry</th><th className="right">Calls</th><th className="right">Blocked</th><th className="right">Cost</th></tr></thead>
+            <tbody>{s.tools.map((t: any) => (
+              <tr key={t.tool}><td className="mono">{t.tool}</td><td>{t.declared ? 'Yes' : <span className="warn">No</span>}</td><td><StatusPill status={t.status} /></td><td className="right num">{num(t.calls)}</td><td className={`right num ${t.blocked ? 'warn' : ''}`}>{num(t.blocked)}</td><td className="right num">{money(t.cost)}</td></tr>
+            ))}</tbody>
+          </table></div>
+        </Card>
+      ))}
+    </div>
   );
 }

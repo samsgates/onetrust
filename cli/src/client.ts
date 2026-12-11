@@ -45,4 +45,6 @@ export class Api {
   }
   get<T = any>(p: string) { return this.req<T>('GET', p); }
   post<T = any>(p: string, b?: unknown, ct?: string) { return this.req<T>('POST', p, b ?? {}, ct); }
+  put<T = any>(p: string, b: unknown) { return this.req<T>('PUT', p, b); }
+  patch<T = any>(p: string, b: unknown) { return this.req<T>('PATCH', p, b); }
 }
