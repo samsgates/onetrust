@@ -54,8 +54,8 @@ export const HANDLERS: Record<string, Handler> = {
     const found = await detectFindings(db, t);
     // Anomalies on daily cost per agent from the intelligence service (best effort).
     if (telemetry().available()) {
-      const series = await telemetry().query<any>(`SELECT agent_id, groupArray((toString(toDate(hour)), c)) AS pts FROM (SELECT agent_id, toStartOfDay(hour) AS hour, sum(cost) AS c FROM agent_hourly
-        WHERE tenant_id = {tenant_id:UUID} AND hour >= now() - INTERVAL 45 DAY GROUP BY agent_id, hour ORDER BY hour) GROUP BY agent_id`, { tenant_id: t }).catch(() => []);
+      const series = await telemetry().query<any>(`SELECT agent_id, groupArray((toString(day), c)) AS pts FROM (SELECT agent_id, toDate(hour) AS day, sum(cost) AS c FROM agent_hourly
+        WHERE tenant_id = {tenant_id:UUID} AND hour >= now() - INTERVAL 45 DAY GROUP BY agent_id, day ORDER BY day) GROUP BY agent_id`, { tenant_id: t }).catch(() => []);
       for (const s of series) {
         const pts = (s.pts as [string, number][]).map(([d, v]) => ({ t: d, value: Number(v) }));
         if (pts.length < 14) continue;

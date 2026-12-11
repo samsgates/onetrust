@@ -116,7 +116,7 @@ export async function loadCosts(db: Db, tenantId: string, contract: any, day: st
   }
   // Multi-agent systems: model cost of sub-agents working for this orchestrator, one line per sub-agent.
   const subs = await telemetry().query<{ agent_id: string; cost: number; tokens: number; runs: number }>(
-    `SELECT toString(agent_id) AS agent_id, sum(cost) AS cost, sum(tokens) AS tokens, sum(runs) AS runs FROM agent_edges_hourly
+    `SELECT agent_id, sum(cost) AS cost, sum(tokens) AS tokens, sum(runs) AS runs FROM agent_edges_hourly
      WHERE tenant_id = {tenant_id:UUID} AND root_agent_id = {agent:String} AND agent_id != {agent_id:UUID} AND toDate(hour) = toDate({day:String})
      GROUP BY agent_id ORDER BY agent_id`, { tenant_id: tenantId, agent_id: contract.agent_id, agent: contract.agent_id, day });
   for (const s of subs) {
