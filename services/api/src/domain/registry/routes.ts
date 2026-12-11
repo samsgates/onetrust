@@ -224,7 +224,7 @@ export function registryRoutes(r: Router) {
       assertBuAccess(ctx.p, 'agents:read', a.bu_id);
       return { a, tree: await declaredTree(db, a.agent_id) };
     });
-    const observed = await telemetry().query<any>(`SELECT parent_agent_id, toString(agent_id) AS agent_id, sum(runs) AS runs, sum(errors) AS errors, sum(tokens) AS tokens,
+    const observed = await telemetry().query<any>(`SELECT parent_agent_id, agent_id, sum(runs) AS runs, sum(errors) AS errors, sum(tokens) AS tokens,
         sum(cost) AS cost, sum(duration_sum) AS duration_sum, max(max_depth) AS max_depth, max(hour) AS last_seen
       FROM agent_edges_hourly WHERE tenant_id = {tenant_id:UUID} AND hour >= now() - toIntervalHour({hours:UInt32})
         AND (root_agent_id = {agent:String} OR parent_agent_id = {agent:String} OR agent_id = {agent:UUID})

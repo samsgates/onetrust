@@ -40,14 +40,17 @@ export function telemetryRoutes(r: Router) {
   });
 
   // Live decision feed. Rows with a policy are rule outcomes; the final decision is per decision_id.
+  // The row filter runs in a subquery: the outer SELECT reuses column names as aliases (ts, agent_id,
+  // decision), and ClickHouse resolves aliases in WHERE, so a filter at the same level would refer to
+  // the aggregates and fail with ILLEGAL_AGGREGATION.
   r.route('GET', '/v1/guardrails/decisions', 'telemetry:read', async (ctx) => {
     const q = ctx.query(windowSchema.extend({ blocked_only: z.enum(['true', 'false']).default('false'), limit: z.coerce.number().int().min(1).max(500).default(100) }));
     const ids = q.agent_id ? [q.agent_id] : await visibleAgents(ctx, 'telemetry:read');
     const rows = await telemetry().query<any>(`SELECT decision_id, max(ts) AS ts, any(agent_id) AS agent_id, any(agent_slug) AS agent_slug, any(phase) AS phase, any(decision) AS decision,
         argMax(policy, rule_decision != 'allow') AS policy, argMax(rule_id, rule_decision != 'allow') AS rule, argMax(reason, rule_decision != 'allow') AS reason,
         any(model) AS model, any(tool) AS tool, any(latency_us) AS latency_us, any(trace_id) AS trace_id
-      FROM guardrail_events WHERE tenant_id = {tenant_id:UUID} AND ts >= now() - toIntervalHour({hours:UInt32}) AND mode = 'enforce'${agentFilter(ids)}
-        ${q.blocked_only === 'true' ? "AND decision IN ('deny', 'throttle', 'redact', 'require_approval')" : ''}
+      FROM (SELECT * FROM guardrail_events WHERE tenant_id = {tenant_id:UUID} AND ts >= now() - toIntervalHour({hours:UInt32}) AND mode = 'enforce'${agentFilter(ids)}
+        ${q.blocked_only === 'true' ? "AND decision IN ('deny', 'throttle', 'redact', 'require_approval')" : ''})
       GROUP BY decision_id ORDER BY ts DESC LIMIT {lim:UInt32}`, { tenant_id: ctx.tenantId, hours: q.hours, agent_ids: ids ?? [], lim: q.limit });
     const names = await ctx.tx((db) => many(db, `SELECT agent_id, name FROM agent WHERE agent_id = ANY($1::uuid[])`, [[...new Set(rows.map((x) => x.agent_id))]]));
     const byId = new Map(names.map((x: any) => [x.agent_id, x.name]));
