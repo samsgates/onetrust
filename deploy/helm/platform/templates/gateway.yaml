@@ -39,6 +39,30 @@ spec:
             - { name: MCP_SERVERS, value: {{ .Values.gateway.mcpServers | quote }} }
             - { name: GATEWAY_UPSTREAMS_JSON, value: {{ .Values.gateway.upstreamsJson | quote }} }
             - { name: LOG_LEVEL, value: {{ .Values.logLevel | quote }} }
+            - { name: OPENFGA_REQUIRED, value: {{ .Values.openfga.required | quote }} }
+            - { name: PROVIDER_PASSTHROUGH, value: {{ .Values.gateway.providerPassthrough | quote }} }
+            - { name: STREAM_OUTPUT_CHECK, value: {{ .Values.gateway.streamOutputCheck | quote }} }
+            - { name: STREAM_WINDOW_CHARS, value: {{ .Values.gateway.streamWindowChars | quote }} }
+            {{- with .Values.gateway.vault }}
+            {{- if .addr }}
+            - { name: VAULT_ADDR, value: {{ .addr | quote }} }
+            - { name: VAULT_NAMESPACE, value: {{ .namespace | quote }} }
+            - { name: VAULT_KV_MOUNT, value: {{ .kvMount | quote }} }
+            - { name: VAULT_PROVIDER_PATH, value: {{ .path | quote }} }
+            - { name: VAULT_K8S_ROLE, value: {{ .kubernetesRole | quote }} }
+            - { name: VAULT_K8S_MOUNT, value: {{ .kubernetesMount | quote }} }
+            - { name: VAULT_CACHE_TTL, value: {{ .cacheTtl | quote }} }
+            {{- end }}
+            {{- end }}
+            {{- if and .Values.gateway.vault.addr (not .Values.gateway.vault.kubernetesRole) }}
+            {{- include "platform.secretEnv" (dict "root" . "env" "VAULT_TOKEN" "key" "vault-token") | nindent 12 }}
+            {{- end }}
+            {{- range $pair := splitList "," .Values.gateway.mcpServers }}
+            {{- $n := trim (first (splitList "=" $pair)) }}
+            {{- if $n }}
+            {{- include "platform.secretEnv" (dict "root" $ "env" (printf "MCP_AUTH_%s" (upper (replace "." "_" (replace "-" "_" $n)))) "key" (printf "mcp-auth-%s" $n) "optional" true) | nindent 12 }}
+            {{- end }}
+            {{- end }}
             {{- include "platform.secretEnv" (dict "root" . "env" "INTERNAL_SERVICE_TOKEN" "key" "internal-service-token") | nindent 12 }}
             {{- include "platform.secretEnv" (dict "root" . "env" "BUNDLE_PUBLIC_KEY_PEM" "key" "signing-public-key.pem") | nindent 12 }}
             {{- include "platform.secretEnv" (dict "root" . "env" "CLICKHOUSE_PASSWORD" "key" "clickhouse-password") | nindent 12 }}

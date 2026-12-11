@@ -8,7 +8,8 @@ imagePullSecrets: []
 # Secret holding every credential (created by you or by External Secrets / Vault).
 # Required keys: database-url, auth-token-secret, data-encryption-key, internal-service-token,
 # signing-private-key.pem, signing-public-key.pem, clickhouse-password.
-# Optional keys: openai-api-key, anthropic-api-key, openfga-api-token, bootstrap-admin-password.
+# Optional keys: openai-api-key, anthropic-api-key, openfga-api-token, bootstrap-admin-password,
+# vault-token (when Vault uses token auth), mcp-auth-<server> (gateway-held MCP server credentials).
 existingSecret: platform-secrets
 
 publicBaseUrl: https://agents.example.com
@@ -40,14 +41,30 @@ openfga:
   apiUrl: ""
   storeId: ""
   modelId: ""
+  required: false                # true: tool checks need OpenFGA and fail closed for every tier
 
 storage:
   driver: s3                     # local is single-replica only
   s3: { bucket: "", region: "", endpoint: "" }
 
 gateway:
-  mcpServers: ""                 # name=url,name=url
-  upstreamsJson: ""              # override model upstreams (JSON); default OpenAI and Anthropic
+  mcpServers: ""                 # name=url,name=url; credentials from Vault (mcp-<name>) or secret key mcp-auth-<name>
+  upstreamsJson: ""              # override model upstreams (JSON); styles openai, anthropic, bedrock, vertex
+  # Agents never hold provider keys. Leave false so an agent's own x-provider-authorization is
+  # never forwarded; tenants must also opt in (Admin, Tenant) when this is true.
+  providerPassthrough: false
+  streamOutputCheck: window      # window | buffer | off: output policies on streamed responses
+  streamWindowChars: 400
+  # Per-tenant provider keys from HashiCorp Vault (KV v2): <kvMount>/<path>/<tenant slug>/<upstream>,
+  # falling back to <path>/_shared/<upstream>, field api_key. Rotate in Vault; gateways pick it up.
+  vault:
+    addr: ""                     # https://vault.example.com:8200
+    namespace: ""
+    kvMount: secret
+    path: onetrust/providers
+    kubernetesRole: ""           # Vault Kubernetes auth role bound to the gateway service account
+    kubernetesMount: kubernetes
+    cacheTtl: 5m
 
 components:
   api:
@@ -93,6 +110,24 @@ ingress:
 
 networkPolicy:
   enabled: true
+  # Egress lock: only the gateway reaches model providers (templates/egress-lock.yaml).
+  egressLock:
+    enabled: true
+    # Private ranges platform pods may reach (managed Postgres, ClickHouse, OpenFGA, Vault).
+    privateCidrs: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+    gateway:
+      # Where the gateway may call providers and MCP servers. Narrow to provider ranges, or use
+      # cilium below for host names.
+      providerCidrs: ["0.0.0.0/0"]
+      ports: [443]
+    # Namespaces where agents run: their pods may reach only DNS, the gateway, ingest and
+    # agentAllowedCidrs (their own databases and APIs). Direct provider calls are dropped.
+    agentNamespaces: []
+    agentAllowedCidrs: []
+    cilium:
+      enabled: false
+      providerFqdns: ["api.openai.com", "api.anthropic.com", "*.openai.azure.com", "bedrock-runtime.*.amazonaws.com",
+        "*-aiplatform.googleapis.com", "aiplatform.googleapis.com", "oauth2.googleapis.com"]
 
 podSecurityContext: { runAsNonRoot: true, seccompProfile: { type: RuntimeDefault } }
 containerSecurityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ["ALL"] } }
