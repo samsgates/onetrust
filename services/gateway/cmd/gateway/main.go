@@ -17,6 +17,7 @@ import (
 	"platform/gateway/internal/bundle"
 	"platform/gateway/internal/config"
 	"platform/gateway/internal/control"
+	"platform/gateway/internal/creds"
 	"platform/gateway/internal/events"
 	"platform/gateway/internal/fga"
 	"platform/gateway/internal/server"
@@ -70,7 +71,20 @@ func main() {
 	store.OnReload = func(string, int64) { f.Invalidate() }
 	sink := events.NewSink(cfg.ClickHouseURL, cfg.ClickHouseUser, cfg.ClickHousePassword, cfg.ClickHouseDatabase, log)
 	eng := server.NewEngine(store, f, sink, ctl, log, cfg.RecordDecisionInput)
+	eng.FGARequired = cfg.OpenFGARequired
 	srv := server.New(cfg, eng, store, f, log)
+	if cfg.Vault.Addr != "" {
+		v, err := creds.NewVault(creds.VaultConfig{Addr: cfg.Vault.Addr, Mount: cfg.Vault.Mount, Namespace: cfg.Vault.Namespace, Token: cfg.Vault.Token,
+			K8sRole: cfg.Vault.K8sRole, K8sMount: cfg.Vault.K8sMount})
+		if err != nil {
+			log.Error("vault", "error", err)
+			os.Exit(2)
+		}
+		srv.Creds = creds.NewResolver(v, cfg.Vault.Path, cfg.Vault.CacheTTL, cfg.ProviderPassthrough)
+	}
+	if cfg.ProviderPassthrough {
+		log.Warn("PROVIDER_PASSTHROUGH=true: tenants that opt in may send their own provider keys; agents then hold provider credentials")
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -83,7 +97,8 @@ func main() {
 	errc := make(chan error, 2)
 	go func() { errc <- serve(public, os.Getenv("TLS_CERT_FILE"), os.Getenv("TLS_KEY_FILE")) }()
 	go func() { errc <- internal.ListenAndServe() }()
-	log.Info("gateway listening", "public", cfg.ListenAddr, "internal", cfg.InternalListenAddr, "events", sink.Enabled(), "fga", f.Configured())
+	log.Info("gateway listening", "public", cfg.ListenAddr, "internal", cfg.InternalListenAddr, "events", sink.Enabled(), "fga", f.Configured(), "fga_required", cfg.OpenFGARequired,
+		"vault", cfg.Vault.Addr != "", "provider_passthrough", cfg.ProviderPassthrough, "stream_output_check", cfg.StreamOutputCheck)
 	select {
 	case <-ctx.Done():
 	case err := <-errc:

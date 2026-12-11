@@ -68,14 +68,17 @@ type Policy struct {
 }
 
 type Manifest struct {
-	TenantID              string           `json:"tenant_id"`
-	TenantSlug            string           `json:"tenant_slug"`
-	OutcomeRefAttribute   string           `json:"outcome_ref_attribute"`
-	StalenessLimitSeconds int              `json:"staleness_limit_seconds"`
-	HoldTimeoutSeconds    int              `json:"hold_timeout_seconds"`
-	Policies              []Policy         `json:"policies"`
-	Agents                []Agent          `json:"agents"`
-	Experiments           []map[string]any `json:"experiments"`
+	TenantID              string `json:"tenant_id"`
+	TenantSlug            string `json:"tenant_slug"`
+	OutcomeRefAttribute   string `json:"outcome_ref_attribute"`
+	StalenessLimitSeconds int    `json:"staleness_limit_seconds"`
+	HoldTimeoutSeconds    int    `json:"hold_timeout_seconds"`
+	// ProviderPassthrough lets the gateway forward an agent's own provider credential when the
+	// gateway holds none for the upstream. Tenant setting gateway_provider_passthrough; off by default.
+	ProviderPassthrough bool             `json:"provider_passthrough,omitempty"`
+	Policies            []Policy         `json:"policies"`
+	Agents              []Agent          `json:"agents"`
+	Experiments         []map[string]any `json:"experiments"`
 }
 
 // Envelope is the control plane's response for GET /internal/bundle.

@@ -12,14 +12,31 @@ import (
 
 type Upstream struct {
 	Name string `json:"name"`
-	// Style is the wire format: openai (OpenAI, Azure OpenAI, Vertex and Bedrock OpenAI-compatible endpoints) or anthropic.
+	// Style is the wire format: openai (OpenAI, Azure OpenAI, Vertex and Bedrock OpenAI-compatible
+	// endpoints), anthropic, bedrock (native Converse and InvokeModel, SigV4-signed) or vertex
+	// (native Gemini generateContent with a Google OAuth token).
 	Style   string `json:"style"`
 	BaseURL string `json:"base_url"`
-	// APIKeyEnv names the environment variable that holds the provider key. When empty the
-	// caller's own provider credential (x-provider-authorization header) is forwarded.
+	// APIKeyEnv names the environment variable that holds a gateway-wide provider key. Per-tenant
+	// keys come from Vault (see package creds). The caller's own x-provider-authorization header is
+	// forwarded only when passthrough is enabled for the gateway and the tenant.
 	APIKeyEnv string `json:"api_key_env,omitempty"`
 	// AuthHeader is the header the provider expects: authorization (Bearer), api-key (Azure) or x-api-key (Anthropic).
 	AuthHeader string `json:"auth_header,omitempty"`
+	// NoAuth marks an upstream that needs no credential (a self-hosted model server). Without
+	// it, a call for which the gateway holds no credential is refused.
+	NoAuth bool `json:"no_auth,omitempty"`
+	// Region is the AWS region for the bedrock style (SigV4 scope).
+	Region string `json:"region,omitempty"`
+}
+
+// ValidStyle reports whether the gateway can proxy the wire format.
+func ValidStyle(s string) bool {
+	switch s {
+	case "openai", "anthropic", "bedrock", "vertex":
+		return true
+	}
+	return false
 }
 
 type Config struct {
@@ -46,6 +63,30 @@ type Config struct {
 	RecordDecisionInput bool
 	GatewayID           string
 	LogLevel            string
+	// ProviderPassthrough allows forwarding a caller's x-provider-authorization header when the
+	// gateway holds no credential. Off by default; tenants must also opt in.
+	ProviderPassthrough bool
+	// OpenFGARequired makes the relationship check mandatory: the gateway refuses to start
+	// without OpenFGA and fails closed for every tier when a check errors.
+	OpenFGARequired bool
+	Vault           VaultSettings
+	// StreamOutputCheck is how streamed (SSE) responses get output policies: window (default),
+	// buffer (hold the whole stream), or off.
+	StreamOutputCheck string
+	StreamWindowChars int
+	MCPAuthEnv        map[string]string
+}
+
+// VaultSettings configure per-tenant provider keys from HashiCorp Vault (KV v2).
+type VaultSettings struct {
+	Addr      string
+	Token     string
+	Namespace string
+	Mount     string
+	Path      string
+	K8sRole   string
+	K8sMount  string
+	CacheTTL  time.Duration
 }
 
 // env reads NAME, or the file named by NAME_FILE (Docker and Kubernetes secrets).
@@ -103,7 +144,26 @@ func Load() (*Config, error) {
 		LogLevel:            env("LOG_LEVEL", "info"),
 		Upstreams:           DefaultUpstreams(),
 		MCPServers:          map[string]string{},
+		MCPAuthEnv:          map[string]string{},
+		ProviderPassthrough: env("PROVIDER_PASSTHROUGH", "false") == "true",
+		OpenFGARequired:     env("OPENFGA_REQUIRED", "false") == "true",
+		StreamOutputCheck:   env("STREAM_OUTPUT_CHECK", "window"),
+		Vault: VaultSettings{
+			Addr: strings.TrimRight(env("VAULT_ADDR", ""), "/"), Token: env("VAULT_TOKEN", ""), Namespace: env("VAULT_NAMESPACE", ""),
+			Mount: env("VAULT_KV_MOUNT", "secret"), Path: env("VAULT_PROVIDER_PATH", "onetrust/providers"),
+			K8sRole: env("VAULT_K8S_ROLE", ""), K8sMount: env("VAULT_K8S_MOUNT", "kubernetes"), CacheTTL: dur("VAULT_CACHE_TTL", 5*time.Minute),
+		},
 	}
+	switch c.StreamOutputCheck {
+	case "window", "buffer", "off":
+	default:
+		return nil, fmt.Errorf("STREAM_OUTPUT_CHECK must be window, buffer or off")
+	}
+	wc, err := strconv.Atoi(env("STREAM_WINDOW_CHARS", "400"))
+	if err != nil || wc < 32 {
+		return nil, fmt.Errorf("STREAM_WINDOW_CHARS must be a number of at least 32")
+	}
+	c.StreamWindowChars = wc
 	if f := os.Getenv("BUNDLE_PUBLIC_KEY_FILE"); f != "" && c.BundlePublicKeyPEM == "" {
 		b, err := os.ReadFile(f)
 		if err != nil {
@@ -122,8 +182,11 @@ func Load() (*Config, error) {
 			return nil, fmt.Errorf("GATEWAY_UPSTREAMS_JSON: %w", err)
 		}
 		for _, u := range list {
-			if u.Name == "" || u.BaseURL == "" || (u.Style != "openai" && u.Style != "anthropic") {
-				return nil, fmt.Errorf("GATEWAY_UPSTREAMS_JSON: each upstream needs name, base_url and style openai|anthropic")
+			if u.Name == "" || u.BaseURL == "" || !ValidStyle(u.Style) {
+				return nil, fmt.Errorf("GATEWAY_UPSTREAMS_JSON: each upstream needs name, base_url and style openai|anthropic|bedrock|vertex")
+			}
+			if u.Style == "bedrock" && u.Region == "" {
+				return nil, fmt.Errorf("GATEWAY_UPSTREAMS_JSON: bedrock upstream %s needs region", u.Name)
 			}
 			if u.AuthHeader == "" {
 				u.AuthHeader = "authorization"
@@ -142,7 +205,16 @@ func Load() (*Config, error) {
 		if !ok {
 			return nil, fmt.Errorf("MCP_SERVERS: expected name=url pairs")
 		}
-		c.MCPServers[strings.TrimSpace(k)] = strings.TrimRight(strings.TrimSpace(v), "/")
+		name := strings.TrimSpace(k)
+		c.MCPServers[name] = strings.TrimRight(strings.TrimSpace(v), "/")
+		// A gateway-wide credential for the MCP server: MCP_AUTH_<NAME> (or _FILE).
+		c.MCPAuthEnv[name] = "MCP_AUTH_" + strings.ToUpper(strings.NewReplacer("-", "_", ".", "_").Replace(name))
+	}
+	if c.OpenFGARequired && (c.OpenFGAURL == "" || c.OpenFGAStoreID == "") {
+		return nil, fmt.Errorf("OPENFGA_REQUIRED=true needs OPENFGA_API_URL and OPENFGA_STORE_ID")
+	}
+	if c.Vault.Addr != "" && c.Vault.Token == "" && c.Vault.K8sRole == "" {
+		return nil, fmt.Errorf("VAULT_ADDR is set: also set VAULT_TOKEN or VAULT_K8S_ROLE")
 	}
 	if len(c.InternalToken) < 32 {
 		return nil, fmt.Errorf("INTERNAL_SERVICE_TOKEN must be set (at least 32 characters)")

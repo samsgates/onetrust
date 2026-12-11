@@ -18,6 +18,7 @@ import (
 
 	"platform/gateway/internal/bundle"
 	"platform/gateway/internal/config"
+	"platform/gateway/internal/creds"
 	"platform/gateway/internal/fga"
 	"platform/gateway/internal/policy"
 )
@@ -30,10 +31,14 @@ type Server struct {
 	Upstream *http.Client
 	Log      *slog.Logger
 	Registry *prometheus.Registry
+	Creds    *creds.Resolver
+	Google   *creds.GoogleTokens
 
 	decisions *prometheus.CounterVec
 	latency   *prometheus.HistogramVec
 	upstreams *prometheus.CounterVec
+	// credentials counts upstream calls by where the provider credential came from.
+	credentials *prometheus.CounterVec
 }
 
 func New(cfg *config.Config, eng *Engine, store *bundle.Store, f *fga.OpenFGA, log *slog.Logger) *Server {
@@ -43,7 +48,10 @@ func New(cfg *config.Config, eng *Engine, store *bundle.Store, f *fga.OpenFGA, l
 	s.latency = prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "gateway_decision_seconds", Help: "Policy decision latency excluding upstream calls.",
 		Buckets: []float64{0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25}}, []string{"phase"})
 	s.upstreams = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "gateway_upstream_requests_total", Help: "Upstream calls by provider and status class."}, []string{"upstream", "status"})
-	s.Registry.MustRegister(s.decisions, s.latency, s.upstreams, prometheus.NewGoCollector(), prometheus.NewProcessCollector(prometheus.ProcessCollectorOpts{}))
+	s.credentials = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "gateway_upstream_credentials_total", Help: "Upstream calls by credential source (vault, env, passthrough, none, missing)."}, []string{"upstream", "source"})
+	s.Creds = creds.NewResolver(nil, "", 0, cfg.ProviderPassthrough)
+	s.Google = creds.NewGoogleTokens()
+	s.Registry.MustRegister(s.credentials, s.decisions, s.latency, s.upstreams, prometheus.NewGoCollector(), prometheus.NewProcessCollector(prometheus.ProcessCollectorOpts{}))
 	if eng.Sink != nil {
 		sink := eng.Sink
 		s.Registry.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{Name: "gateway_events_dropped_total", Help: "Guardrail events dropped because the queue was full."}, func() float64 { return float64(sink.Dropped.Load()) }))
@@ -70,6 +78,9 @@ func (s *Server) Public() http.Handler {
 	}
 	mux.HandleFunc("POST /v1/messages", s.proxyModel("anthropic"))
 	mux.HandleFunc("POST /mcp/{server}", s.proxyMCP)
+	// Native provider wire formats.
+	mux.HandleFunc("POST /model/{model}/{op}", s.proxyBedrock)
+	mux.HandleFunc("POST /v1/projects/{project}/locations/{location}/publishers/{publisher}/models/{rest}", s.proxyVertex)
 	return s.recoverer(limitBody(s.Cfg.MaxBodyBytes, mux))
 }
 
@@ -84,6 +95,12 @@ func (s *Server) Internal() http.Handler {
 	mux.HandleFunc("POST /internal/bundle/refresh", s.auth(func(w http.ResponseWriter, r *http.Request) {
 		s.Store.Refresh()
 		s.FGACache.Invalidate()
+		writeJSON(w, 202, map[string]any{"refreshing": true})
+	}))
+	mux.HandleFunc("POST /internal/credentials/refresh", s.auth(func(w http.ResponseWriter, r *http.Request) {
+		// Called after a key is rotated in Vault so every replica stops using the old one now.
+		s.Creds.Invalidate("", "")
+		s.Google.Forget()
 		writeJSON(w, 202, map[string]any{"refreshing": true})
 	}))
 	mux.HandleFunc("GET /internal/bundles", s.auth(func(w http.ResponseWriter, r *http.Request) {
