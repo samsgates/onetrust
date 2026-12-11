@@ -148,7 +148,7 @@ services:
       STREAM_OUTPUT_CHECK: ${STREAM_OUTPUT_CHECK:-window}
       VAULT_ADDR: ${VAULT_ADDR:-}
       VAULT_TOKEN: ${VAULT_TOKEN:-}
-      VAULT_PROVIDER_PATH: ${VAULT_PROVIDER_PATH:-onetrust/providers}
+      VAULT_PROVIDER_PATH: ${VAULT_PROVIDER_PATH:-agent-gateway/providers}
       LOG_LEVEL: ${LOG_LEVEL:-info}
     secrets: [internal_service_token, signing_public_key.pem, clickhouse_password]
     ports: ["${GATEWAY_PORT:-8443}:8443"]

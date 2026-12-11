@@ -9,16 +9,19 @@ measured. Nothing here has run against real customer tenants of Microsoft, Servi
 
 | Component | Checks | Result |
 |---|---|---|
-| API | `tsc`, 40 Vitest tests (unit and integration against real PostgreSQL 16 with RLS) | pass |
-| Gateway | `go vet`, `go test` (policy engine, bundle signature incl. a bundle signed by the Node API, detectors, decision pipeline, proxies) | pass |
+| API | `tsc`, 42 Vitest tests (unit and integration against real PostgreSQL 16 with RLS) | pass |
+| Gateway | `go vet`, `go test` (policy engine, bundle signature incl. a bundle signed by the Node API, detectors, decision pipeline, proxies, streamed output checks, native Bedrock and Vertex, Vault credentials and rotation, SigV4 test vector) | pass |
 | Ingest | `go vet`, `go test` (OTLP HTTP/gRPC, mapping, attribution, assembly, schema parity) | pass |
 | Intelligence | pytest, 7 tests | pass |
 | Web | `tsc`, 11 Vitest tests (API client, components, CSP hash), Vite production build | pass |
 | Python SDK | pytest, 7 tests | pass |
+| Java SDK | Maven, JUnit 5, 9 tests | pass |
+| .NET SDK | `dotnet test`, xUnit, 9 tests | pass |
+| Sidecar | `go vet`, `go test` (base URL, forward proxy with interception and tunnelling, transparent SNI mode) | pass |
 | TypeScript SDK | `tsc`, 6 Vitest tests | pass |
-| CLI | `tsc`, 4 Vitest tests | pass |
+| CLI | `tsc`, 11 Vitest tests | pass |
 | Compose | `docker compose config` validates | pass |
-| Helm | templates rendered with an offline renderer and parsed as Kubernetes YAML | pass |
+| Helm | `helm lint` and `helm template` (including the egress lock and Cilium policy) | pass |
 
 **Not run in this build environment** (no Docker daemon, no ClickHouse, no access to helm.sh):
 building the container images, `docker compose up`, `helm lint`/`helm install`, and the API's
@@ -32,7 +35,7 @@ Legend: ✅ built and tested · 🟡 built, partial or not load-tested · ⛔ no
 ### Registry (REG)
 - ✅ REG-01..05 canonical record, versioning on model/prompt/tool change, lifecycle state machine with guards, custom attributes with type validation
 - ✅ REG-06 dependency graph (models, tools, data sources, people) via `/v1/lineage`
-- ✅ REG-07 agent-as-code: YAML manifests applied with the CLI (`agents apply`). Git sync on commit is left to your CI calling the CLI.
+- ✅ REG-07 agent-as-code: YAML manifests applied with the CLI (`agents apply`), and one-step `agents connect` (register if needed, issue the key, write the agent's environment or a Kubernetes Secret, check the gateway accepts it). Git sync on commit is left to your CI calling the CLI.
 - 🟡 REG-08 bulk CSV/JSON import (async job above 1,000 rows) and export. Tested functionally, not at 100,000 rows.
 - 🟡 REG-09 search uses `pg_trgm` indexes; the 1M-record, sub-second p95 target is not load-tested.
 
@@ -52,16 +55,19 @@ Legend: ✅ built and tested · 🟡 built, partial or not load-tested · ⛔ no
 ### Governance and policy (GOV)
 - ✅ GOV-01 Rego policies plus no-code builder that generates Rego; GOV-03 unit tests and 7-day dry run required before activation; two-person rule for enforce mode
 - ✅ GOV-04 risk tier from questionnaire and signals with audited override; GOV-05 EU AI Act, NIST AI RMF, ISO 42001, ISO 23894 control libraries with mappings; GOV-06 sequential and parallel approvals, delegation, SLA timers; GOV-07 evidence packs as signed PDF and JSON with SHA-256 manifest
-- 🟡 GOV-02 OpenFGA model and tuple API are implemented; when OpenFGA is not configured the gateway falls back to the agent's tool list in the bundle.
+- ✅ GOV-02 OpenFGA model and tuple API. With `OPENFGA_REQUIRED=true` the gateway requires OpenFGA and fails closed for every tier; otherwise it falls back to the agent's tool list in the bundle when OpenFGA is not configured.
 - ⛔ GOV-08 pushing policies into platform-native controls (R2).
 
 ### Guardrail gateway (GRD)
 - ✅ GRD-02 evaluation order, GRD-03 all seven decision types with precedence, GRD-06 a guardrail event per decision
 - ✅ GRD-01 OpenAI-compatible (OpenAI, Azure OpenAI, and the OpenAI-compatible endpoints of Vertex and Bedrock) and Anthropic proxies, MCP `tools/call` governance
-- 🟡 GRD-01 native (non-OpenAI-compatible) Bedrock and Vertex wire formats are not proxied.
-- 🟡 Output policies are not applied to **streamed** (SSE) model responses; streams pass through after input checks. Use non-streaming calls for agents whose outputs need redaction.
+- ✅ GRD-01 native Bedrock runtime (Converse, InvokeModel and their event streams, SigV4 signing) and Vertex AI (generateContent, streamGenerateContent, rawPredict) wire formats are proxied and governed.
+- ✅ Output policies apply to **streamed** responses (OpenAI, Anthropic, Vertex SSE and Bedrock event streams) with a sliding window checked before release, and to streamed MCP tool results (`STREAM_OUTPUT_CHECK`). Text already released cannot be recalled, so redaction works within the window (400 characters plus a 64-character overlap by default).
+- ✅ Provider credentials: per-tenant keys from HashiCorp Vault (KV v2, Kubernetes or token auth) with rotation, then the gateway's environment. An agent's own provider key is forwarded only when the gateway and the tenant both enable passthrough (off by default).
+- ✅ Egress lock: Helm egress NetworkPolicies for platform pods and agent namespaces, and an optional Cilium FQDN policy, so only the gateway reaches providers. Provider-side IP allowlisting is a deployment step (DEPLOYMENT.md).
+- ✅ Transparent sidecar (`services/sidecar`): forward proxy, iptables-redirected TLS and base-URL modes; agents need no code change and hold no keys.
 - 🟡 GRD-04 the 25 ms p99 budget: evaluation uses prepared OPA queries and in-memory bundles; not load-tested.
-- 🟡 GRD-05 SDKs exist for **Python and TypeScript**. ⛔ Java and .NET SDKs are not built (agents in those languages can call the HTTP decision API directly).
+- ✅ GRD-05 SDKs for Python, TypeScript, Java (17+) and .NET (8).
 - ⛔ GRD-07 platform-native hooks (R2).
 - 🟡 CHG-06 experiments are stored and shipped in the bundle, but the gateway does not yet split traffic between variants.
 

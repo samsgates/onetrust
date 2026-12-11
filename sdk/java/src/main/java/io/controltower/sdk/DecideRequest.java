@@ -1,0 +1,49 @@
+package io.controltower.sdk;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/** What to ask the gateway about. Build with {@link #modelCall}, {@link #toolCall} or {@link #output}. */
+public final class DecideRequest {
+    final String phase;
+    String tool;
+    String operation;
+    String model;
+    List<String> content;
+    Map<String, Object> resource;
+    String traceId;
+    Map<String, Object> context;
+
+    private DecideRequest(String phase) { this.phase = phase; }
+
+    public static DecideRequest modelCall(String model) { DecideRequest r = new DecideRequest("model_call"); r.model = model; return r; }
+    public static DecideRequest toolCall(String tool) { DecideRequest r = new DecideRequest("tool_call"); r.tool = tool; return r; }
+    public static DecideRequest output() { return new DecideRequest("output"); }
+
+    /** read or write; inferred from the tool name by the gateway when omitted. */
+    public DecideRequest operation(String op) { this.operation = op; return this; }
+    public DecideRequest model(String m) { this.model = m; return this; }
+    /** Text the detectors scan (PII, secrets, prompt injection). It is not stored. */
+    public DecideRequest content(String... text) { if (content == null) content = new ArrayList<>(); content.addAll(List.of(text)); return this; }
+    public DecideRequest content(List<String> text) { if (content == null) content = new ArrayList<>(); content.addAll(text); return this; }
+    public DecideRequest resource(Map<String, Object> r) { this.resource = r; return this; }
+    public DecideRequest traceId(String id) { this.traceId = id; return this; }
+    public DecideRequest context(Map<String, Object> c) { this.context = c; return this; }
+
+    Map<String, Object> toJson() {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("phase", phase);
+        Map<String, Object> action = new LinkedHashMap<>();
+        if (tool != null) action.put("tool", tool);
+        if (operation != null) action.put("operation", operation);
+        body.put("action", action);
+        if (model != null) body.put("model", model);
+        if (content != null) body.put("content", content);
+        if (resource != null) body.put("resource", resource);
+        if (traceId != null) body.put("trace_id", traceId);
+        if (context != null) body.put("context", context);
+        return body;
+    }
+}

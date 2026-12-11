@@ -50,13 +50,83 @@ Migrations run as the same role (it owns the schema). They are forward-only and 
 
 ## 5. Connecting agents
 
-- **Gateway:** issue a key on the agent's Keys tab. Agents send it as `x-agent-key` or as the bearer
-  token of an OpenAI-compatible client whose base URL is `https://<gateway>/v1`.
-  Configure upstream provider keys on the gateway (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or
-  `GATEWAY_UPSTREAMS_JSON` for Azure OpenAI and other compatible endpoints) and MCP servers with
-  `MCP_SERVERS=name=https://…`; agents then call `https://<gateway>/mcp/<name>`.
+One step from a laptop or CI, once the API knows its public endpoints (`GATEWAY_PUBLIC_URL`,
+`OTLP_PUBLIC_URL`; the Helm chart sets them from the ingress hosts):
+
+```bash
+onetrust-cli agents connect access-bot --out agent.env --check          # registered agent
+onetrust-cli agents connect -f agent.yaml --format k8s --namespace agents | kubectl apply -f -
+onetrust-cli agents connect access-bot --mode sidecar --format k8s       # key for the sidecar only
+```
+
+It registers the agent from the manifest when no agent of that name exists, issues a gateway key,
+and writes `CT_GATEWAY_URL`, `CT_AGENT_KEY`, `OPENAI_BASE_URL`/`OPENAI_API_KEY`,
+`ANTHROPIC_BASE_URL`/`ANTHROPIC_API_KEY` (the `ak_` key; the gateway injects the real provider key)
+and the `OTEL_EXPORTER_OTLP_*` settings. `--check` waits until the gateway accepts the new key.
+
+Three ways to send an agent's calls through the gateway:
+
+- **Base URL:** point the OpenAI or Anthropic client at `https://<gateway>/v1` (or `https://<gateway>`
+  for Anthropic) with the `ak_` key. Native Bedrock (`/model/{id}/converse`, `/invoke`, and their
+  streams) and Vertex (`/v1/projects/…/models/{model}:generateContent`) paths work as well, once a
+  `bedrock` or `vertex` upstream is configured in `GATEWAY_UPSTREAMS_JSON`.
+- **SDKs:** Python, TypeScript, Java (`sdk/java`) and .NET (`sdk/dotnet`) for decisions, approvals,
+  tool guards and outcome events.
+- **Transparent sidecar** (`services/sidecar`, example in `deploy/sidecar/`): no code change. The
+  agent uses `HTTPS_PROXY=http://127.0.0.1:15001`, or an init container redirects outbound :443 to the
+  sidecar. Provider hosts are intercepted with a per-pod CA the agent trusts; the sidecar strips any
+  provider key, adds the agent's `ak_` key (mounted into the sidecar only) and forwards to the gateway.
+  Other hosts are tunnelled unchanged, or refused with `SIDECAR_STRICT=true`.
+- **MCP:** `MCP_SERVERS=name=https://…`; agents call `https://<gateway>/mcp/<name>`.
 - **Telemetry:** set `OTEL_EXPORTER_OTLP_ENDPOINT=https://<ingest>` and add the agent id
   resource attribute (`<slug>.agent.id`), or let attribution match by platform id or identity.
+
+### Provider credentials
+
+Agents never hold provider keys. The gateway resolves the key for each call:
+
+1. **Vault (per tenant):** set `VAULT_ADDR` and `VAULT_K8S_ROLE` (Kubernetes auth) or `VAULT_TOKEN`.
+   Keys live in KV v2 at `secret/agent-gateway/providers/<tenant-slug>/<upstream>` (field `api_key`),
+   with `…/_shared/<upstream>` as the fallback for every tenant. MCP server credentials use the name
+   `mcp-<server>`. Bedrock takes `ACCESS_KEY_ID:SECRET[:SESSION_TOKEN]` (SigV4) or a Bedrock API key;
+   Vertex takes a service account JSON key or an access token.
+2. **Gateway environment:** `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `api_key_env` of an upstream,
+   `MCP_AUTH_<SERVER>`.
+
+Rotation: write the new version in Vault. Gateways re-read after `VAULT_CACHE_TTL` (5 minutes), at
+once after the provider rejects the old key, or when the control plane calls
+`POST /internal/credentials/refresh`. If Vault is unreachable the gateway uses its environment key or
+refuses the call; it never falls back to a key sent by the agent.
+
+Passthrough of an agent's own `x-provider-authorization` header is off. It needs both
+`PROVIDER_PASSTHROUGH=true` on the gateway and the tenant setting "Agent-supplied provider keys"
+(Admin → Tenant). Upstreams that need no credential (a self-hosted model) are marked `"no_auth": true`.
+
+### Egress lock
+
+With `networkPolicy.egressLock.enabled` (default) the chart adds egress NetworkPolicies:
+
+- ingest, intelligence and web reach only DNS, the release's pods and `privateCidrs`;
+- the gateway reaches `gateway.providerCidrs` on 443 (narrow it, or enable `cilium` to allow only
+  the provider host names);
+- every namespace in `agentNamespaces` reaches only DNS, the gateway, ingest and
+  `agentAllowedCidrs`, so direct calls from agents to providers are dropped.
+
+NetworkPolicy cannot stop an agent outside the cluster. Give the gateway fixed NAT egress addresses
+and allow only those in your firewall and in the providers' IP allowlists (OpenAI and Anthropic
+organisation settings, Azure OpenAI networking, AWS VPC endpoint policies for Bedrock, VPC Service
+Controls for Vertex).
+
+### Streamed responses and OpenFGA
+
+`STREAM_OUTPUT_CHECK=window` (default) applies output policies to streamed (SSE and Bedrock event
+stream) responses: text is held in windows of `STREAM_WINDOW_CHARS` and checked before release; a
+deny ends the stream with a provider-shaped error event, a redact rewrites the window. `buffer`
+checks the whole response first; `off` relays streams unchecked. Streamed MCP tool results are
+checked per message.
+
+`OPENFGA_REQUIRED=true` makes OpenFGA the only source of tool permissions: the gateway will not
+start without it, and a failed check denies for every risk tier.
 
 ## 6. Operations
 

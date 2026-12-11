@@ -20,7 +20,19 @@ for f in "${fallbacks[@]}"; do
     fi
   fi
 done
-hits=$(grep -rIl --exclude-dir=node_modules --exclude-dir=dist --exclude-dir=.venv --exclude-dir=docs \
+# The Java and .NET SDKs: System.getenv("CT_BRAND_SLUG"), "<slug>" and GetEnvironmentVariable("CT_BRAND_SLUG") ?? "<slug>".
+for f in sdk/java/src/main/java/io/controltower/sdk/Telemetry.java sdk/dotnet/src/ControlTower.Sdk/Telemetry.cs; do
+  current=$(grep -oE 'CT_BRAND_SLUG"\)(, | \?\? )"[a-z0-9-]+"' "$f" | head -1 | grep -oE '"[a-z0-9-]+"$' | tr -d '"')
+  if [ "$current" != "$slug" ]; then
+    if [ "${1:-}" = "--fix" ]; then
+      sed -i -E "s/(CT_BRAND_SLUG\"\\))(, | \\?\\? )\"$current\"/\1\2\"$slug\"/" "$f"
+      echo "fixed  $f ($current -> $slug)"
+    else
+      echo "MISMATCH $f has slug '$current', brand.config.json has '$slug' (run with --fix)"; status=1
+    fi
+  fi
+done
+hits=$(grep -rIl --exclude-dir=node_modules --exclude-dir=dist --exclude-dir=.venv --exclude-dir=docs --exclude-dir=target --exclude-dir=bin --exclude-dir=obj \
   --exclude=brand.config.json --exclude=README.md --exclude='*.test.*' --exclude='*_test.go' --exclude=package-lock.json \
   -e "$name" services sdk cli deploy 2>/dev/null || true)
 if [ -n "$hits" ]; then echo "Display name \"$name\" is hard-coded in:"; echo "$hits"; status=1; fi

@@ -61,7 +61,7 @@ gateway:
     addr: ""                     # https://vault.example.com:8200
     namespace: ""
     kvMount: secret
-    path: onetrust/providers
+    path: agent-gateway/providers
     kubernetesRole: ""           # Vault Kubernetes auth role bound to the gateway service account
     kubernetesMount: kubernetes
     cacheTtl: 5m

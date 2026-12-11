@@ -150,7 +150,7 @@ func Load() (*Config, error) {
 		StreamOutputCheck:   env("STREAM_OUTPUT_CHECK", "window"),
 		Vault: VaultSettings{
 			Addr: strings.TrimRight(env("VAULT_ADDR", ""), "/"), Token: env("VAULT_TOKEN", ""), Namespace: env("VAULT_NAMESPACE", ""),
-			Mount: env("VAULT_KV_MOUNT", "secret"), Path: env("VAULT_PROVIDER_PATH", "onetrust/providers"),
+			Mount: env("VAULT_KV_MOUNT", "secret"), Path: env("VAULT_PROVIDER_PATH", "agent-gateway/providers"),
 			K8sRole: env("VAULT_K8S_ROLE", ""), K8sMount: env("VAULT_K8S_MOUNT", "kubernetes"), CacheTTL: dur("VAULT_CACHE_TTL", 5*time.Minute),
 		},
 	}

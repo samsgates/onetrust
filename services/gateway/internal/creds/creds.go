@@ -50,7 +50,7 @@ type entry struct {
 // Resolver looks up credentials. It is safe for concurrent use.
 type Resolver struct {
 	Vault      Fetcher // nil when Vault is not configured
-	VaultPath  string  // prefix under the KV mount, e.g. "onetrust/providers"
+	VaultPath  string  // prefix under the KV mount, e.g. "agent-gateway/providers"
 	TTL        time.Duration
 	AllowPass  bool // gateway-wide permission for caller-supplied provider credentials
 	Getenv     func(string) string

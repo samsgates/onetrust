@@ -101,7 +101,7 @@ func TestVaultClientKubernetesLoginAndKVRead(t *testing.T) {
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"auth": map[string]any{"client_token": "hvs.1", "lease_duration": 3600}})
-		case r.URL.Path == "/v1/secret/data/onetrust/providers/acme/openai":
+		case r.URL.Path == "/v1/secret/data/agent-gateway/providers/acme/openai":
 			if r.Header.Get("X-Vault-Token") != "hvs.1" || r.Header.Get("X-Vault-Namespace") != "ns1" {
 				w.WriteHeader(403)
 				return
@@ -118,11 +118,11 @@ func TestVaultClientKubernetesLoginAndKVRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := v.Read(context.Background(), "onetrust/providers/acme/openai")
+	got, err := v.Read(context.Background(), "agent-gateway/providers/acme/openai")
 	if err != nil || got["api_key"] != "sk-from-vault" {
 		t.Fatalf("read: %v %v", got, err)
 	}
-	missing, err := v.Read(context.Background(), "onetrust/providers/acme/nothing")
+	missing, err := v.Read(context.Background(), "agent-gateway/providers/acme/nothing")
 	if err != nil || missing != nil {
 		t.Fatalf("missing path: %v %v", missing, err)
 	}
