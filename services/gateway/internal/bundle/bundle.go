@@ -1,0 +1,170 @@
+// Package bundle fetches, verifies and caches the signed policy bundle of every tenant.
+// A bundle is loaded only after its Ed25519 signature verifies against the pinned public
+// key; the signature covers the exact payload bytes, which are parsed only afterwards.
+package bundle
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"platform/gateway/internal/policy"
+)
+
+type Key struct {
+	Prefix    string `json:"prefix"`
+	SHA256    string `json:"sha256"`
+	ExpiresAt string `json:"expires_at"`
+}
+
+type Contract struct {
+	CostCapMonthly float64 `json:"cost_cap_monthly"`
+	Currency       string  `json:"currency"`
+}
+
+type Agent struct {
+	AgentID        string   `json:"agent_id"`
+	Slug           string   `json:"slug"`
+	Name           string   `json:"name"`
+	State          string   `json:"state"`
+	RiskTier       int      `json:"risk_tier"`
+	AutonomyLevel  int      `json:"autonomy_level"`
+	Category       string   `json:"category"`
+	BuID           *string  `json:"bu_id"`
+	Platform       string   `json:"platform"`
+	Tools          []string `json:"tools"`
+	Models         []string `json:"models"`
+	VersionID      *string  `json:"version_id"`
+	Policies       []string `json:"policies"`
+	FallbackModel  string   `json:"fallback_model"`
+	ApprovalChan   string   `json:"approval_channel"`
+	Timezone       string   `json:"timezone"`
+	Depth          any      `json:"depth"`
+	DataClasses    []string `json:"data_classes"`
+	SamplingRate   float64  `json:"sampling_rate"`
+	ContentCapture bool     `json:"content_capture"`
+	Contract       Contract `json:"contract"`
+	CostMTD        float64  `json:"cost_mtd"`
+	Keys           []Key    `json:"keys"`
+}
+
+type Policy struct {
+	Key      string         `json:"key"`
+	Version  int            `json:"version"`
+	Mode     string         `json:"mode"`
+	FailMode string         `json:"fail_mode"`
+	Phases   []string       `json:"phases"`
+	Scope    map[string]any `json:"scope"`
+	Rego     string         `json:"rego"`
+}
+
+type Manifest struct {
+	TenantID              string           `json:"tenant_id"`
+	TenantSlug            string           `json:"tenant_slug"`
+	OutcomeRefAttribute   string           `json:"outcome_ref_attribute"`
+	StalenessLimitSeconds int              `json:"staleness_limit_seconds"`
+	HoldTimeoutSeconds    int              `json:"hold_timeout_seconds"`
+	Policies              []Policy         `json:"policies"`
+	Agents                []Agent          `json:"agents"`
+	Experiments           []map[string]any `json:"experiments"`
+}
+
+// Envelope is the control plane's response for GET /internal/bundle.
+type Envelope struct {
+	Revision  int64  `json:"revision"`
+	SHA256    string `json:"sha256"`
+	Signature string `json:"signature"`
+	KeyID     string `json:"key_id"`
+	BuiltAt   string `json:"built_at"`
+	Payload   string `json:"payload"`
+}
+
+// ParsePublicKey reads an Ed25519 public key in PEM (SPKI) form.
+func ParsePublicKey(pemText string) (ed25519.PublicKey, error) {
+	block, _ := pem.Decode([]byte(strings.TrimSpace(pemText)))
+	if block == nil {
+		return nil, errors.New("bundle public key: no PEM block")
+	}
+	k, err := x509.ParsePKIXPublicKey(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("bundle public key: %w", err)
+	}
+	pk, ok := k.(ed25519.PublicKey)
+	if !ok {
+		return nil, errors.New("bundle public key is not Ed25519")
+	}
+	return pk, nil
+}
+
+// Verify checks the digest and signature over the exact payload bytes, then parses them.
+func Verify(pub ed25519.PublicKey, env Envelope) (*Manifest, error) {
+	sum := sha256.Sum256([]byte(env.Payload))
+	if hex.EncodeToString(sum[:]) != strings.ToLower(env.SHA256) {
+		return nil, errors.New("bundle digest mismatch")
+	}
+	sig, err := base64.StdEncoding.DecodeString(env.Signature)
+	if err != nil {
+		return nil, fmt.Errorf("bundle signature encoding: %w", err)
+	}
+	if !ed25519.Verify(pub, []byte(env.Payload), sig) {
+		return nil, errors.New("bundle signature does not verify against the pinned key")
+	}
+	var m Manifest
+	if err := json.Unmarshal([]byte(env.Payload), &m); err != nil {
+		return nil, fmt.Errorf("bundle payload: %w", err)
+	}
+	return &m, nil
+}
+
+// Tenant is a loaded, compiled bundle for one tenant.
+type Tenant struct {
+	Revision   int64
+	SHA256     string
+	Manifest   *Manifest
+	Policies   *policy.Set
+	PolicyMeta map[string]Policy
+	Agents     map[string]*Agent // by agent_id
+	BySlug     map[string]*Agent
+	KeyIndex   map[string]*Agent // by key prefix
+	LoadedAt   time.Time         // when this revision was verified and loaded
+	CheckedAt  time.Time         // last successful contact with the control plane
+}
+
+// Compile builds the in-memory structures for a verified manifest.
+func Compile(ctx context.Context, rev int64, digest string, m *Manifest) *Tenant {
+	mods := make([]policy.Module, 0, len(m.Policies))
+	meta := map[string]Policy{}
+	for _, p := range m.Policies {
+		mods = append(mods, policy.Module{Key: p.Key, Version: p.Version, Mode: p.Mode, FailMode: p.FailMode, Phases: p.Phases, Rego: p.Rego})
+		meta[p.Key] = p
+	}
+	t := &Tenant{Revision: rev, SHA256: digest, Manifest: m, Policies: policy.NewSet(ctx, mods), PolicyMeta: meta,
+		Agents: map[string]*Agent{}, BySlug: map[string]*Agent{}, KeyIndex: map[string]*Agent{}, LoadedAt: time.Now(), CheckedAt: time.Now()}
+	for i := range m.Agents {
+		a := &m.Agents[i]
+		t.Agents[a.AgentID] = a
+		t.BySlug[a.Slug] = a
+		for _, k := range a.Keys {
+			t.KeyIndex[k.Prefix] = a
+		}
+	}
+	return t
+}
+
+// Stale reports whether the bundle is older than the tenant's staleness limit.
+func (t *Tenant) Stale(now time.Time) bool {
+	limit := time.Duration(t.Manifest.StalenessLimitSeconds) * time.Second
+	if limit <= 0 {
+		limit = 24 * time.Hour
+	}
+	return now.Sub(t.CheckedAt) > limit
+}

@@ -1,0 +1,10 @@
+{
+  "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAP8LdNjqNTZ+3Fh+JJM2bPaDO7+FCw4H+ZtGTpF8eVNc=\n-----END PUBLIC KEY-----\n",
+  "envelope": {
+    "revision": 1,
+    "sha256": "ac00c900cfa8f43e0a849441f0b10ee205d56e896a0ba968aa0cbd48a15e5349",
+    "signature": "21q/nEcom3BqnkZTZXaElmGvI9xXP2oQjk8HSQGYcO3ayZqow143nt8XLOeiANYfcwsAyBz1oLJ2pKD1+yzaDg==",
+    "key_id": "fixture-key",
+    "payload": "{\"agents\":[{\"agent_id\":\"00000000-0000-4000-8000-0000000000a1\",\"autonomy_level\":2,\"contract\":{\"cost_cap_monthly\":100,\"currency\":\"USD\"},\"cost_mtd\":12.5,\"keys\":[],\"name\":\"Bot – ünïcode\",\"risk_tier\":2,\"slug\":\"bot\",\"state\":\"Active\"}],\"experiments\":[],\"hold_timeout_seconds\":900,\"outcome_ref_attribute\":\"platform.outcome.ref\",\"policies\":[],\"staleness_limit_seconds\":86400,\"tenant_id\":\"00000000-0000-4000-8000-000000000001\",\"tenant_slug\":\"fixture\"}"
+  }
+}

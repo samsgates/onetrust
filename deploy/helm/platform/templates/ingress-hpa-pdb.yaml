@@ -1,0 +1,58 @@
+{{- if .Values.ingress.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ .Release.Name }}
+  labels: {{- include "platform.labels" . | nindent 4 }}
+  {{- with .Values.ingress.annotations }}
+  annotations: {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  ingressClassName: {{ .Values.ingress.className }}
+  tls:
+    - secretName: {{ .Values.ingress.tls.secretName }}
+      hosts: [{{ .Values.ingress.hosts.console | quote }}, {{ .Values.ingress.hosts.gateway | quote }}, {{ .Values.ingress.hosts.ingest | quote }}]
+  rules:
+    - host: {{ .Values.ingress.hosts.console | quote }}
+      http:
+        paths:
+          - { path: /, pathType: Prefix, backend: { service: { name: {{ .Release.Name }}-web, port: { name: http } } } }
+    - host: {{ .Values.ingress.hosts.gateway | quote }}
+      http:
+        paths:
+          - { path: /, pathType: Prefix, backend: { service: { name: {{ .Release.Name }}-gateway, port: { name: http } } } }
+    - host: {{ .Values.ingress.hosts.ingest | quote }}
+      http:
+        paths:
+          - { path: /v1/traces, pathType: Exact, backend: { service: { name: {{ .Release.Name }}-ingest, port: { name: http } } } }
+{{- end }}
+{{- range $name := list "api" "gateway" "ingest" }}
+{{- $v := index $.Values.components $name }}
+{{- if $v.autoscaling.enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ $.Release.Name }}-{{ $name }}
+  labels: {{- include "platform.labels" $ | nindent 4 }}
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: {{ $.Release.Name }}-{{ $name }} }
+  minReplicas: {{ $v.autoscaling.min }}
+  maxReplicas: {{ $v.autoscaling.max }}
+  metrics:
+    - type: Resource
+      resource: { name: cpu, target: { type: Utilization, averageUtilization: {{ $v.autoscaling.cpu }} } }
+{{- end }}
+{{- end }}
+{{- range $name := list "api" "worker" "gateway" "ingest" "web" }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $.Release.Name }}-{{ $name }}
+  labels: {{- include "platform.labels" $ | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: {{- include "platform.selector" (dict "root" $ "component" $name) | nindent 6 }}
+{{- end }}

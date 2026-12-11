@@ -1,0 +1,62 @@
+{{- $v := .Values.components.gateway }}
+{{- $c := dict "root" . "component" "gateway" }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-gateway
+  labels: {{- include "platform.labels" . | nindent 4 }}
+spec:
+  replicas: {{ $v.replicas }}
+  selector:
+    matchLabels: {{- include "platform.selector" $c | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "platform.selector" $c | nindent 8 }}
+    spec:
+      {{- include "platform.pod" . | nindent 6 }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {{- include "platform.selector" $c | nindent 14 }}
+      containers:
+        - name: gateway
+          image: {{ include "platform.image" (dict "root" . "name" "gateway") }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports: [{ name: http, containerPort: {{ $v.port }} }, { name: internal, containerPort: {{ $v.internalPort }} }]
+          env:
+            - { name: GATEWAY_LISTEN_ADDR, value: ":{{ $v.port }}" }
+            - { name: GATEWAY_INTERNAL_LISTEN_ADDR, value: ":{{ $v.internalPort }}" }
+            - { name: API_INTERNAL_URL, value: "http://{{ .Release.Name }}-api:{{ .Values.components.api.port }}" }
+            - { name: GATEWAY_ID, valueFrom: { fieldRef: { fieldPath: metadata.name } } }
+            - { name: CLICKHOUSE_URL, value: {{ .Values.clickhouse.url | quote }} }
+            - { name: CLICKHOUSE_USER, value: {{ .Values.clickhouse.user | quote }} }
+            - { name: CLICKHOUSE_DATABASE, value: {{ .Values.clickhouse.database | quote }} }
+            - { name: OPENFGA_API_URL, value: {{ .Values.openfga.apiUrl | quote }} }
+            - { name: OPENFGA_STORE_ID, value: {{ .Values.openfga.storeId | quote }} }
+            - { name: OPENFGA_MODEL_ID, value: {{ .Values.openfga.modelId | quote }} }
+            - { name: MCP_SERVERS, value: {{ .Values.gateway.mcpServers | quote }} }
+            - { name: GATEWAY_UPSTREAMS_JSON, value: {{ .Values.gateway.upstreamsJson | quote }} }
+            - { name: LOG_LEVEL, value: {{ .Values.logLevel | quote }} }
+            {{- include "platform.secretEnv" (dict "root" . "env" "INTERNAL_SERVICE_TOKEN" "key" "internal-service-token") | nindent 12 }}
+            {{- include "platform.secretEnv" (dict "root" . "env" "BUNDLE_PUBLIC_KEY_PEM" "key" "signing-public-key.pem") | nindent 12 }}
+            {{- include "platform.secretEnv" (dict "root" . "env" "CLICKHOUSE_PASSWORD" "key" "clickhouse-password") | nindent 12 }}
+            {{- include "platform.secretEnv" (dict "root" . "env" "OPENFGA_API_TOKEN" "key" "openfga-api-token" "optional" true) | nindent 12 }}
+            {{- include "platform.secretEnv" (dict "root" . "env" "OPENAI_API_KEY" "key" "openai-api-key" "optional" true) | nindent 12 }}
+            {{- include "platform.secretEnv" (dict "root" . "env" "ANTHROPIC_API_KEY" "key" "anthropic-api-key" "optional" true) | nindent 12 }}
+          securityContext: {{ toJson .Values.containerSecurityContext }}
+          resources: {{ toJson $v.resources }}
+          readinessProbe: { httpGet: { path: /readyz, port: http }, periodSeconds: 3 }
+          livenessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 10 }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-gateway
+  labels: {{- include "platform.labels" . | nindent 4 }}
+spec:
+  selector: {{- include "platform.selector" $c | nindent 4 }}
+  ports:
+    - { name: http, port: {{ $v.port }}, targetPort: http }
+    - { name: internal, port: {{ $v.internalPort }}, targetPort: internal }

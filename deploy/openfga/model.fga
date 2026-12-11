@@ -1,0 +1,32 @@
+# OpenFGA model (PRD appendix 16.4). Gateways run check(agent:<slug>, can_invoke, tool:<name>)
+# on every call from a local cache; the control plane writes tuples through /v1/access/tuples.
+model
+  schema 1.1
+
+type user
+
+type group
+  relations
+    define member: [user]
+
+type business_unit
+  relations
+    define admin: [user, group#member]
+
+type agent
+  relations
+    define owner: [user]
+    define unit: [business_unit]
+    define delegated_by: [user, agent]
+    define can_manage: owner or admin from unit
+
+type tool
+  relations
+    define allowed_agent: [agent]
+    define can_invoke: allowed_agent
+
+type dataset
+  relations
+    define reader: [agent, group#member]
+    define writer: [agent]
+    define can_read: reader or writer

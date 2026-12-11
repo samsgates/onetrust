@@ -1,0 +1,20 @@
+{{- if .Values.networkPolicy.enabled }}
+# Internal services accept traffic only from inside the release. The API's /internal routes
+# additionally require INTERNAL_SERVICE_TOKEN. Ingress controllers reach web, gateway and ingest.
+{{- range $name := list "api" "intelligence" }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $.Release.Name }}-{{ $name }}
+  labels: {{- include "platform.labels" $ | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels: {{- include "platform.selector" (dict "root" $ "component" $name) | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: { app.kubernetes.io/instance: {{ $.Release.Name }} }
+{{- end }}
+{{- end }}

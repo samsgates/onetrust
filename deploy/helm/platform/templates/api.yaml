@@ -1,0 +1,69 @@
+{{- $v := .Values.components.api }}
+{{- $c := dict "root" . "component" "api" }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-api
+  labels: {{- include "platform.labels" . | nindent 4 }}
+spec:
+  replicas: {{ $v.replicas }}
+  selector:
+    matchLabels: {{- include "platform.selector" $c | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "platform.selector" $c | nindent 8 }}
+    spec:
+      {{- include "platform.pod" . | nindent 6 }}
+      containers:
+        - name: api
+          image: {{ include "platform.image" (dict "root" . "name" "api") }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports: [{ name: http, containerPort: {{ $v.port }} }]
+          env: {{- include "platform.apiEnv" . | nindent 12 }}
+          securityContext: {{ toJson .Values.containerSecurityContext }}
+          resources: {{ toJson $v.resources }}
+          readinessProbe: { httpGet: { path: /readyz, port: http }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 15, failureThreshold: 4 }
+          volumeMounts: [{ name: tmp, mountPath: /tmp }, { name: objects, mountPath: /var/lib/platform/objects }]
+      volumes: [{ name: tmp, emptyDir: {} }, { name: objects, emptyDir: {} }]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-api
+  labels: {{- include "platform.labels" . | nindent 4 }}
+spec:
+  selector: {{- include "platform.selector" $c | nindent 4 }}
+  ports: [{ name: http, port: {{ $v.port }}, targetPort: http }]
+---
+{{- $w := .Values.components.worker }}
+{{- $wc := dict "root" . "component" "worker" }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-worker
+  labels: {{- include "platform.labels" . | nindent 4 }}
+spec:
+  replicas: {{ $w.replicas }}
+  selector:
+    matchLabels: {{- include "platform.selector" $wc | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "platform.selector" $wc | nindent 8 }}
+    spec:
+      {{- include "platform.pod" . | nindent 6 }}
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: worker
+          image: {{ include "platform.image" (dict "root" . "name" "api") }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["node", "dist/src/worker.js"]
+          env:
+            {{- include "platform.apiEnv" . | nindent 12 }}
+            - { name: WORKER_CONCURRENCY, value: "{{ $w.concurrency }}" }
+            - name: WORKER_ID
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+          securityContext: {{ toJson .Values.containerSecurityContext }}
+          resources: {{ toJson $w.resources }}
+          volumeMounts: [{ name: tmp, mountPath: /tmp }, { name: objects, mountPath: /var/lib/platform/objects }]
+      volumes: [{ name: tmp, emptyDir: {} }, { name: objects, emptyDir: {} }]

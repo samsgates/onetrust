@@ -1,0 +1,104 @@
+# Implementation status
+
+This is the candid account of what the code does today, measured against the PRD's functional
+requirements. "Built and tested" means the behaviour exists and an automated test exercises it.
+"Built, not load-tested" means it works functionally but the PRD's performance target has not been
+measured. Nothing here has run against real customer tenants of Microsoft, ServiceNow or Salesforce.
+
+## Verification run before packaging
+
+| Component | Checks | Result |
+|---|---|---|
+| API | `tsc`, 40 Vitest tests (unit and integration against real PostgreSQL 16 with RLS) | pass |
+| Gateway | `go vet`, `go test` (policy engine, bundle signature incl. a bundle signed by the Node API, detectors, decision pipeline, proxies) | pass |
+| Ingest | `go vet`, `go test` (OTLP HTTP/gRPC, mapping, attribution, assembly, schema parity) | pass |
+| Intelligence | pytest, 7 tests | pass |
+| Web | `tsc`, 11 Vitest tests (API client, components, CSP hash), Vite production build | pass |
+| Python SDK | pytest, 7 tests | pass |
+| TypeScript SDK | `tsc`, 6 Vitest tests | pass |
+| CLI | `tsc`, 4 Vitest tests | pass |
+| Compose | `docker compose config` validates | pass |
+| Helm | templates rendered with an offline renderer and parsed as Kubernetes YAML | pass |
+
+**Not run in this build environment** (no Docker daemon, no ClickHouse, no access to helm.sh):
+building the container images, `docker compose up`, `helm lint`/`helm install`, and the API's
+ClickHouse queries against a live ClickHouse. Do these in your CI before the first deployment; the
+first `docker compose up --build` is the real smoke test.
+
+## By module
+
+Legend: ✅ built and tested · 🟡 built, partial or not load-tested · ⛔ not built
+
+### Registry (REG)
+- ✅ REG-01..05 canonical record, versioning on model/prompt/tool change, lifecycle state machine with guards, custom attributes with type validation
+- ✅ REG-06 dependency graph (models, tools, data sources, people) via `/v1/lineage`
+- ✅ REG-07 agent-as-code: YAML manifests applied with the CLI (`agents apply`). Git sync on commit is left to your CI calling the CLI.
+- 🟡 REG-08 bulk CSV/JSON import (async job above 1,000 rows) and export. Tested functionally, not at 100,000 rows.
+- 🟡 REG-09 search uses `pg_trgm` indexes; the 1M-record, sub-second p95 target is not load-tested.
+
+### Discovery (DSC)
+- ✅ DSC-02..04 scheduled and on-demand runs, matching order (explicit, platform id, identity, fingerprint), review queue, intake task with suggested owner
+- 🟡 DSC-01 connectors: Microsoft (Graph/Entra Agent ID, Dataverse) and ServiceNow are implemented against the vendors' documented APIs. Tests cover configuration validation, secret-reference enforcement and field mapping; no test calls a live or recorded vendor API. Salesforce is preview. Azure AI Foundry, Bedrock AgentCore, Vertex, Databricks, SAP Joule, UiPath, Adobe, GitHub scanning are listed as **planned** in the catalogue and cannot be installed.
+- 🟡 DSC-06 unregistered traffic: ingest reports unattributed agents; the gateway rejects unknown keys rather than discovering them.
+- ⛔ DSC-05 code repository scanning.
+
+### Telemetry fabric (TEL)
+- ✅ TEL-01 OTLP gRPC and HTTP, GenAI semantic conventions (current and legacy names, versioned mapper)
+- ✅ TEL-05 attribution or an unattributed bucket; TEL-06 content off by default, redacted capture with expiry when enabled; TEL-07 hourly aggregates via ClickHouse materialized views; TEL-08 deterministic sampling with error runs always kept, aggregates computed before sampling
+- ✅ TEL-03 FOCUS CSV cost import (Azure, AWS, GCP exports), allocation rules, licences; TEL-04 business events API and connectors
+- 🟡 TEL-02 platform activity data where OTLP is absent: the connector framework supports it; only the Microsoft and ServiceNow adapters pull activity.
+- ⛔ TEL-09 evaluation ingestion from Arize, LangSmith, Langfuse (R2).
+
+### Governance and policy (GOV)
+- ✅ GOV-01 Rego policies plus no-code builder that generates Rego; GOV-03 unit tests and 7-day dry run required before activation; two-person rule for enforce mode
+- ✅ GOV-04 risk tier from questionnaire and signals with audited override; GOV-05 EU AI Act, NIST AI RMF, ISO 42001, ISO 23894 control libraries with mappings; GOV-06 sequential and parallel approvals, delegation, SLA timers; GOV-07 evidence packs as signed PDF and JSON with SHA-256 manifest
+- 🟡 GOV-02 OpenFGA model and tuple API are implemented; when OpenFGA is not configured the gateway falls back to the agent's tool list in the bundle.
+- ⛔ GOV-08 pushing policies into platform-native controls (R2).
+
+### Guardrail gateway (GRD)
+- ✅ GRD-02 evaluation order, GRD-03 all seven decision types with precedence, GRD-06 a guardrail event per decision
+- ✅ GRD-01 OpenAI-compatible (OpenAI, Azure OpenAI, and the OpenAI-compatible endpoints of Vertex and Bedrock) and Anthropic proxies, MCP `tools/call` governance
+- 🟡 GRD-01 native (non-OpenAI-compatible) Bedrock and Vertex wire formats are not proxied.
+- 🟡 Output policies are not applied to **streamed** (SSE) model responses; streams pass through after input checks. Use non-streaming calls for agents whose outputs need redaction.
+- 🟡 GRD-04 the 25 ms p99 budget: evaluation uses prepared OPA queries and in-memory bundles; not load-tested.
+- 🟡 GRD-05 SDKs exist for **Python and TypeScript**. ⛔ Java and .NET SDKs are not built (agents in those languages can call the HTTP decision API directly).
+- ⛔ GRD-07 platform-native hooks (R2).
+- 🟡 CHG-06 experiments are stored and shipped in the bundle, but the gateway does not yet split traffic between variants.
+
+### Outcome ledger (LED)
+- ✅ LED-01..09: intent contracts with finance approval, daily value engine (benefit by KPI, cost by component including HITL), append-only ledger with reversing corrections, attribution methods with confidence, 20+ KPI templates, cost-cap findings at 80% and 100%, exports by cost centre, unit, platform and period, period close. The L1 support example from the PRD reproduces the PRD's numbers in a test.
+- ✅ LED-10 KPI suggestion (intelligence service, TF-IDF over templates)
+
+### Change actions (CHG)
+- ✅ CHG-01..05 findings from rules and anomalies, recommendations with evidence and expected effect, actions as ITSM tickets or platform calls, approval for destructive actions, before/after verification
+- ⛔ CHG-07 opening pull requests in GitHub, GitLab or Azure Repos (R2).
+
+### Portfolio (PRT)
+- ✅ PRT-01 waves, PRT-02 value/risk matrix, PRT-03 duplicate clusters, PRT-04 three-month forecast with intervals (needs three closed months), PRT-05 chargeback with CSV export
+
+### Integrations (INT) and administration (ADM)
+- ✅ INT-01 catalogue with maturity, INT-02 credentials only as vault or secret references (rejected otherwise), INT-03 health, INT-04 field mappings without code
+- ✅ ADM-02 nine roles with business-unit scoping, ADM-03 hash-chained audit log with verification and export, ADM-04 theme preference
+- 🟡 ADM-01 OpenID Connect sign-in and SCIM 2.0 provisioning are built. ⛔ **SAML 2.0 is not built**; use an OIDC bridge (Entra ID, Okta and Ping all offer OIDC).
+
+### Intake (INTK)
+- ✅ INTK-01..09, 12, 13: one queue for all channels, configurable questionnaires with branching, similar-agent check, completeness score, parallel reviews with SLA, approval producing registry record, risk tier, policy bundle and contract, ready-to-monitor checklist, rejected requests kept, cohorts
+- ⛔ INTK-10 intake assistant and INTK-11 intake inside Teams, ServiceNow, Slack (R2).
+
+## Deliberate deviations from the PRD architecture
+
+| PRD | This build | Why, and when to switch |
+|---|---|---|
+| Temporal for workflows | PostgreSQL job queue (`SKIP LOCKED`, retries with backoff, dedupe keys) in the worker | One less stateful system to run. Switch if approval and change workflows grow beyond a few thousand concurrent instances. |
+| Kafka for events | Transactional outbox table drained by the worker to webhooks and notifications | Exactly-once with the business write, no broker to operate. Add Kafka when an external consumer needs a stream. |
+| Flink for streaming aggregates | ClickHouse materialized views | Hourly agent aggregates are SQL views; no streaming cluster. |
+| Separate vector store for duplicates | TF-IDF in the intelligence service | No embedding model dependency; quality is adequate for names, purposes and tool lists, weaker for prompt similarity. |
+
+## Before go-live checklist
+
+1. Build the images in CI and run `docker compose up` or a Helm install in a staging cluster.
+2. Point a real agent at the gateway and ingest, and watch Guardrails and Observe fill.
+3. Load-test the gateway against the 25 ms p99 budget with your policy set.
+4. Run each connector you need against a sandbox tenant of that vendor; adjust field mappings.
+5. Pen-test (the code has security controls, but no third-party test has been done).
+6. Decide the product name and update `brand.config.json`.

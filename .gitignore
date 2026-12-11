@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.env
+secrets/
+*.pem
+__pycache__/
+.venv/
+.pytest_cache/
+coverage/

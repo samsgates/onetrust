@@ -1,0 +1,6 @@
+Console:  https://{{ .Values.ingress.hosts.console }}
+Gateway:  https://{{ .Values.ingress.hosts.gateway }}  (agents send x-agent-key)
+OTLP:     https://{{ .Values.ingress.hosts.ingest }}/v1/traces  (gRPC: expose {{ .Release.Name }}-ingest:4317 through your gRPC-capable load balancer)
+
+The migrate job ran database migrations and created tenant "{{ .Values.seed.tenantSlug }}".
+Check: kubectl logs job/{{ .Release.Name }}-migrate-{{ .Release.Revision }}

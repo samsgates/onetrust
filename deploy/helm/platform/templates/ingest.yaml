@@ -1,0 +1,48 @@
+{{- $v := .Values.components.ingest }}
+{{- $c := dict "root" . "component" "ingest" }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-ingest
+  labels: {{- include "platform.labels" . | nindent 4 }}
+spec:
+  replicas: {{ $v.replicas }}
+  selector:
+    matchLabels: {{- include "platform.selector" $c | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "platform.selector" $c | nindent 8 }}
+    spec:
+      {{- include "platform.pod" . | nindent 6 }}
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: ingest
+          image: {{ include "platform.image" (dict "root" . "name" "ingest") }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports: [{ name: grpc, containerPort: {{ $v.grpcPort }} }, { name: http, containerPort: {{ $v.httpPort }} }]
+          env:
+            - { name: INGEST_GRPC_ADDR, value: ":{{ $v.grpcPort }}" }
+            - { name: INGEST_HTTP_ADDR, value: ":{{ $v.httpPort }}" }
+            - { name: API_INTERNAL_URL, value: "http://{{ .Release.Name }}-api:{{ .Values.components.api.port }}" }
+            - { name: CLICKHOUSE_URL, value: {{ .Values.clickhouse.url | quote }} }
+            - { name: CLICKHOUSE_USER, value: {{ .Values.clickhouse.user | quote }} }
+            - { name: CLICKHOUSE_DATABASE, value: {{ .Values.clickhouse.database | quote }} }
+            - { name: CLICKHOUSE_MIGRATE_ON_START, value: "true" }
+            - { name: LOG_LEVEL, value: {{ .Values.logLevel | quote }} }
+            {{- include "platform.secretEnv" (dict "root" . "env" "INTERNAL_SERVICE_TOKEN" "key" "internal-service-token") | nindent 12 }}
+            {{- include "platform.secretEnv" (dict "root" . "env" "CLICKHOUSE_PASSWORD" "key" "clickhouse-password") | nindent 12 }}
+          securityContext: {{ toJson .Values.containerSecurityContext }}
+          resources: {{ toJson $v.resources }}
+          readinessProbe: { httpGet: { path: /readyz, port: http }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 15 }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-ingest
+  labels: {{- include "platform.labels" . | nindent 4 }}
+spec:
+  selector: {{- include "platform.selector" $c | nindent 4 }}
+  ports:
+    - { name: grpc, port: {{ $v.grpcPort }}, targetPort: grpc, appProtocol: grpc }
+    - { name: http, port: {{ $v.httpPort }}, targetPort: http }

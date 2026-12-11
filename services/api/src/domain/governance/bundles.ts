@@ -1,0 +1,61 @@
+import type { Db } from '../../db/pool.js';
+import { one, many } from '../../db/pool.js';
+import { canonicalJson } from '../../lib/canonical.js';
+import { sha256 } from '../../lib/crypto.js';
+import { signer } from '../../services/signing.js';
+import { policyAppliesTo } from '../registry/service.js';
+import { brand } from '../../brand.js';
+
+/**
+ * Build the signed bundle gateways load (section 7.2, threat "policy tampering in transit"):
+ * active policies, the agent directory (identity, tier, autonomy, bound policies, contract cap,
+ * month-to-date cost, key hashes), running experiments. Gateways verify the Ed25519 signature
+ * with a public key configured on the gateway itself before loading.
+ */
+export async function buildBundle(db: Db, tenantId: string): Promise<{ revision: number; sha256: string; changed: boolean }> {
+  const policies = await many(db, `SELECT p.key, p.mode, p.fail_mode, p.phases, p.scope, pv.version, pv.rego
+    FROM policy p JOIN policy_version pv ON pv.policy_id = p.policy_id AND pv.version = p.active_version
+    WHERE p.status = 'active' AND p.mode <> 'off' ORDER BY p.key`);
+  const agents = await many(db, `SELECT a.agent_id, a.slug, a.name, a.lifecycle_state, a.risk_tier, a.autonomy_level, a.category, a.bu_id, a.platform,
+      a.tools, a.models, a.policy_keys, a.fallback_model, a.approval_channel, a.timezone, a.integration_depth, a.data_classes, a.sampling_rate,
+      a.content_capture, a.current_version_id,
+      c.cost_cap_monthly, c.currency,
+      coalesce((SELECT sum((s.cost_by_component->>'model')::numeric + coalesce((s.cost_by_component->>'cloud')::numeric, 0))
+                FROM value_snapshot s WHERE s.agent_id = a.agent_id AND s.period_date >= date_trunc('month', now())::date), 0) AS cost_mtd
+    FROM agent a LEFT JOIN intent_contract c ON c.agent_id = a.agent_id AND c.status = 'approved'
+    WHERE a.lifecycle_state <> 'Retired' ORDER BY a.agent_id`);
+  const keys = await many(db, `SELECT agent_id, prefix, key_hash, expires_at FROM agent_key WHERE revoked_at IS NULL AND expires_at > now() ORDER BY prefix`);
+  const experiments = await many(db, `SELECT experiment_id, agent_id, variants, guard FROM experiment WHERE status = 'running' ORDER BY experiment_id`);
+  const keysBy = new Map<string, any[]>();
+  for (const k of keys) keysBy.set(k.agent_id, [...(keysBy.get(k.agent_id) ?? []), { prefix: k.prefix, sha256: k.key_hash, expires_at: k.expires_at }]);
+  const tenant = await one(db, `SELECT slug, settings FROM tenant WHERE tenant_id = $1`, [tenantId]);
+  const manifest = {
+    tenant_id: tenantId,
+    tenant_slug: tenant.slug,
+    outcome_ref_attribute: brand.outcomeRefAttribute,
+    staleness_limit_seconds: Number(tenant.settings?.bundle_staleness_hours ?? 24) * 3600,
+    hold_timeout_seconds: Number(tenant.settings?.gateway_hold_timeout_minutes ?? 15) * 60,
+    policies: policies.map((p) => ({ key: p.key, version: p.version, mode: p.mode, fail_mode: p.fail_mode, phases: p.phases, scope: p.scope, rego: p.rego })),
+    agents: agents.map((a) => ({
+      agent_id: a.agent_id, slug: a.slug, name: a.name, state: a.lifecycle_state, risk_tier: a.risk_tier, autonomy_level: a.autonomy_level,
+      category: a.category, bu_id: a.bu_id, platform: a.platform, tools: a.tools, models: a.models, version_id: a.current_version_id,
+      policies: [...new Set([...(a.policy_keys ?? []), ...policies.filter((p) => policyAppliesTo(p.scope, a)).map((p) => p.key)])].sort(),
+      fallback_model: a.fallback_model ?? '', approval_channel: a.approval_channel ?? '', timezone: a.timezone, depth: a.integration_depth,
+      data_classes: a.data_classes, sampling_rate: Number(a.sampling_rate), content_capture: a.content_capture,
+      contract: { cost_cap_monthly: a.cost_cap_monthly === null ? 0 : Number(a.cost_cap_monthly), currency: a.currency ?? 'USD' },
+      cost_mtd: Number(a.cost_mtd), keys: keysBy.get(a.agent_id) ?? []
+    })),
+    experiments: experiments.map((e) => ({ experiment_id: e.experiment_id, agent_id: e.agent_id, variants: e.variants, guard: e.guard }))
+  };
+  const body = canonicalJson(manifest);
+  const digest = sha256(body);
+  const last = await one(db, `SELECT revision, sha256 FROM policy_bundle WHERE tenant_id = $1 ORDER BY revision DESC LIMIT 1`, [tenantId]);
+  if (last && last.sha256 === digest) return { revision: Number(last.revision), sha256: digest, changed: false };
+  const s = signer();
+  const revision = Number(last?.revision ?? 0) + 1;
+  await db.query(`INSERT INTO policy_bundle (tenant_id, revision, manifest, sha256, signature, key_id) VALUES ($1,$2,$3,$4,$5,$6)`,
+    [tenantId, revision, manifest, digest, s.sign(body), s.keyId]);
+  // Keep the last 50 revisions for rollback and audit.
+  await db.query(`DELETE FROM policy_bundle WHERE tenant_id = $1 AND revision < $2`, [tenantId, revision - 50]);
+  return { revision, sha256: digest, changed: true };
+}

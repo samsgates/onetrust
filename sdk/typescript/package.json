@@ -1,0 +1,16 @@
+{
+  "name": "@controltower/sdk",
+  "version": "1.0.0",
+  "description": "Client SDK for the AI agent control tower: gateway decisions, approvals, outcome events and OpenTelemetry helpers",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": { ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" } },
+  "files": ["dist"],
+  "engines": { "node": ">=20" },
+  "scripts": { "build": "tsc -p tsconfig.json", "test": "vitest run" },
+  "peerDependencies": { "@opentelemetry/api": ">=1.9" },
+  "peerDependenciesMeta": { "@opentelemetry/api": { "optional": true } },
+  "devDependencies": { "@opentelemetry/api": "1.9.0", "@types/node": "22.19.1", "typescript": "5.9.3", "vitest": "5.1.2" },
+  "license": "UNLICENSED"
+}

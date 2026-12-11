@@ -1,0 +1,101 @@
+# Images: build with the Dockerfiles in services/*, push to your registry, set the tag.
+image:
+  registry: registry.example.com/platform
+  tag: "1.0.0"
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# Secret holding every credential (created by you or by External Secrets / Vault).
+# Required keys: database-url, auth-token-secret, data-encryption-key, internal-service-token,
+# signing-private-key.pem, signing-public-key.pem, clickhouse-password.
+# Optional keys: openai-api-key, anthropic-api-key, openfga-api-token, bootstrap-admin-password.
+existingSecret: platform-secrets
+
+publicBaseUrl: https://agents.example.com
+consoleOrigin: https://agents.example.com
+logLevel: info
+
+auth:
+  localAuthEnabled: false        # break-glass only; production sign-in is OIDC
+  oidc:
+    issuer: ""
+    clientId: ""
+    audience: ""
+    defaultRole: viewer
+  cspConnectExtra: ""            # your OIDC issuer origin, for the browser PKCE exchange
+
+seed:
+  tenantSlug: default
+  tenantName: Default tenant
+  region: eu-west
+  currency: USD
+  bootstrapAdminEmail: ""
+
+clickhouse:
+  url: http://clickhouse:8123    # ClickHouse 24.8+; HA via ClickHouse Keeper is your platform team's choice
+  user: platform
+  database: telemetry
+
+openfga:
+  apiUrl: ""
+  storeId: ""
+  modelId: ""
+
+storage:
+  driver: s3                     # local is single-replica only
+  s3: { bucket: "", region: "", endpoint: "" }
+
+gateway:
+  mcpServers: ""                 # name=url,name=url
+  upstreamsJson: ""              # override model upstreams (JSON); default OpenAI and Anthropic
+
+components:
+  api:
+    replicas: 2
+    port: 8080
+    resources: { requests: { cpu: 250m, memory: 384Mi }, limits: { memory: 1Gi } }
+    autoscaling: { enabled: true, min: 2, max: 8, cpu: 70 }
+  worker:
+    replicas: 2
+    concurrency: 4
+    resources: { requests: { cpu: 250m, memory: 384Mi }, limits: { memory: 1Gi } }
+  gateway:
+    replicas: 3
+    port: 8443
+    internalPort: 8081
+    resources: { requests: { cpu: 500m, memory: 256Mi }, limits: { memory: 768Mi } }
+    autoscaling: { enabled: true, min: 3, max: 20, cpu: 60 }
+  ingest:
+    replicas: 2
+    grpcPort: 4317
+    httpPort: 4318
+    resources: { requests: { cpu: 500m, memory: 512Mi }, limits: { memory: 2Gi } }
+    autoscaling: { enabled: true, min: 2, max: 12, cpu: 65 }
+  intelligence:
+    replicas: 2
+    port: 8090
+    resources: { requests: { cpu: 250m, memory: 512Mi }, limits: { memory: 1536Mi } }
+  web:
+    replicas: 2
+    port: 8080
+    resources: { requests: { cpu: 50m, memory: 64Mi }, limits: { memory: 256Mi } }
+
+ingress:
+  enabled: true
+  className: nginx
+  annotations: {}
+  hosts:
+    console: agents.example.com
+    gateway: gateway.agents.example.com
+    ingest: otlp.agents.example.com
+  tls:
+    secretName: platform-tls
+
+networkPolicy:
+  enabled: true
+
+podSecurityContext: { runAsNonRoot: true, seccompProfile: { type: RuntimeDefault } }
+containerSecurityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ["ALL"] } }
+nodeSelector: {}
+tolerations: []
+affinity: {}

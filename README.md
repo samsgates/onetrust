@@ -1,0 +1,82 @@
+# AI Agent Control Tower
+
+Working name: **OneTrust** (see the naming note below). One place to register, govern, observe,
+value and change every AI agent an enterprise runs, across Microsoft, ServiceNow, Salesforce,
+custom code and model APIs.
+
+> **Naming.** "OneTrust" is the working name from the PRD and conflicts with OneTrust LLC's
+> registered trademark in the same market. The name lives only in `brand.config.json`. To rename:
+> edit that file, run `./scripts/check-brand.sh --fix`, rebuild the images.
+
+## What is in this repository
+
+| Path | What it is | Stack |
+|---|---|---|
+| `services/api` | Control plane: registry, discovery, intake, governance and policy, approvals, compliance and evidence packs, outcome ledger, cost and FinOps, change actions, portfolio, integrations, admin, audit, SCIM, REST and read-only GraphQL. Also the **worker** (same image) for jobs and the outbox. | TypeScript, Fastify 5, PostgreSQL 16+ with row-level security |
+| `services/gateway` | Runtime guardrail gateway: decision API, OpenAI-compatible and Anthropic model proxy, MCP tool proxy, embedded OPA, PII/secret/injection detectors, approvals hold, signed policy bundles | Go 1.26, OPA v1 |
+| `services/ingest` | OpenTelemetry receiver (OTLP gRPC and HTTP), GenAI semantic convention mapping, agent attribution, run assembly, sampling, redaction | Go 1.26, ClickHouse |
+| `services/intelligence` | Duplicate detection, cost and value forecasts, anomaly detection, KPI suggestion | Python 3.13, FastAPI, scikit-learn |
+| `services/web` | Web console: all 17 screens from the UI design, light and dark | React 19, Vite 8 |
+| `sdk/python`, `sdk/typescript` | Agent SDKs: decisions, approvals, tool guards, outcome events, OpenTelemetry helpers | |
+| `cli` | `onetrust-cli`: agent manifests, policy push and activate, events, cost import, audit verify | Node 22 |
+| `policies/reference` | Reference Rego policies with tests (ITSM high-impact approval, cost cap, PII redaction) | Rego v1 |
+| `deploy/` | ClickHouse schema, OpenFGA model, Postgres init, Helm chart | |
+| `docs/` | Architecture, deployment, operations, and the **implementation status** | |
+
+Read [`docs/IMPLEMENTATION_STATUS.md`](docs/IMPLEMENTATION_STATUS.md) before planning a go-live. It
+says plainly what is complete and tested, what is partial, and what is not built.
+
+## Quick start (single host, Docker Compose)
+
+Requirements: Docker 24+ with Compose v2, 4 vCPU and 8 GB RAM, a DNS name and a TLS certificate.
+
+```bash
+cp .env.example .env                 # set PUBLIC_BASE_URL, CONSOLE_ORIGIN, OIDC_*, BOOTSTRAP_ADMIN_EMAIL
+./scripts/generate-secrets.sh        # writes ./secrets/* (random secrets, Ed25519 signing key pair)
+docker compose up -d --build         # migrate job runs first, then api, worker, gateway, ingest, web
+docker compose logs -f migrate       # "Seeded tenant default" means the database is ready
+```
+
+Open `http://<host>:8080` (put your TLS proxy in front). Sign in with the break-glass admin
+(`BOOTSTRAP_ADMIN_EMAIL` and the password the secrets script printed), configure single sign-on
+under Admin, then set `LOCAL_AUTH_ENABLED=false` for everyone except break-glass.
+
+Endpoints to expose through your load balancer:
+
+| Port | Service | Who calls it |
+|---|---|---|
+| 8080 | web console and `/v1` API | people, CI, systems of record |
+| 8443 | gateway | agents (`x-agent-key: ak_…`), as their model base URL or MCP endpoint |
+| 4317 / 4318 | ingest (OTLP gRPC / HTTP) | agents' OpenTelemetry exporters |
+
+## Kubernetes
+
+```bash
+kubectl create secret generic platform-secrets \
+  --from-file=database-url=secrets/database_url --from-file=auth-token-secret=secrets/auth_token_secret \
+  --from-file=data-encryption-key=secrets/data_encryption_key --from-file=internal-service-token=secrets/internal_service_token \
+  --from-file=signing-private-key.pem=secrets/signing_private_key.pem --from-file=signing-public-key.pem=secrets/signing_public_key.pem \
+  --from-file=clickhouse-password=secrets/clickhouse_password
+helm upgrade --install ct deploy/helm/platform -f my-values.yaml
+```
+
+Use managed PostgreSQL (16+) and ClickHouse (24.8+), S3-compatible object storage
+(`storage.driver: s3`), and External Secrets or Vault for the secret. Full steps:
+[`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
+
+## Build and test everything
+
+```bash
+./scripts/test-all.sh     # needs Node 22, Go 1.26, Python 3.12+, and Postgres for API integration tests
+```
+
+## Connecting an agent
+
+```python
+from controltower import Gateway
+gw = Gateway()   # CT_GATEWAY_URL, CT_AGENT_KEY (issued on the agent's Keys tab)
+gw.check("tool_call", tool="servicenow.update_incident", operation="write", resource={"priority": 1})
+```
+
+Or point an OpenAI-compatible client at `https://<gateway>/v1` with the agent key as the API key:
+the gateway applies policies, redacts, routes and forwards to the real provider.

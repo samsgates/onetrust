@@ -1,0 +1,6 @@
+apiVersion: v2
+name: platform
+description: AI agent control tower (API, worker, runtime gateway, telemetry ingest, intelligence, web console)
+type: application
+version: 1.0.0
+appVersion: "1.0.0"

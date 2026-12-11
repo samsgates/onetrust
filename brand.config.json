@@ -1,0 +1,11 @@
+{
+  "name": "OneTrust",
+  "productName": "OneTrust AI Agent Control Tower",
+  "tagline": "Every AI agent, accountable for its outcome.",
+  "slug": "onetrust",
+  "workingName": true,
+  "outcomeRefAttribute": "onetrust.outcome.ref",
+  "manifestApiVersion": "onetrust/v1",
+  "cliName": "onetrust-cli",
+  "agentTagKey": "onetrust-agent-id"
+}

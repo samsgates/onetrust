@@ -1,0 +1,87 @@
+import { useEffect, useState } from 'react';
+import { Navigate, useNavigate, useSearchParams } from 'react-router-dom';
+import { Icon } from '../components/icons';
+import { Field } from '../components/ui';
+import { get, qs } from '../lib/api';
+import { brand } from '../lib/brand';
+import { finishSso, startSso, type SsoConfig } from '../lib/oidc';
+import { useSession } from '../lib/session';
+import { useTheme } from '../lib/theme';
+
+interface AuthConfig { tenant: { slug: string; name: string; region: string } | null; sso: SsoConfig | null; local_auth: boolean }
+
+export function SignIn() {
+  const { me, signIn, signInWithIdToken } = useSession();
+  const { dark, toggle } = useTheme();
+  const [params] = useSearchParams();
+  const nav = useNavigate();
+  const [tenant, setTenant] = useState(params.get('tenant') ?? localStorage.getItem('tenant') ?? '');
+  const [cfg, setCfg] = useState<AuthConfig | null>(null);
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const next = params.get('next') || '/';
+
+  useEffect(() => {
+    get<AuthConfig>(`/v1/auth/config${qs({ tenant })}`).then(setCfg).catch(() => setCfg({ tenant: null, sso: null, local_auth: false }));
+  }, [tenant]);
+  useEffect(() => {
+    if (!cfg?.sso || !params.get('code')) return;
+    setBusy(true);
+    finishSso(cfg.sso)
+      .then(async (r) => { if (r) { await signInWithIdToken(r.tenant, r.idToken); nav(r.next || '/', { replace: true }); } })
+      .catch((e) => setError(e.message))
+      .finally(() => setBusy(false));
+  }, [cfg, params, signInWithIdToken, nav]);
+
+  if (me) return <Navigate to={next} replace />;
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true); setError('');
+    try {
+      await signIn(tenant, email, password);
+      if (tenant) localStorage.setItem('tenant', tenant);
+      nav(next, { replace: true });
+    } catch (err) {
+      setError((err as Error).message);
+    } finally { setBusy(false); }
+  };
+
+  return (
+    <div className="signin">
+      <section className="signin-hero">
+        <div className="row" style={{ gap: 12 }}>
+          <div className="brand-mark" style={{ background: 'var(--pt)', color: 'var(--pb)' }}><Icon name="check" /></div>
+          <div className="stack" style={{ gap: 0 }}><strong style={{ fontSize: 20 }}>{brand.name}</strong>{brand.workingName && <span style={{ opacity: .7, fontSize: 12 }}>Working name</span>}</div>
+        </div>
+        <div className="stack lg">
+          <h1 style={{ fontSize: 40, lineHeight: '48px', fontWeight: 800 }}>{brand.tagline}</h1>
+          <p style={{ opacity: .8, fontSize: 16, lineHeight: '24px', maxWidth: 520 }}>Register, govern, observe and value every agent across Microsoft, ServiceNow, Salesforce, AWS, Google, Databricks, SAP and your own code.</p>
+          <div className="chips">{['Governance', 'Observe', 'Feedback', 'Change action'].map((c) => <span key={c} className="pill" style={{ background: 'rgba(127,127,127,.2)', color: 'inherit' }}>{c}</span>)}</div>
+        </div>
+        <span style={{ opacity: .6, fontSize: 12 }}>{brand.productName}</span>
+      </section>
+      <section className="signin-form">
+        <div className="stack lg" style={{ width: 'min(400px, 100%)' }}>
+          <div className="row between"><h2 style={{ fontSize: 24 }}>Sign in</h2><button className="btn sm" onClick={toggle} aria-label="Switch theme"><Icon name={dark ? 'sun' : 'moon'} />{dark ? 'Light' : 'Dark'}</button></div>
+          <p className="muted">Use your organisation account.{cfg?.sso ? ` ${brand.name} never sees your password.` : ''}</p>
+          <Field label="Organisation"><input className="input" value={tenant} onChange={(e) => setTenant(e.target.value.trim())} placeholder="Your tenant (leave blank for the default)" autoComplete="organization" /></Field>
+          {cfg?.sso && <button className="btn primary" disabled={busy} onClick={() => startSso(cfg.sso!, tenant, next).catch((e) => setError(e.message))}>Continue with single sign-on</button>}
+          {cfg?.sso && cfg.local_auth && <div className="row" style={{ justifyContent: 'center' }}><span className="muted small">or break-glass account</span></div>}
+          {cfg?.local_auth && (
+            <form className="stack lg" onSubmit={submit}>
+              <Field label="Work email"><input className="input" type="email" required value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="username" /></Field>
+              <Field label="Password"><input className="input" type="password" required value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" /></Field>
+              <button className={`btn ${cfg?.sso ? '' : 'primary'}`} type="submit" disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</button>
+            </form>
+          )}
+          {cfg && !cfg.sso && !cfg.local_auth && <div className="banner warn">No sign-in method is configured. Set OIDC_ISSUER and OIDC_CLIENT_ID on the API.</div>}
+          {error && <div className="banner neg" role="alert">{error}</div>}
+          {cfg?.tenant && <span className="muted small">{cfg.tenant.name} · Region {cfg.tenant.region}</span>}
+        </div>
+      </section>
+    </div>
+  );
+}

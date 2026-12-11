@@ -1,0 +1,36 @@
+{{- $c := dict "root" . "component" "migrate" }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ .Release.Name }}-migrate-{{ .Release.Revision }}
+  labels: {{- include "platform.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "0"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels: {{- include "platform.selector" $c | nindent 8 }}
+    spec:
+      restartPolicy: Never
+      {{- include "platform.pod" . | nindent 6 }}
+      containers:
+        - name: migrate
+          image: {{ include "platform.image" (dict "root" . "name" "api") }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["sh", "-c", "node dist/src/db/migrate.js && node dist/src/db/seed.js"]
+          securityContext: {{ toJson .Values.containerSecurityContext }}
+          env:
+            {{- include "platform.apiEnv" . | nindent 12 }}
+            - { name: SEED_TENANT_SLUG, value: {{ .Values.seed.tenantSlug | quote }} }
+            - { name: SEED_TENANT_NAME, value: {{ .Values.seed.tenantName | quote }} }
+            - { name: SEED_REGION, value: {{ .Values.seed.region | quote }} }
+            - { name: SEED_CURRENCY, value: {{ .Values.seed.currency | quote }} }
+            - { name: SEED_DEMO, value: "false" }
+            - { name: BOOTSTRAP_ADMIN_EMAIL, value: {{ .Values.seed.bootstrapAdminEmail | quote }} }
+            {{- include "platform.secretEnv" (dict "root" . "env" "BOOTSTRAP_ADMIN_PASSWORD" "key" "bootstrap-admin-password" "optional" true) | nindent 12 }}
+          volumeMounts: [{ name: tmp, mountPath: /tmp }]
+      volumes: [{ name: tmp, emptyDir: {} }]

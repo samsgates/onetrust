@@ -1,0 +1,216 @@
+# Single-host deployment. For Kubernetes use deploy/helm/platform.
+#   1. cp .env.example .env && edit
+#   2. ./scripts/generate-secrets.sh
+#   3. docker compose up -d --build
+# Put a TLS-terminating proxy or load balancer in front of web (WEB_PORT), gateway and ingest.
+name: agent-control-tower
+
+x-api-env: &api-env
+  NODE_ENV: production
+  PORT: "8080"
+  LOG_LEVEL: ${LOG_LEVEL:-info}
+  PUBLIC_BASE_URL: ${PUBLIC_BASE_URL}
+  CONSOLE_ORIGIN: ${CONSOLE_ORIGIN}
+  COOKIE_SECURE: "true"
+  DATABASE_URL_FILE: /run/secrets/database_url
+  AUTH_TOKEN_SECRET_FILE: /run/secrets/auth_token_secret
+  DATA_ENCRYPTION_KEY_FILE: /run/secrets/data_encryption_key
+  INTERNAL_SERVICE_TOKEN_FILE: /run/secrets/internal_service_token
+  SIGNING_PRIVATE_KEY_PEM_FILE: /run/secrets/signing_private_key.pem
+  SIGNING_KEY_ID: bundle-key-1
+  CLICKHOUSE_URL: http://clickhouse:8123
+  CLICKHOUSE_USER: platform
+  CLICKHOUSE_PASSWORD_FILE: /run/secrets/clickhouse_password
+  CLICKHOUSE_DATABASE: telemetry
+  GATEWAY_INTERNAL_URL: http://gateway:8081
+  INTELLIGENCE_URL: http://intelligence:8090
+  OPENFGA_API_URL: ${OPENFGA_API_URL:-}
+  OPENFGA_STORE_ID: ${OPENFGA_STORE_ID:-}
+  OPENFGA_MODEL_ID: ${OPENFGA_MODEL_ID:-}
+  LOCAL_AUTH_ENABLED: ${LOCAL_AUTH_ENABLED:-true}
+  OIDC_ISSUER: ${OIDC_ISSUER:-}
+  OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+  OIDC_AUDIENCE: ${OIDC_AUDIENCE:-}
+  OIDC_DEFAULT_ROLE: ${OIDC_DEFAULT_ROLE:-viewer}
+  DEFAULT_TENANT_SLUG: ${SEED_TENANT_SLUG:-default}
+  STORAGE_DRIVER: ${STORAGE_DRIVER:-local}
+  STORAGE_LOCAL_DIR: /var/lib/platform/objects
+  S3_BUCKET: ${S3_BUCKET:-}
+  S3_REGION: ${S3_REGION:-}
+  S3_ENDPOINT: ${S3_ENDPOINT:-}
+
+x-api-secrets: &api-secrets
+  - database_url
+  - auth_token_secret
+  - data_encryption_key
+  - internal_service_token
+  - signing_private_key.pem
+  - clickhouse_password
+
+services:
+  postgres:
+    image: postgres:17.6-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_superuser_password
+    secrets: [db_superuser_password, db_app_password]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./deploy/postgres/10-app-role.sh:/docker-entrypoint-initdb.d/10-app-role.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d platform"]
+      interval: 5s
+      retries: 20
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.8
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "-c", "export CLICKHOUSE_PASSWORD=\"$$(cat /run/secrets/clickhouse_password)\"; exec /entrypoint.sh"]
+    environment:
+      CLICKHOUSE_USER: platform
+      CLICKHOUSE_DB: telemetry
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "0"
+    secrets: [clickhouse_password]
+    volumes: [chdata:/var/lib/clickhouse]
+    ulimits: { nofile: { soft: 262144, hard: 262144 } }
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8123/ping"]
+      interval: 5s
+      retries: 30
+
+  migrate:
+    build: { context: ., dockerfile: services/api/Dockerfile }
+    image: ${REGISTRY:-local}/platform-api:${TAG:-latest}
+    command: ["sh", "-c", "node dist/src/db/migrate.js && node dist/src/db/seed.js"]
+    environment:
+      <<: *api-env
+      SEED_TENANT_SLUG: ${SEED_TENANT_SLUG:-default}
+      SEED_TENANT_NAME: ${SEED_TENANT_NAME:-Default tenant}
+      SEED_REGION: ${SEED_REGION:-eu-west}
+      SEED_CURRENCY: ${SEED_CURRENCY:-USD}
+      SEED_DEMO: ${SEED_DEMO:-false}
+      BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:-}
+      BOOTSTRAP_ADMIN_PASSWORD_FILE: /run/secrets/bootstrap_admin_password
+    secrets: [database_url, auth_token_secret, data_encryption_key, internal_service_token, signing_private_key.pem, clickhouse_password, bootstrap_admin_password]
+    volumes: [objects:/var/lib/platform/objects]
+    depends_on: { postgres: { condition: service_healthy } }
+    restart: "no"
+
+  api:
+    image: ${REGISTRY:-local}/platform-api:${TAG:-latest}
+    restart: unless-stopped
+    environment: *api-env
+    secrets: *api-secrets
+    volumes: [objects:/var/lib/platform/objects]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      clickhouse: { condition: service_healthy }
+
+  worker:
+    image: ${REGISTRY:-local}/platform-api:${TAG:-latest}
+    restart: unless-stopped
+    command: ["node", "dist/src/worker.js"]
+    environment:
+      <<: *api-env
+      WORKER_CONCURRENCY: "4"
+    secrets: *api-secrets
+    volumes: [objects:/var/lib/platform/objects]
+    healthcheck: { disable: true }
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  gateway:
+    build: { context: ., dockerfile: services/gateway/Dockerfile }
+    image: ${REGISTRY:-local}/platform-gateway:${TAG:-latest}
+    restart: unless-stopped
+    environment:
+      GATEWAY_LISTEN_ADDR: ":8443"
+      GATEWAY_INTERNAL_LISTEN_ADDR: ":8081"
+      API_INTERNAL_URL: http://api:8080
+      INTERNAL_SERVICE_TOKEN_FILE: /run/secrets/internal_service_token
+      BUNDLE_PUBLIC_KEY_FILE: /run/secrets/signing_public_key.pem
+      CLICKHOUSE_URL: http://clickhouse:8123
+      CLICKHOUSE_USER: platform
+      CLICKHOUSE_PASSWORD_FILE: /run/secrets/clickhouse_password
+      CLICKHOUSE_DATABASE: telemetry
+      OPENFGA_API_URL: ${OPENFGA_API_URL:-}
+      OPENFGA_STORE_ID: ${OPENFGA_STORE_ID:-}
+      OPENFGA_MODEL_ID: ${OPENFGA_MODEL_ID:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      MCP_SERVERS: ${MCP_SERVERS:-}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    secrets: [internal_service_token, signing_public_key.pem, clickhouse_password]
+    ports: ["${GATEWAY_PORT:-8443}:8443"]
+    depends_on: [api]
+
+  ingest:
+    build: { context: ., dockerfile: services/ingest/Dockerfile }
+    image: ${REGISTRY:-local}/platform-ingest:${TAG:-latest}
+    restart: unless-stopped
+    environment:
+      INGEST_GRPC_ADDR: ":4317"
+      INGEST_HTTP_ADDR: ":4318"
+      API_INTERNAL_URL: http://api:8080
+      INTERNAL_SERVICE_TOKEN_FILE: /run/secrets/internal_service_token
+      CLICKHOUSE_URL: http://clickhouse:8123
+      CLICKHOUSE_USER: platform
+      CLICKHOUSE_PASSWORD_FILE: /run/secrets/clickhouse_password
+      CLICKHOUSE_DATABASE: telemetry
+      CLICKHOUSE_MIGRATE_ON_START: "true"
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    secrets: [internal_service_token, clickhouse_password]
+    ports: ["${INGEST_GRPC_PORT:-4317}:4317", "${INGEST_HTTP_PORT:-4318}:4318"]
+    depends_on:
+      clickhouse: { condition: service_healthy }
+      api: { condition: service_started }
+
+  intelligence:
+    build: { context: ., dockerfile: services/intelligence/Dockerfile }
+    image: ${REGISTRY:-local}/platform-intelligence:${TAG:-latest}
+    restart: unless-stopped
+    environment:
+      INTERNAL_SERVICE_TOKEN_FILE: /run/secrets/internal_service_token
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    secrets: [internal_service_token]
+
+  web:
+    build: { context: ., dockerfile: services/web/Dockerfile }
+    image: ${REGISTRY:-local}/platform-web:${TAG:-latest}
+    restart: unless-stopped
+    environment:
+      API_UPSTREAM: http://api:8080
+      CSP_CONNECT_EXTRA: ${CSP_CONNECT_EXTRA:-}
+    ports: ["${WEB_PORT:-8080}:8080"]
+    depends_on: [api]
+
+  openfga:
+    profiles: ["fga"]
+    image: openfga/openfga:v1.10.2
+    command: run
+    restart: unless-stopped
+    environment:
+      OPENFGA_DATASTORE_ENGINE: postgres
+      OPENFGA_DATASTORE_URI: ${OPENFGA_DATASTORE_URI:-}
+      OPENFGA_AUTHN_METHOD: preshared
+      OPENFGA_AUTHN_PRESHARED_KEYS: ${OPENFGA_PRESHARED_KEY:-}
+      OPENFGA_PLAYGROUND_ENABLED: "false"
+    depends_on: { postgres: { condition: service_healthy } }
+
+volumes:
+  pgdata: {}
+  chdata: {}
+  objects: {}
+
+secrets:
+  db_superuser_password: { file: ./secrets/db_superuser_password }
+  db_app_password: { file: ./secrets/db_app_password }
+  database_url: { file: ./secrets/database_url }
+  auth_token_secret: { file: ./secrets/auth_token_secret }
+  data_encryption_key: { file: ./secrets/data_encryption_key }
+  internal_service_token: { file: ./secrets/internal_service_token }
+  clickhouse_password: { file: ./secrets/clickhouse_password }
+  signing_private_key.pem: { file: ./secrets/signing_private_key.pem }
+  signing_public_key.pem: { file: ./secrets/signing_public_key.pem }
+  bootstrap_admin_password: { file: ./secrets/bootstrap_admin_password }
