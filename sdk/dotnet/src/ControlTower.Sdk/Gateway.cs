@@ -13,6 +13,8 @@ public sealed record GatewayOptions
     /// <summary>Only when the gateway cannot be reached. Policy answers are never overridden.</summary>
     public bool FailOpen { get; init; }
     public TimeSpan ApprovalPoll { get; init; } = TimeSpan.FromSeconds(3);
+    /// <summary>Set when this agent works for another agent (multi-agent systems).</summary>
+    public Delegation? Delegation { get; init; }
 }
 
 /// <summary>
@@ -42,9 +44,35 @@ public sealed class Gateway
     HttpRequestMessage Req(HttpMethod m, string path, object? body = null)
     {
         var r = new HttpRequestMessage(m, Url + path);
-        r.Headers.Add("x-agent-key", _key);
+        foreach (var (k, v) in ProxyHeaders()) r.Headers.TryAddWithoutValidation(k, v);
         if (body is not null) r.Content = new StringContent(JsonSerializer.Serialize(body, Json), Encoding.UTF8, "application/json");
         return r;
+    }
+
+    /// <summary>The delegation this client works under, or null.</summary>
+    public Delegation? Delegation => _o.Delegation;
+
+    /// <summary>Headers for model or MCP calls through the gateway proxy: the agent key plus delegation.</summary>
+    public IReadOnlyDictionary<string, string> ProxyHeaders()
+    {
+        var h = new Dictionary<string, string> { ["x-agent-key"] = _key };
+        if (_o.Delegation is not null) foreach (var (k, v) in _o.Delegation.Headers()) h[k] = v;
+        return h;
+    }
+
+    /// <summary>A client for a sub-agent running in this process, with the context DelegateAsync returned.</summary>
+    public Gateway ForSubAgent(string subAgentKey, Delegation ctx) => new(_o with { Url = Url, AgentKey = subAgentKey, Delegation = ctx }, _http);
+
+    /// <summary>
+    /// Asks before handing work to a sub-agent (id or slug). Throws <see cref="BlockedException"/> when the
+    /// gateway refuses (not a registered member, too deep, too many sub-agents in this run, a loop or a
+    /// policy), waits for a person when approval is needed, and returns the sub-agent's context.
+    /// </summary>
+    public async Task<Delegation> DelegateAsync(string targetAgent, string? traceId = null, CancellationToken ct = default)
+    {
+        var d = await CheckAsync(DecideRequest.Delegate(targetAgent) with { TraceId = traceId }, ct).ConfigureAwait(false);
+        var ctx = d.Delegation?.Headers is { } h ? Sdk.Delegation.FromHeaders(h) : null;
+        return ctx ?? throw new BlockedException(d with { Result = "deny", Reasons = new() { "gateway returned no delegation context" } });
     }
 
     /// <summary>Asks for a decision without enforcing it.</summary>

@@ -65,7 +65,7 @@ export default function Ledger() {
                       <tr key={e.entry_id}>
                         <td>{date(e.period_date)}</td>
                         <td>{e.is_correction ? <Pill tone="info">Correction</Pill> : e.entry_type === 'benefit' ? 'Benefit' : 'Cost'}</td>
-                        <td>{e.component ?? e.kpi_name ?? '—'}{e.quantity ? <span className="muted"> ({num(e.quantity)})</span> : null}</td>
+                        <td>{e.component ?? e.kpi_name ?? '—'}{e.sub_agent_id ? <span className="muted small"> · via {e.sub_agent_name ?? 'sub-agent'}</span> : null}{e.quantity ? <span className="muted"> ({num(e.quantity)})</span> : null}</td>
                         <td className={`right num ${e.entry_type === 'benefit' ? 'pos' : ''}`}>{e.entry_type === 'benefit' ? '+' : '−'}{money(Math.abs(e.amount), e.currency)}</td>
                         <td>{METHOD[e.method] ?? e.method}</td>
                         <td className="right num">{Number(e.confidence).toFixed(2)}</td>

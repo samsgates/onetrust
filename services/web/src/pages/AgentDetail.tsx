@@ -4,15 +4,15 @@ import { LineChart } from '../components/charts';
 import { Page } from '../components/Layout';
 import { TraceView } from '../components/TraceView';
 import { Bar, Card, Confirm, Empty, ErrorBox, Field, Loading, Modal, Pill, StatusPill, Tabs } from '../components/ui';
-import { del, post, qs } from '../lib/api';
+import { del, get, patch, post, qs } from '../lib/api';
 import { categoryLabel, compact, currentPeriod, date, dateTime, money, monthLabel, ms, num, pct, platformLabel, signedMoney, time } from '../lib/format';
 import { useSession } from '../lib/session';
 import { useToast } from '../lib/toast';
 import { useApi } from '../lib/useApi';
 
-type TabKey = 'overview' | 'value' | 'governance' | 'guardrails' | 'telemetry' | 'changes' | 'versions' | 'audit';
+type TabKey = 'overview' | 'value' | 'team' | 'governance' | 'guardrails' | 'telemetry' | 'changes' | 'versions' | 'audit';
 const TABS: { key: TabKey; label: string }[] = [
-  { key: 'overview', label: 'Overview' }, { key: 'value', label: 'Value' }, { key: 'governance', label: 'Governance' }, { key: 'guardrails', label: 'Guardrails' },
+  { key: 'overview', label: 'Overview' }, { key: 'value', label: 'Value' }, { key: 'team', label: 'Multi-agent' }, { key: 'governance', label: 'Governance' }, { key: 'guardrails', label: 'Guardrails' },
   { key: 'telemetry', label: 'Telemetry' }, { key: 'changes', label: 'Changes' }, { key: 'versions', label: 'Versions' }, { key: 'audit', label: 'Audit' }
 ];
 const COMP: Record<string, string> = { hitl: 'People in the loop', build: 'Build, amortised', model: 'Model tokens', licence: 'Licence share', cloud: 'Cloud compute', platform: 'Platform share' };
@@ -56,6 +56,7 @@ export default function AgentDetail() {
       <Tabs tabs={TABS} value={tab} onChange={(k) => setParams({ tab: k })} />
       {tab === 'overview' && <OverviewTab ag={ag} />}
       {tab === 'value' && <ValueTab ag={ag} />}
+      {tab === 'team' && <TeamTab ag={ag} reload={a.reload} />}
       {tab === 'governance' && <GovernanceTab ag={ag} reload={a.reload} />}
       {tab === 'guardrails' && <GuardrailsTab ag={ag} />}
       {tab === 'telemetry' && <TelemetryTab ag={ag} />}
@@ -180,6 +181,165 @@ function ValueTab({ ag }: { ag: any }) {
           </div>
         )}</Card>
       </div>
+    </div>
+  );
+}
+
+const ROLES = ['member', 'planner', 'researcher', 'executor', 'reviewer', 'tool'];
+
+function TeamTab({ ag, reload }: { ag: any; reload: () => void }) {
+  const [hours, setHours] = useState(168);
+  const g = useApi<any>(`/v1/agents/${ag.agent_id}/call-graph${qs({ hours })}`, [hours]);
+  const { v } = useValuePeriod(ag.agent_id);
+  const toast = useToast();
+  const { can } = useSession();
+  const [adding, setAdding] = useState(false);
+  const [removing, setRemoving] = useState<any>(null);
+  const members: any[] = ag.members ?? [];
+  const orchestrators: any[] = ag.orchestrators ?? [];
+  const lim = ag.delegation_effective ?? { max_depth: 3, max_fan_out: 10, allow_unlisted: false };
+  const [form, setForm] = useState({ max_depth: String(lim.max_depth), max_fan_out: String(lim.max_fan_out), allow_unlisted: !!lim.allow_unlisted });
+  const write = can('agents:write');
+  const saveLimits = async () => {
+    try {
+      await patch(`/v1/agents/${ag.agent_id}`, { delegation: { max_depth: Number(form.max_depth), max_fan_out: Number(form.max_fan_out), allow_unlisted: form.allow_unlisted } });
+      toast('Delegation limits saved'); reload();
+    } catch (e) { toast((e as Error).message, true); }
+  };
+  const subCost: any[] = v.data?.cost_by_sub_agent ?? [];
+  const t = g.data?.totals;
+  return (
+    <div className="stack lg">
+      <div className="grid g2">
+        <Card flush title={`Member agents (${members.length})`} actions={write && <button className="btn sm" onClick={() => setAdding(true)}>Add member</button>}>
+          {members.length === 0 ? <div style={{ padding: 16 }}><Empty>This agent does not delegate to any registered sub-agents. Add members to make it an orchestrator.</Empty></div> : (
+            <div className="table-wrap"><table className="t"><thead><tr><th>Agent</th><th>Role</th><th>Autonomy</th><th>State</th><th /></tr></thead>
+              <tbody>{members.map((m) => (
+                <tr key={m.agent_id}>
+                  <td><Link to={`/agents/${m.agent_id}?tab=team`}><strong>{m.name}</strong></Link><div className="muted small">{categoryLabel(m.category)} · Tier {m.risk_tier}{m.member_count ? ` · ${m.member_count} members` : ''}</div></td>
+                  <td><Pill>{m.role}</Pill></td>
+                  <td className="small">{AUTONOMY[m.autonomy_level] ?? '—'}</td>
+                  <td><StatusPill status={m.lifecycle_state} /></td>
+                  <td className="right">{write && <button className="btn sm ghost" onClick={() => setRemoving(m)}>Remove</button>}</td>
+                </tr>
+              ))}</tbody></table></div>
+          )}
+        </Card>
+        <div className="stack">
+          <Card title="Orchestrated by">
+            {orchestrators.length === 0 ? <Empty>No orchestrator delegates to this agent.</Empty> : orchestrators.map((o) => (
+              <div key={o.agent_id} className="list-row"><Link to={`/agents/${o.agent_id}?tab=team`} style={{ flex: 1 }}>{o.name}</Link><Pill>{o.role}</Pill><StatusPill status={o.lifecycle_state} /></div>
+            ))}
+          </Card>
+          <Card title="Delegation limits" actions={write && <button className="btn sm primary" onClick={saveLimits}>Save</button>}>
+            <p className="muted small">Enforced at the gateway on every delegated call that starts at this agent.</p>
+            <div className="grid g2">
+              <Field label="Maximum depth" hint="Hops from this agent to the deepest sub-agent"><input className="input" type="number" min={1} max={10} value={form.max_depth} disabled={!write} onChange={(e) => setForm({ ...form, max_depth: e.target.value })} /></Field>
+              <Field label="Maximum fan-out" hint="Distinct sub-agents one parent may call per trace"><input className="input" type="number" min={1} max={200} value={form.max_fan_out} disabled={!write} onChange={(e) => setForm({ ...form, max_fan_out: e.target.value })} /></Field>
+            </div>
+            <label className="row small"><input type="checkbox" checked={form.allow_unlisted} disabled={!write} onChange={(e) => setForm({ ...form, allow_unlisted: e.target.checked })} /> Allow calls to agents that are not listed members (they are still recorded and flagged)</label>
+          </Card>
+        </div>
+      </div>
+      <Card title="Call graph" actions={<select className="input" style={{ width: 150 }} value={hours} onChange={(e) => setHours(Number(e.target.value))} aria-label="Window"><option value={24}>Last 24 hours</option><option value={168}>Last 7 days</option><option value={720}>Last 30 days</option></select>}>
+        <ErrorBox error={g.error} onRetry={g.reload} />
+        {!g.data ? <Loading /> : g.data.edges.length === 0 ? <Empty>No members declared and no delegated calls observed.</Empty> : (
+          <div className="stack">
+            <div className="row small muted">
+              <span>{num(t.delegated_runs)} delegated runs</span><span>·</span><span>{money(t.delegated_cost)} sub-agent cost</span>
+              {t.undeclared_edges > 0 && <><span>·</span><span className="neg">{t.undeclared_edges} undeclared</span></>}
+              {t.unused_members > 0 && <><span>·</span><span className="warn">{t.unused_members} unused</span></>}
+            </div>
+            <CallGraphView root={ag.agent_id} nodes={g.data.nodes} edges={g.data.edges} />
+            <div className="table-wrap"><table className="t"><thead><tr><th>Caller</th><th>Callee</th><th>Status</th><th className="right">Runs</th><th className="right">Errors</th><th className="right">Avg time</th><th className="right">Cost</th><th>Last seen</th></tr></thead>
+              <tbody>{g.data.edges.map((e: any) => {
+                const name = (id: string) => g.data.nodes.find((n: any) => n.agent_id === id)?.name ?? id;
+                return (
+                  <tr key={`${e.from}>${e.to}`}>
+                    <td>{name(e.from)}</td><td>{name(e.to)}</td>
+                    <td><StatusPill status={!e.declared ? 'undeclared' : e.observed ? 'active' : 'unused'} label={!e.declared ? 'Undeclared' : e.observed ? 'Declared, active' : 'Declared, unused'} /></td>
+                    <td className="right num">{num(e.runs)}</td><td className="right num">{num(e.errors)}</td><td className="right num">{e.avg_ms === null ? '—' : ms(e.avg_ms)}</td>
+                    <td className="right num">{money(e.cost)}</td><td className="small muted">{e.last_seen ? dateTime(e.last_seen) : '—'}</td>
+                  </tr>
+                );
+              })}</tbody></table></div>
+          </div>
+        )}
+      </Card>
+      <Card flush title="Cost by sub-agent this period">
+        {subCost.length === 0 ? <div style={{ padding: 16 }}><Empty>No delegated cost posted to this agent's ledger yet.</Empty></div> : (
+          <div className="table-wrap"><table className="t"><thead><tr><th>Sub-agent</th><th className="right">Tokens</th><th className="right">Cost</th></tr></thead>
+            <tbody>{subCost.map((s) => <tr key={s.agent_id}><td><Link to={`/agents/${s.agent_id}`}>{s.name ?? s.slug ?? s.agent_id}</Link></td><td className="right num">{compact(s.tokens)}</td><td className="right num">{money(s.cost)}</td></tr>)}</tbody></table></div>
+        )}
+      </Card>
+      {adding && <AddMemberDialog ag={ag} onClose={() => setAdding(false)} onDone={() => { setAdding(false); reload(); g.reload(); }} />}
+      {removing && <Confirm title="Remove member" danger confirmLabel="Remove" body={<>Remove <strong>{removing.name}</strong> from this agent's members? Calls from {ag.name} to it will be blocked unless unlisted calls are allowed.</>}
+        onClose={() => setRemoving(null)}
+        onConfirm={async () => { try { await del(`/v1/agents/${ag.agent_id}/members/${removing.agent_id}`); toast('Member removed'); setRemoving(null); reload(); g.reload(); } catch (e) { toast((e as Error).message, true); } }} />}
+    </div>
+  );
+}
+
+function AddMemberDialog({ ag, onClose, onDone }: { ag: any; onClose: () => void; onDone: () => void }) {
+  const [opts, setOpts] = useState<any[] | null>(null);
+  const [member, setMember] = useState('');
+  const [role, setRole] = useState('member');
+  const [note, setNote] = useState('');
+  const [busy, setBusy] = useState(false);
+  const toast = useToast();
+  useEffect(() => { get('/v1/agents?limit=200&sort=name').then((d: any) => setOpts(d.items ?? [])).catch(() => setOpts([])); }, []);
+  const taken = new Set([ag.agent_id, ...(ag.members ?? []).map((m: any) => m.agent_id)]);
+  const submit = async () => {
+    setBusy(true);
+    try { await post(`/v1/agents/${ag.agent_id}/members`, { agent_id: member, role, ...(note ? { note } : {}) }); toast('Member added'); onDone(); } catch (e) { toast((e as Error).message, true); } finally { setBusy(false); }
+  };
+  return (
+    <Modal title="Add member agent" onClose={onClose} footer={<><button className="btn" onClick={onClose}>Cancel</button><button className="btn primary" disabled={!member || busy} onClick={submit}>Add</button></>}>
+      <div className="stack">
+        <Field label="Agent">{opts === null ? <Loading /> : (
+          <select className="input" value={member} onChange={(e) => setMember(e.target.value)}><option value="">Choose…</option>
+            {opts.filter((o) => !taken.has(o.agent_id) && o.lifecycle_state !== 'Retired').map((o) => <option key={o.agent_id} value={o.agent_id}>{o.name} ({platformLabel(o.platform)})</option>)}</select>
+        )}</Field>
+        <Field label="Role"><select className="input" value={role} onChange={(e) => setRole(e.target.value)}>{ROLES.map((r) => <option key={r}>{r}</option>)}</select></Field>
+        <Field label="Note"><input className="input" value={note} maxLength={500} onChange={(e) => setNote(e.target.value)} placeholder="What this member does for the orchestrator" /></Field>
+      </div>
+    </Modal>
+  );
+}
+
+// Layered layout: one column per delegation depth, edges drawn as curves.
+function CallGraphView({ root, nodes, edges }: { root: string; nodes: any[]; edges: any[] }) {
+  const depth = new Map<string, number>([[root, 0]]);
+  for (let i = 0; i < 10; i++) for (const e of edges) if (depth.has(e.from) && !depth.has(e.to)) depth.set(e.to, depth.get(e.from)! + 1);
+  for (const n of nodes) if (!depth.has(n.agent_id)) depth.set(n.agent_id, n.depth ?? 1);
+  const cols = new Map<number, any[]>();
+  for (const n of nodes) { const d = depth.get(n.agent_id)!; cols.set(d, [...(cols.get(d) ?? []), n]); }
+  const W = 200, H = 46, GX = 80, GY = 16;
+  const pos = new Map<string, { x: number; y: number }>();
+  for (const [d, ns] of cols) ns.forEach((n, i) => pos.set(n.agent_id, { x: d * (W + GX), y: i * (H + GY) }));
+  const width = Math.max(...[...cols.keys()].map((d) => d * (W + GX) + W), W);
+  const height = Math.max(...[...cols.values()].map((ns) => ns.length * (H + GY) - GY), H);
+  return (
+    <div style={{ overflowX: 'auto' }}>
+      <svg role="img" aria-label="Agent call graph" width={width + 4} height={height + 4} viewBox={`-2 -2 ${width + 4} ${height + 4}`}>
+        {edges.map((e) => {
+          const a = pos.get(e.from), b = pos.get(e.to);
+          if (!a || !b) return null;
+          const x1 = a.x + W, y1 = a.y + H / 2, x2 = b.x, y2 = b.y + H / 2;
+          const color = !e.declared ? 'var(--neg)' : e.observed ? 'var(--accent, #4f6bed)' : 'var(--muted, #999)';
+          return <path key={`${e.from}>${e.to}`} d={`M${x1},${y1} C${x1 + GX / 2},${y1} ${x2 - GX / 2},${y2} ${x2},${y2}`} fill="none" stroke={color} strokeWidth={e.observed ? 2 : 1} strokeDasharray={e.observed ? undefined : '4 3'}><title>{`${e.runs} runs, ${money(e.cost)}`}</title></path>;
+        })}
+        {nodes.map((n) => {
+          const p = pos.get(n.agent_id)!;
+          return (
+            <g key={n.agent_id} transform={`translate(${p.x},${p.y})`}>
+              <rect width={W} height={H} rx={6} fill="var(--panel, #fff)" stroke={n.agent_id === root ? 'var(--accent, #4f6bed)' : n.declared === false ? 'var(--neg)' : 'var(--border, #ccc)'} strokeWidth={n.agent_id === root ? 2 : 1} />
+              <text x={10} y={19} fontSize={13} fontWeight={600} fill="currentColor">{String(n.name ?? n.slug ?? n.agent_id).slice(0, 26)}</text>
+              <text x={10} y={36} fontSize={11} fill="currentColor" opacity={0.65}>{n.agent_id === root ? 'this agent' : `${categoryLabel(n.category)} · Tier ${n.risk_tier ?? '—'}`}</text>
+            </g>
+          );
+        })}
+      </svg>
     </div>
   );
 }

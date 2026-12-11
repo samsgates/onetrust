@@ -35,6 +35,7 @@ public final class Gateway {
     private final boolean failOpen;
     private final HttpClient http;
     private final Sleeper sleeper;
+    private final Delegation delegation;
 
     /** Waits between approval polls; replaced in tests. */
     interface Sleeper { void sleep(Duration d) throws InterruptedException; }
@@ -47,7 +48,11 @@ public final class Gateway {
         this.failOpen = b.failOpen;
         this.http = b.http != null ? b.http : HttpClient.newBuilder().connectTimeout(b.timeout).build();
         this.sleeper = b.sleeper != null ? b.sleeper : d -> Thread.sleep(d.toMillis());
+        this.delegation = b.delegation;
+        this.builder = b;
     }
+
+    private final Builder builder;
 
     public static Builder builder() { return new Builder(); }
 
@@ -57,7 +62,41 @@ public final class Gateway {
     public String url() { return url; }
 
     private HttpRequest.Builder req(String path) {
-        return HttpRequest.newBuilder(URI.create(url + path)).timeout(timeout).header("x-agent-key", agentKey).header("content-type", "application/json");
+        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(url + path)).timeout(timeout).header("content-type", "application/json");
+        proxyHeaders().forEach(b::header);
+        return b;
+    }
+
+    /** The delegation this client works under, or null. */
+    public Delegation delegation() { return delegation; }
+
+    /** Headers for model or MCP calls through the gateway proxy: the agent key plus delegation. */
+    public Map<String, String> proxyHeaders() {
+        Map<String, String> h = new java.util.LinkedHashMap<>();
+        h.put("x-agent-key", agentKey);
+        if (delegation != null) h.putAll(delegation.headers());
+        return h;
+    }
+
+    /** A client for a sub-agent running in this process, with the context {@link #delegate} returned. */
+    public Gateway forSubAgent(String subAgentKey, Delegation ctx) {
+        Builder b = new Builder();
+        b.url = url; b.agentKey = subAgentKey; b.timeout = timeout; b.failOpen = failOpen; b.http = http; b.sleeper = builder.sleeper; b.delegation = ctx;
+        return b.build();
+    }
+
+    /**
+     * Asks before handing work to a sub-agent (id or slug). Throws {@link Blocked} when the gateway
+     * refuses (not a registered member, too deep, too many sub-agents in this run, a loop or a policy),
+     * waits for a person when approval is needed, and returns the sub-agent's context.
+     */
+    public Delegation delegate(String targetAgent, String traceId) {
+        DecideRequest r = DecideRequest.delegate(targetAgent);
+        if (traceId != null) r.traceId(traceId);
+        Decision d = check(r);
+        Delegation ctx = d.delegation != null && d.delegation.headers != null ? Delegation.fromHeaders(d.delegation.headers) : null;
+        if (ctx == null) throw new Blocked(d.copyWith("deny", List.of("gateway returned no delegation context")));
+        return ctx;
     }
 
     /** Asks for a decision without enforcing it. */
@@ -153,6 +192,7 @@ public final class Gateway {
         private boolean failOpen;
         private HttpClient http;
         private Sleeper sleeper;
+        private Delegation delegation;
 
         public Builder url(String u) { this.url = u; return this; }
         public Builder agentKey(String k) { this.agentKey = k; return this; }
@@ -161,6 +201,8 @@ public final class Gateway {
         public Builder failOpen(boolean f) { this.failOpen = f; return this; }
         public Builder httpClient(HttpClient c) { this.http = c; return this; }
         Builder sleeper(Sleeper s) { this.sleeper = s; return this; }
+        /** Set when this agent works for another agent (multi-agent systems). */
+        public Builder delegation(Delegation d) { this.delegation = d; return this; }
         public Gateway build() { return new Gateway(this); }
     }
 }

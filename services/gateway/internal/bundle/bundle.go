@@ -55,6 +55,38 @@ type Agent struct {
 	Contract       Contract `json:"contract"`
 	CostMTD        float64  `json:"cost_mtd"`
 	Keys           []Key    `json:"keys"`
+	// Multi-agent systems: sub-agents this agent may delegate to, agents that delegate to it,
+	// and its delegation limits (ids, from the registry).
+	Members       []string   `json:"members"`
+	Orchestrators []string   `json:"orchestrators"`
+	Delegation    Delegation `json:"delegation"`
+}
+
+// Delegation limits of an orchestrator. Zero values mean the platform defaults.
+type Delegation struct {
+	MaxDepth      int  `json:"max_depth"`
+	MaxFanOut     int  `json:"max_fan_out"`
+	AllowUnlisted bool `json:"allow_unlisted"`
+}
+
+// Platform defaults, matching the control plane's.
+const (
+	DefaultMaxDepth  = 3
+	DefaultMaxFanOut = 10
+)
+
+func (d Delegation) Depth() int {
+	if d.MaxDepth <= 0 {
+		return DefaultMaxDepth
+	}
+	return d.MaxDepth
+}
+
+func (d Delegation) FanOut() int {
+	if d.MaxFanOut <= 0 {
+		return DefaultMaxFanOut
+	}
+	return d.MaxFanOut
 }
 
 type Policy struct {
@@ -161,6 +193,14 @@ func Compile(ctx context.Context, rev int64, digest string, m *Manifest) *Tenant
 		}
 	}
 	return t
+}
+
+// Lookup finds an agent of this tenant by id or slug.
+func (t *Tenant) Lookup(ref string) *Agent {
+	if a := t.Agents[ref]; a != nil {
+		return a
+	}
+	return t.BySlug[ref]
 }
 
 // Stale reports whether the bundle is older than the tenant's staleness limit.

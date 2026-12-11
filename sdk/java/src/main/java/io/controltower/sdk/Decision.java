@@ -20,6 +20,8 @@ public final class Decision {
     @JsonProperty("approval") public Approval approval;
     @JsonProperty("retry_after_s") public Integer retryAfterS;
     @JsonProperty("bundle_revision") public Long bundleRevision;
+    /** Multi-agent systems: the delegation the gateway checked; for phase delegate, the sub-agent's headers. */
+    @JsonProperty("delegation") public DelegationInfo delegation;
 
     /** True when the call may proceed (possibly re-routed or with redacted content). */
     public boolean allowed() { return PROCEEDS.contains(decision); }
@@ -28,7 +30,7 @@ public final class Decision {
         Decision d = new Decision();
         d.decisionId = decisionId; d.decision = newDecision; d.reasons = newReasons; d.targetModel = targetModel;
         d.redactedContent = redactedContent; d.redactEntities = redactEntities; d.approval = approval; d.retryAfterS = retryAfterS;
-        d.bundleRevision = bundleRevision;
+        d.bundleRevision = bundleRevision; d.delegation = delegation;
         return d;
     }
 
@@ -51,5 +53,16 @@ public final class Decision {
         @JsonProperty("timeout_s") public Integer timeoutS;
         @JsonProperty("on_timeout") public String onTimeout;
         @JsonProperty("extra") public Map<String, Object> extra;
+    }
+
+    /** The delegation the gateway checked. */
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static final class DelegationInfo {
+        @JsonProperty("parent_agent") public String parentAgent;
+        @JsonProperty("root_agent") public String rootAgent;
+        @JsonProperty("target_agent") public String targetAgent;
+        @JsonProperty("depth") public int depth;
+        @JsonProperty("declared") public boolean declared;
+        @JsonProperty("headers") public Map<String, String> headers;
     }
 }

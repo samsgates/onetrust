@@ -16,11 +16,24 @@ public sealed record Decision
     [JsonPropertyName("approval")] public ApprovalInfo? Approval { get; init; }
     [JsonPropertyName("retry_after_s")] public int? RetryAfterS { get; init; }
     [JsonPropertyName("bundle_revision")] public long? BundleRevision { get; init; }
+    /// <summary>Multi-agent systems: the delegation the gateway checked; for phase delegate, the sub-agent's headers.</summary>
+    [JsonPropertyName("delegation")] public DelegationInfo? Delegation { get; init; }
 
     /// <summary>True when the call may proceed (possibly re-routed or with redacted content).</summary>
     [JsonIgnore] public bool Allowed => Proceeds.Contains(Result);
 
     public override string ToString() => Reasons.Count == 0 ? Result : $"{Result}: {string.Join("; ", Reasons)}";
+
+    /// <summary>The delegation the gateway checked.</summary>
+    public sealed record DelegationInfo
+    {
+        [JsonPropertyName("parent_agent")] public string? ParentAgent { get; init; }
+        [JsonPropertyName("root_agent")] public string? RootAgent { get; init; }
+        [JsonPropertyName("target_agent")] public string? TargetAgent { get; init; }
+        [JsonPropertyName("depth")] public int Depth { get; init; }
+        [JsonPropertyName("declared")] public bool Declared { get; init; }
+        [JsonPropertyName("headers")] public Dictionary<string, string>? Headers { get; init; }
+    }
 
     /// <summary>An approval hold: the call waits for a person.</summary>
     public sealed record ApprovalInfo
@@ -47,10 +60,14 @@ public sealed record DecideRequest
     public IReadOnlyDictionary<string, object?>? Resource { get; init; }
     public string? TraceId { get; init; }
     public IReadOnlyDictionary<string, object?>? Context { get; init; }
+    /// <summary>Phase delegate: the sub-agent (id or slug) about to receive work.</summary>
+    public string? TargetAgent { get; init; }
 
     public static DecideRequest ModelCall(string model, params string[] content) => new() { Phase = "model_call", Model = model, Content = content.Length > 0 ? content : null };
     public static DecideRequest ToolCall(string tool, string? operation = null, IReadOnlyDictionary<string, object?>? resource = null) => new() { Phase = "tool_call", Tool = tool, Operation = operation, Resource = resource };
     public static DecideRequest Output(params string[] content) => new() { Phase = "output", Content = content };
+    public static DecideRequest Delegate(string targetAgent) => string.IsNullOrWhiteSpace(targetAgent)
+        ? throw new ArgumentException("phase delegate needs a target agent") : new() { Phase = "delegate", TargetAgent = targetAgent };
 
     internal Dictionary<string, object?> ToJson()
     {
@@ -63,6 +80,7 @@ public sealed record DecideRequest
         if (Resource is not null) body["resource"] = Resource;
         if (TraceId is not null) body["trace_id"] = TraceId;
         if (Context is not null) body["context"] = Context;
+        if (TargetAgent is not null) body["target_agent"] = TargetAgent;
         return body;
     }
 }

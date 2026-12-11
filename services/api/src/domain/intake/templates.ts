@@ -23,6 +23,77 @@ export const INTAKE_TEMPLATES: IntakeTemplate[] = [
   { category: 'CHGA', label: 'Change agent', questions: ['change_targets', 'human_merge_confirmed'], default_policies: ['proposals-only'], kpi_template: 'chg.accepted_change_value' }
 ];
 
+/**
+ * One entry of the multi-agent template's `member_agents` answer: an existing agent (id or
+ * slug) or a new sub-agent to register with the orchestrator. Plain strings name an
+ * existing agent by slug or name, or else a new agent.
+ */
+export interface MemberAnswer {
+  agent_id?: string;
+  name?: string;
+  purpose?: string;
+  category?: string;
+  platform?: string;
+  role?: string;
+  autonomy_level?: number;
+  tools?: string[];
+  models?: string[];
+}
+
+const CATEGORY_CODES = new Set(['CONV', 'TASK', 'AUTO', 'MAS', 'RPA', 'CODE', 'DATA', 'GOVA', 'GRDA', 'OBSA', 'VALA', 'CHGA']);
+
+/** Normalise the member_agents answer; returns the entries and any problems found. */
+export function parseMemberAnswers(v: unknown): { members: MemberAnswer[]; errors: string[] } {
+  const errors: string[] = [];
+  const members: MemberAnswer[] = [];
+  const list = typeof v === 'string' ? v.split(/[\n,;]+/).map((x) => x.trim()).filter(Boolean) : Array.isArray(v) ? v : v === undefined || v === null ? [] : [v];
+  for (const [i, raw] of list.entries()) {
+    if (typeof raw === 'string') {
+      if (raw.trim()) members.push({ name: raw.trim() });
+      continue;
+    }
+    if (!raw || typeof raw !== 'object') { errors.push(`member ${i + 1}: expected a name or an object`); continue; }
+    const r = raw as Record<string, unknown>;
+    const m: MemberAnswer = {};
+    if (typeof r.agent_id === 'string' && r.agent_id.trim()) m.agent_id = r.agent_id.trim();
+    if (typeof r.name === 'string' && r.name.trim()) m.name = r.name.trim().slice(0, 200);
+    if (typeof r.purpose === 'string') m.purpose = r.purpose.slice(0, 2000);
+    if (typeof r.category === 'string') {
+      if (CATEGORY_CODES.has(r.category)) m.category = r.category; else errors.push(`member ${i + 1}: unknown category ${r.category}`);
+    }
+    if (typeof r.platform === 'string' && r.platform.length >= 2) m.platform = r.platform.slice(0, 60);
+    if (typeof r.role === 'string' && /^[a-z0-9][a-z0-9_ -]{0,59}$/.test(r.role)) m.role = r.role;
+    if (r.autonomy_level !== undefined) {
+      const n = Number(r.autonomy_level);
+      if (Number.isInteger(n) && n >= 0 && n <= 4) m.autonomy_level = n; else errors.push(`member ${i + 1}: autonomy_level must be 0 to 4`);
+    }
+    if (Array.isArray(r.tools)) m.tools = r.tools.filter((t): t is string => typeof t === 'string').slice(0, 200);
+    if (Array.isArray(r.models)) m.models = r.models.filter((t): t is string => typeof t === 'string').slice(0, 20);
+    if (!m.agent_id && !m.name) { errors.push(`member ${i + 1}: needs an agent_id or a name`); continue; }
+    members.push(m);
+  }
+  return { members, errors };
+}
+
+/** Delegation limits from the delegation_rules answer: an object, or text such as "depth 2, fan-out 4". */
+export function parseDelegationRules(v: unknown): { max_depth?: number; max_fan_out?: number; allow_unlisted?: boolean } | null {
+  const clamp = (n: unknown, lo: number, hi: number) => { const x = Number(n); return Number.isInteger(x) && x >= lo && x <= hi ? x : undefined; };
+  if (v && typeof v === 'object' && !Array.isArray(v)) {
+    const r = v as Record<string, unknown>;
+    const out = { max_depth: clamp(r.max_depth, 1, 10), max_fan_out: clamp(r.max_fan_out, 1, 200), allow_unlisted: typeof r.allow_unlisted === 'boolean' ? r.allow_unlisted : undefined };
+    const clean = Object.fromEntries(Object.entries(out).filter(([, x]) => x !== undefined));
+    return Object.keys(clean).length ? clean : null;
+  }
+  if (typeof v === 'string') {
+    const depth = /depth\D{0,12}(\d+)/i.exec(v)?.[1];
+    const fan = /fan[- ]?out\D{0,12}(\d+)/i.exec(v)?.[1];
+    const out = { max_depth: clamp(depth, 1, 10), max_fan_out: clamp(fan, 1, 200) };
+    const clean = Object.fromEntries(Object.entries(out).filter(([, x]) => x !== undefined));
+    return Object.keys(clean).length ? clean : null;
+  }
+  return null;
+}
+
 export const templateFor = (category: string): IntakeTemplate => INTAKE_TEMPLATES.find((t) => t.category === category) ?? INTAKE_TEMPLATES[1];
 
 /** Default tenant questionnaire with branching (FR-INTK-02). */

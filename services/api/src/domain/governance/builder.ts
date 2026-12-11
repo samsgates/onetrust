@@ -8,7 +8,7 @@ import { z } from 'zod';
 export const builderSchema = z.object({
   rule: z.string().regex(/^[a-z0-9_]{2,60}$/),
   when: z.object({
-    phase: z.enum(['model_call', 'tool_call', 'output']).optional(),
+    phase: z.enum(['model_call', 'tool_call', 'output', 'delegate']).optional(),
     tools: z.array(z.string()).optional(),
     operation: z.enum(['read', 'write']).optional(),
     resource_priority: z.number().int().optional(),
@@ -17,7 +17,10 @@ export const builderSchema = z.object({
     data_labels: z.array(z.string()).optional(),
     detector: z.object({ name: z.string().regex(/^[a-z_]+$/), gte: z.number().min(0).max(1) }).optional(),
     cost_cap_pct_gte: z.number().min(0).max(10).optional(),
-    tool_not_allowlisted: z.boolean().optional()
+    tool_not_allowlisted: z.boolean().optional(),
+    // Multi-agent systems: the call is part of a delegation at or below this depth, or to an unregistered member.
+    delegation_depth_gte: z.number().int().min(1).max(10).optional(),
+    undeclared_delegation: z.boolean().optional()
   }),
   then: z.object({
     result: z.enum(['deny', 'redact', 'transform', 'require_approval', 'route', 'throttle']),
@@ -51,6 +54,8 @@ export function builderToRego(key: string, rules: BuilderRule[]): string {
     if (w.detector) cond.push(`input.input.detectors.${w.detector.name} >= ${w.detector.gte}`);
     if (w.cost_cap_pct_gte !== undefined) cond.push(`input.agent.contract.cost_cap_monthly > 0`, `input.context.cost_mtd >= ${w.cost_cap_pct_gte} * input.agent.contract.cost_cap_monthly`);
     if (w.tool_not_allowlisted) cond.push(`input.phase == "tool_call"`, `not input.action.tool in {t | some t in input.agent.tools}`);
+    if (w.delegation_depth_gte !== undefined) cond.push(`input.delegation.present == true`, `input.delegation.depth >= ${w.delegation_depth_gte}`);
+    if (w.undeclared_delegation) cond.push(`input.delegation.present == true`, `input.delegation.declared == false`);
     if (!cond.length) cond.push('true');
     const t = r.then;
     const out: Record<string, unknown> = { result: t.result, rule: r.rule };

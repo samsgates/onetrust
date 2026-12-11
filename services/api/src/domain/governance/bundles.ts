@@ -5,11 +5,12 @@ import { sha256 } from '../../lib/crypto.js';
 import { signer } from '../../services/signing.js';
 import { policyAppliesTo } from '../registry/service.js';
 import { brand } from '../../brand.js';
+import { effectiveDelegation } from '../registry/members.js';
 
 /**
  * Build the signed bundle gateways load (section 7.2, threat "policy tampering in transit"):
  * active policies, the agent directory (identity, tier, autonomy, bound policies, contract cap,
- * month-to-date cost, key hashes), running experiments. Gateways verify the Ed25519 signature
+ * month-to-date cost, key hashes, sub-agent members and delegation limits), running experiments. Gateways verify the Ed25519 signature
  * with a public key configured on the gateway itself before loading.
  */
 export async function buildBundle(db: Db, tenantId: string): Promise<{ revision: number; sha256: string; changed: boolean }> {
@@ -18,7 +19,9 @@ export async function buildBundle(db: Db, tenantId: string): Promise<{ revision:
     WHERE p.status = 'active' AND p.mode <> 'off' ORDER BY p.key`);
   const agents = await many(db, `SELECT a.agent_id, a.slug, a.name, a.lifecycle_state, a.risk_tier, a.autonomy_level, a.category, a.bu_id, a.platform,
       a.tools, a.models, a.policy_keys, a.fallback_model, a.approval_channel, a.timezone, a.integration_depth, a.data_classes, a.sampling_rate,
-      a.content_capture, a.current_version_id,
+      a.content_capture, a.current_version_id, a.delegation,
+      coalesce((SELECT array_agg(m.member_agent_id::text ORDER BY m.member_agent_id) FROM agent_member m WHERE m.parent_agent_id = a.agent_id), '{}') AS members,
+      coalesce((SELECT array_agg(m.parent_agent_id::text ORDER BY m.parent_agent_id) FROM agent_member m WHERE m.member_agent_id = a.agent_id), '{}') AS orchestrators,
       c.cost_cap_monthly, c.currency,
       coalesce((SELECT sum((s.cost_by_component->>'model')::numeric + coalesce((s.cost_by_component->>'cloud')::numeric, 0))
                 FROM value_snapshot s WHERE s.agent_id = a.agent_id AND s.period_date >= date_trunc('month', now())::date), 0) AS cost_mtd
@@ -44,7 +47,9 @@ export async function buildBundle(db: Db, tenantId: string): Promise<{ revision:
       fallback_model: a.fallback_model ?? '', approval_channel: a.approval_channel ?? '', timezone: a.timezone, depth: a.integration_depth,
       data_classes: a.data_classes, sampling_rate: Number(a.sampling_rate), content_capture: a.content_capture,
       contract: { cost_cap_monthly: a.cost_cap_monthly === null ? 0 : Number(a.cost_cap_monthly), currency: a.currency ?? 'USD' },
-      cost_mtd: Number(a.cost_mtd), keys: keysBy.get(a.agent_id) ?? []
+      cost_mtd: Number(a.cost_mtd), keys: keysBy.get(a.agent_id) ?? [],
+      // Multi-agent systems: who this agent may delegate to, who delegates to it, and its limits.
+      members: a.members, orchestrators: a.orchestrators, delegation: effectiveDelegation(a.delegation)
     })),
     experiments: experiments.map((e) => ({ experiment_id: e.experiment_id, agent_id: e.agent_id, variants: e.variants, guard: e.guard }))
   };

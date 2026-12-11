@@ -22,6 +22,7 @@ class GatewayTest {
     HttpServer server;
     final List<String> bodies = Collections.synchronizedList(new ArrayList<>());
     final List<String> keys = Collections.synchronizedList(new ArrayList<>());
+    final List<String> parents = Collections.synchronizedList(new ArrayList<>());
     final Deque<String> decideAnswers = new ConcurrentLinkedDeque<>();
     final Deque<String> holdAnswers = new ConcurrentLinkedDeque<>();
     String base;
@@ -33,6 +34,7 @@ class GatewayTest {
             String body = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
             bodies.add(ex.getRequestURI().getPath() + " " + body);
             keys.add(String.valueOf(ex.getRequestHeaders().getFirst("x-agent-key")) + "|" + ex.getRequestHeaders().getFirst("authorization"));
+            parents.add(String.valueOf(ex.getRequestHeaders().getFirst("x-agent-parent")) + "|" + ex.getRequestHeaders().getFirst("x-agent-delegation-depth"));
             String path = ex.getRequestURI().getPath();
             String out;
             int code = 200;
@@ -139,6 +141,25 @@ class GatewayTest {
         assertTrue(bodies.get(0).startsWith("/v1/events ") && bodies.get(0).contains("\"outcome_ref\":\"run-1\""), bodies.get(0));
         assertTrue(bodies.get(1).startsWith("/v1/hitl-records ") && bodies.get(1).contains("\"kind\":\"review\""), bodies.get(1));
         assertEquals("null|Bearer sk.c.s", keys.get(0));
+    }
+
+    @Test
+    void delegatesAndSubAgentCarriesTheContext() {
+        decideAnswers.add("{\"decision\":\"allow\",\"reasons\":[],\"delegation\":{\"parent_agent\":\"orch\",\"root_agent\":\"orch\",\"target_agent\":\"researcher\",\"depth\":1,\"declared\":true,"
+            + "\"headers\":{\"x-agent-parent\":\"orch\",\"x-agent-root\":\"orch\",\"x-agent-delegation-depth\":\"1\",\"x-agent-delegation-chain\":\"orch\"}}}");
+        Delegation ctx = gw().delegate("researcher", "run-1");
+        assertTrue(bodies.get(0).contains("\"phase\":\"delegate\"") && bodies.get(0).contains("\"target_agent\":\"researcher\""), bodies.get(0));
+        assertEquals("orch", ctx.parentAgent);
+        assertEquals(1, ctx.depth);
+        Gateway sub = gw().forSubAgent("ak_sub.secret", ctx);
+        sub.decide(DecideRequest.modelCall("gpt-4.1"));
+        assertEquals("ak_sub.secret|null", keys.get(1));
+        assertEquals("orch|1", parents.get(1));
+        assertEquals("orch", sub.proxyHeaders().get("x-agent-parent"));
+        decideAnswers.add("{\"decision\":\"deny\",\"reasons\":[\"delegation_depth_exceeded\"]}");
+        assertThrows(Blocked.class, () -> gw().delegate("deep", null));
+        assertNull(Delegation.fromHeaders(Map.of()));
+        assertEquals("b", Delegation.fromHeaders(Map.of("X-Agent-Delegation-Chain", "a,b")).parentAgent);
     }
 
     @Test

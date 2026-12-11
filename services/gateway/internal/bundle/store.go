@@ -246,6 +246,16 @@ func (s *Store) syncPrices(ctx context.Context) {
 	}
 }
 
+// SetPrice sets one model price (tests and manual overrides); the next refresh replaces it.
+func (s *Store) SetPrice(tenantID, model string, p control.ModelPrice) {
+	all := map[string]control.ModelPrice{}
+	for k, v := range *s.prices.Load() {
+		all[k] = v
+	}
+	all[tenantID+"|"+model] = p
+	s.prices.Store(&all)
+}
+
 // Price returns the model price for a tenant, if known.
 func (s *Store) Price(tenantID, model string) (control.ModelPrice, bool) {
 	m := *s.prices.Load()

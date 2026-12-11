@@ -15,12 +15,18 @@ public final class DecideRequest {
     Map<String, Object> resource;
     String traceId;
     Map<String, Object> context;
+    String targetAgent;
 
     private DecideRequest(String phase) { this.phase = phase; }
 
     public static DecideRequest modelCall(String model) { DecideRequest r = new DecideRequest("model_call"); r.model = model; return r; }
     public static DecideRequest toolCall(String tool) { DecideRequest r = new DecideRequest("tool_call"); r.tool = tool; return r; }
     public static DecideRequest output() { return new DecideRequest("output"); }
+    /** Before handing work to a sub-agent (id or slug). */
+    public static DecideRequest delegate(String targetAgent) {
+        if (targetAgent == null || targetAgent.isBlank()) throw new IllegalArgumentException("phase delegate needs a target agent");
+        DecideRequest r = new DecideRequest("delegate"); r.targetAgent = targetAgent; return r;
+    }
 
     /** read or write; inferred from the tool name by the gateway when omitted. */
     public DecideRequest operation(String op) { this.operation = op; return this; }
@@ -44,6 +50,7 @@ public final class DecideRequest {
         if (resource != null) body.put("resource", resource);
         if (traceId != null) body.put("trace_id", traceId);
         if (context != null) body.put("context", context);
+        if (targetAgent != null) body.put("target_agent", targetAgent);
         return body;
     }
 }

@@ -414,7 +414,7 @@ func (s *Server) readObject(w http.ResponseWriter, r *http.Request) (map[string]
 
 func (s *Server) governModel(w http.ResponseWriter, r *http.Request, t *bundle.Tenant, a *bundle.Agent, mc modelCall) {
 	up, m, model := mc.up, mc.body, mc.model
-	req := DecideRequest{Phase: "model_call", Model: model, TraceID: traceID(r)}
+	req := DecideRequest{Phase: "model_call", Model: model, TraceID: traceID(r), Delegation: delegationFrom(r)}
 	if mc.textKeys == nil {
 		req.Content = collectText(m)
 	} else {
@@ -476,7 +476,7 @@ func (s *Server) governModel(w http.ResponseWriter, r *http.Request, t *bundle.T
 	isSSE := strings.HasPrefix(ct, "text/event-stream")
 	isES := strings.HasPrefix(ct, "application/vnd.amazon.eventstream")
 	if res.StatusCode < 300 && (isSSE || isES) {
-		s.streamModel(w, r, t, a, up, model, req.TraceID, res, isES)
+		s.streamModel(w, r, t, a, up, model, req, res, isES)
 		return
 	}
 	respRaw, err := io.ReadAll(io.LimitReader(res.Body, 64<<20))
@@ -497,10 +497,10 @@ func (s *Server) governModel(w http.ResponseWriter, r *http.Request, t *bundle.T
 		return
 	}
 	in, out := usageOf(resp)
-	s.accrue(t, a, model, in, out)
+	s.accrue(t, billTo(t, a, req.Delegation), model, in, out)
 	// Output phase.
 	texts := collectText(resp)
-	oo := s.Engine.Decide(r.Context(), t, a, DecideRequest{Phase: "output", Model: model, Content: texts, TraceID: req.TraceID})
+	oo := s.Engine.Decide(r.Context(), t, a, DecideRequest{Phase: "output", Model: model, Content: texts, TraceID: req.TraceID, Delegation: req.Delegation})
 	s.observe(oo, "output")
 	w.Header().Set("x-guardrail-output-decision", oo.Decision)
 	switch {
@@ -518,7 +518,7 @@ func (s *Server) governModel(w http.ResponseWriter, r *http.Request, t *bundle.T
 }
 
 // streamModel relays a streamed model response with output policies applied per window.
-func (s *Server) streamModel(w http.ResponseWriter, r *http.Request, t *bundle.Tenant, a *bundle.Agent, up config.Upstream, model, trace string, res *http.Response, eventStream bool) {
+func (s *Server) streamModel(w http.ResponseWriter, r *http.Request, t *bundle.Tenant, a *bundle.Agent, up config.Upstream, model string, req DecideRequest, res *http.Response, eventStream bool) {
 	w.Header().Del("content-length")
 	w.Header().Set("x-guardrail-output-check", s.Cfg.StreamOutputCheck)
 	w.WriteHeader(res.StatusCode)
@@ -554,7 +554,7 @@ func (s *Server) streamModel(w http.ResponseWriter, r *http.Request, t *bundle.T
 		if g.window < 0 {
 			return Outcome{Decision: "allow"}
 		}
-		oo := s.Engine.Decide(r.Context(), t, a, DecideRequest{Phase: "output", Model: model, Content: []string{text}, TraceID: trace})
+		oo := s.Engine.Decide(r.Context(), t, a, DecideRequest{Phase: "output", Model: model, Content: []string{text}, TraceID: req.TraceID, Delegation: req.Delegation})
 		s.observe(oo, "output")
 		return oo
 	}
@@ -570,7 +570,7 @@ func (s *Server) streamModel(w http.ResponseWriter, r *http.Request, t *bundle.T
 	} else {
 		relaySSE(res.Body, g, flush, func(e *sseEvent) { meter(e.obj) })
 	}
-	s.accrue(t, a, model, maxIn, maxOut)
+	s.accrue(t, billTo(t, a, req.Delegation), model, maxIn, maxOut)
 }
 
 func query(r *http.Request) string {
@@ -661,7 +661,7 @@ func (s *Server) proxyMCP(w http.ResponseWriter, r *http.Request) {
 		if meta, ok := params["_meta"].(map[string]any); ok {
 			op, _ = meta["operation"].(string)
 		}
-		req := DecideRequest{Phase: "tool_call", Action: Action{Tool: tool, Operation: op}, Resource: args, Content: content, TraceID: traceID(r)}
+		req := DecideRequest{Phase: "tool_call", Action: Action{Tool: tool, Operation: op}, Resource: args, Content: content, TraceID: traceID(r), Delegation: delegationFrom(r)}
 		o := s.Engine.Decide(r.Context(), t, a, req)
 		s.observe(o, "tool_call")
 		blocked := false
@@ -707,7 +707,7 @@ func (s *Server) proxyMCP(w http.ResponseWriter, r *http.Request) {
 		}
 		var content []string
 		collectAll(rm["result"], &content)
-		oo := s.Engine.Decide(r.Context(), t, a, DecideRequest{Phase: "output", Action: Action{Tool: tool}, Content: content, TraceID: traceID(r)})
+		oo := s.Engine.Decide(r.Context(), t, a, DecideRequest{Phase: "output", Action: Action{Tool: tool}, Content: content, TraceID: traceID(r), Delegation: delegationFrom(r)})
 		s.observe(oo, "output")
 		switch {
 		case oo.Decision == "deny" || oo.Decision == "throttle" || oo.Decision == "require_approval":

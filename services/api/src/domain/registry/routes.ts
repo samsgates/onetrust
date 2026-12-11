@@ -11,6 +11,8 @@ import { enqueue } from '../../services/jobs.js';
 import { agentInput, createAgent, getAgent, transitionAgent, updateAgent, effectivePolicyKeys } from './service.js';
 import { STATES } from './lifecycle.js';
 import { importAgents } from './import.js';
+import { addMember, declaredTree, effectiveDelegation, listMembers, listOrchestrators, memberRef, removeMember, setMembers } from './members.js';
+import { telemetry } from '../../services/clickhouse.js';
 
 export const AGENT_FIELDS: Record<string, FieldSpec> = {
   name: { column: 'a.name', type: 'text' }, platform: { column: 'a.platform', type: 'text' },
@@ -21,7 +23,10 @@ export const AGENT_FIELDS: Record<string, FieldSpec> = {
   has_contract: { column: "EXISTS (SELECT 1 FROM intent_contract c WHERE c.agent_id = a.agent_id AND c.status = 'approved')", type: 'bool' },
   data_classes: { column: 'a.data_classes', type: 'text[]' }, tools: { column: 'a.tools', type: 'text[]' },
   models: { column: 'a.models', type: 'text[]' }, created_at: { column: 'a.created_at', type: 'date' },
-  recertify_due: { column: 'a.recertify_due', type: 'date' }, cost_centre: { column: 'a.cost_centre', type: 'text' }
+  recertify_due: { column: 'a.recertify_due', type: 'date' }, cost_centre: { column: 'a.cost_centre', type: 'text' },
+  // Multi-agent systems: orchestrators have members; members have one or more orchestrators.
+  is_orchestrator: { column: 'EXISTS (SELECT 1 FROM agent_member m WHERE m.parent_agent_id = a.agent_id)', type: 'bool' },
+  is_member: { column: 'EXISTS (SELECT 1 FROM agent_member m WHERE m.member_agent_id = a.agent_id)', type: 'bool' }
 };
 
 const SORTS: Record<string, string> = { name: 'a.name', created_at: 'a.created_at', risk_tier: 'a.risk_tier', net_value: 'coalesce(v.net_value, -1e15)' };
@@ -62,6 +67,8 @@ export function registryRoutes(r: Router) {
                a.bu_id, bu.name AS bu_name, a.owner_id, o.display_name AS owner_name, o.status AS owner_status, a.recertify_due,
                v.net_value, v.pct_target, v.confidence, v.estimated,
                (SELECT count(*) FROM finding fi WHERE fi.agent_id = a.agent_id AND fi.status = 'open')::int AS open_findings,
+               (SELECT count(*) FROM agent_member m WHERE m.parent_agent_id = a.agent_id)::int AS member_count,
+               (SELECT coalesce(array_agg(p.name ORDER BY p.name), '{}') FROM agent_member m JOIN agent p ON p.agent_id = m.parent_agent_id WHERE m.member_agent_id = a.agent_id) AS member_of,
                EXISTS (SELECT 1 FROM intent_contract c WHERE c.agent_id = a.agent_id AND c.status = 'approved') AS has_contract
         FROM agent a
         LEFT JOIN business_unit bu ON bu.bu_id = a.bu_id
@@ -126,8 +133,9 @@ export function registryRoutes(r: Router) {
       one(db, `SELECT * FROM risk_assessment WHERE agent_id = $1 ORDER BY created_at DESC LIMIT 1`, [a.agent_id])
     ]);
     const policies = await effectivePolicyKeys(db, a);
+    const [members, orchestrators] = await Promise.all([listMembers(db, a.agent_id), listOrchestrators(db, a.agent_id)]);
     return {
-      ...a, current_version: version, platform_links: links, owner, tech_owner: techOwner, business_unit: bu, contract, open_findings: findings,
+      ...a, members, orchestrators, delegation_effective: effectiveDelegation(a.delegation), current_version: version, platform_links: links, owner, tech_owner: techOwner, business_unit: bu, contract, open_findings: findings,
       value_mtd: value?.net_value === null ? null : value, effective_policies: policies, latest_assessment: assessment,
       status: valueStatus({ ...value, has_contract: !!contract, lifecycle_state: a.lifecycle_state }),
       status_sentence: statusSentence(a, value, contract)
@@ -174,6 +182,55 @@ export function registryRoutes(r: Router) {
     }
     return { nodes: [...nodes.values()], edges: [...out, ...inbound].map((d) => ({ from: `${d.from_type}:${d.from_id}`, to: `${d.to_type}:${d.to_id}`, relation: d.relation })) };
   }));
+
+  // Multi-agent systems: the sub-agents an orchestrator (harness) may delegate to.
+  r.route('GET', '/v1/agents/:id/members', 'agents:read', async (ctx) => ctx.tx(async (db) => {
+    const a = await getAgent(db, ctx.params.id);
+    assertBuAccess(ctx.p, 'agents:read', a.bu_id);
+    const [members, orchestrators] = await Promise.all([listMembers(db, a.agent_id), listOrchestrators(db, a.agent_id)]);
+    return { agent_id: a.agent_id, delegation: a.delegation ?? {}, delegation_effective: effectiveDelegation(a.delegation), members, orchestrators };
+  }));
+
+  r.route('PUT', '/v1/agents/:id/members', 'agents:write', async (ctx) => {
+    const b = ctx.body(z.object({ members: z.array(memberRef).max(200) }));
+    return ctx.tx(async (db) => {
+      const a = await getAgent(db, ctx.params.id);
+      assertBuAccess(ctx.p, 'agents:write', a.bu_id);
+      return { items: await setMembers(db, ctx.tenantId, a.agent_id, b.members, ctx.actor) };
+    });
+  });
+
+  r.route('POST', '/v1/agents/:id/members', 'agents:write', async (ctx) => {
+    const b = ctx.body(memberRef);
+    return ctx.tx(async (db) => {
+      const a = await getAgent(db, ctx.params.id);
+      assertBuAccess(ctx.p, 'agents:write', a.bu_id);
+      return { items: await addMember(db, ctx.tenantId, a.agent_id, b, ctx.actor) };
+    });
+  }, { status: 201 });
+
+  r.route('DELETE', '/v1/agents/:id/members/:memberId', 'agents:write', async (ctx) => ctx.tx(async (db) => {
+    const a = await getAgent(db, ctx.params.id);
+    assertBuAccess(ctx.p, 'agents:write', a.bu_id);
+    await removeMember(db, ctx.tenantId, a.agent_id, ctx.params.memberId, ctx.actor);
+    return undefined;
+  }));
+
+  // Agent-to-agent call graph: declared links merged with delegations observed in telemetry.
+  r.route('GET', '/v1/agents/:id/call-graph', 'agents:read', async (ctx) => {
+    const q = ctx.query(z.object({ hours: z.coerce.number().int().min(1).max(24 * 90).default(24 * 7) }));
+    const { a, tree } = await ctx.tx(async (db) => {
+      const a = await getAgent(db, ctx.params.id);
+      assertBuAccess(ctx.p, 'agents:read', a.bu_id);
+      return { a, tree: await declaredTree(db, a.agent_id) };
+    });
+    const observed = await telemetry().query<any>(`SELECT parent_agent_id, toString(agent_id) AS agent_id, sum(runs) AS runs, sum(errors) AS errors, sum(tokens) AS tokens,
+        sum(cost) AS cost, sum(duration_sum) AS duration_sum, max(max_depth) AS max_depth, max(hour) AS last_seen
+      FROM agent_edges_hourly WHERE tenant_id = {tenant_id:UUID} AND hour >= now() - toIntervalHour({hours:UInt32})
+        AND (root_agent_id = {agent:String} OR parent_agent_id = {agent:String} OR agent_id = {agent:UUID})
+      GROUP BY parent_agent_id, agent_id ORDER BY runs DESC LIMIT 2000`, { tenant_id: ctx.tenantId, hours: q.hours, agent: a.agent_id });
+    return ctx.tx(async (db) => callGraph(db, a, tree, observed, q.hours));
+  });
 
   r.route('GET', '/v1/impact', 'agents:read', async (ctx) => {
     const q = ctx.query(z.object({ type: z.enum(['model', 'tool', 'data_source', 'agent']), id: z.string().min(1) }));
@@ -349,6 +406,50 @@ export function registryRoutes(r: Router) {
       [ctx.tenantId, b.provider, b.name, b.version ?? null, b.input_price_per_1k, b.output_price_per_1k, b.currency, b.tier, b.deprecation_date ?? null]));
   });
   r.route('GET', '/v1/tools', 'agents:read', async (ctx) => ctx.tx(async (db) => ({ items: await many(db, `SELECT * FROM tool ORDER BY name`) })));
+}
+
+const num = (v: unknown) => Number(v ?? 0);
+
+/** Merge declared member links with observed agent-to-agent calls. Observed calls on undeclared links are flagged. */
+export async function callGraph(db: any, root: any, tree: { nodes: any[]; edges: any[] }, observed: any[], hours: number) {
+  const nodes = new Map<string, any>(tree.nodes.map((n) => [n.agent_id, { ...n, declared: true }]));
+  const edges = new Map<string, any>();
+  for (const e of tree.edges) edges.set(`${e.from}>${e.to}`, { from: e.from, to: e.to, role: e.role, declared: true, observed: false, runs: 0, errors: 0, tokens: 0, cost: 0, avg_ms: null, last_seen: null });
+  for (const o of observed) {
+    const k = `${o.parent_agent_id}>${o.agent_id}`;
+    const e = edges.get(k) ?? { from: o.parent_agent_id, to: o.agent_id, role: null, declared: false, observed: true, runs: 0, errors: 0, tokens: 0, cost: 0, avg_ms: null, last_seen: null };
+    e.observed = true;
+    e.runs += num(o.runs); e.errors += num(o.errors); e.tokens += num(o.tokens); e.cost = Math.round((e.cost + num(o.cost)) * 1e6) / 1e6;
+    e.avg_ms = e.runs ? Math.round(num(o.duration_sum) / e.runs) : null;
+    e.max_depth = num(o.max_depth);
+    e.last_seen = o.last_seen ?? e.last_seen;
+    edges.set(k, e);
+  }
+  // Declared membership anywhere in the tenant also counts (a call observed under a different root).
+  const undeclared = [...edges.values()].filter((e) => !e.declared);
+  if (undeclared.length) {
+    const rows = await many(db, `SELECT parent_agent_id::text AS p, member_agent_id::text AS m, role FROM agent_member WHERE (parent_agent_id::text, member_agent_id::text) IN (SELECT * FROM unnest($1::text[], $2::text[]))`,
+      [undeclared.map((e) => e.from), undeclared.map((e) => e.to)]);
+    for (const r of rows) { const e = edges.get(`${r.p}>${r.m}`); if (e) { e.declared = true; e.role = r.role; } }
+  }
+  const missing = [...new Set([...edges.values()].flatMap((e) => [e.from, e.to]))].filter((id) => !nodes.has(id) && /^[0-9a-f-]{36}$/i.test(id));
+  if (missing.length) {
+    for (const n of await many(db, `SELECT agent_id, slug, name, category, platform, lifecycle_state, risk_tier, autonomy_level, delegation FROM agent WHERE agent_id = ANY($1::uuid[])`, [missing])) {
+      nodes.set(n.agent_id, { ...n, declared: false, depth: null });
+    }
+  }
+  const list = [...edges.values()];
+  return {
+    agent_id: root.agent_id, window_hours: hours, telemetry_available: telemetry().available(),
+    nodes: [...nodes.values()],
+    edges: list,
+    totals: {
+      delegated_runs: list.filter((e) => e.from === root.agent_id || tree.nodes.some((n) => n.agent_id === e.from)).reduce((s, e) => s + e.runs, 0),
+      delegated_cost: Math.round(list.filter((e) => e.observed).reduce((s, e) => s + e.cost, 0) * 100) / 100,
+      undeclared_edges: list.filter((e) => e.observed && !e.declared).length,
+      unused_members: list.filter((e) => e.declared && !e.observed).length
+    }
+  };
 }
 
 function parse<T extends z.ZodTypeAny>(s: T, v: unknown): z.infer<T> {

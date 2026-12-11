@@ -171,9 +171,16 @@ func (s *Server) decide(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, errBody("invalid JSON body"))
 		return
 	}
-	if req.Phase != "model_call" && req.Phase != "tool_call" && req.Phase != "output" {
-		writeJSON(w, 400, errBody("phase must be model_call, tool_call or output"))
+	if req.Phase != "model_call" && req.Phase != "tool_call" && req.Phase != "output" && req.Phase != "delegate" {
+		writeJSON(w, 400, errBody("phase must be model_call, tool_call, output or delegate"))
 		return
+	}
+	if req.Phase == "delegate" && strings.TrimSpace(req.TargetAgent) == "" {
+		writeJSON(w, 400, errBody("phase delegate needs target_agent (id or slug of the sub-agent)"))
+		return
+	}
+	if !req.Delegation.present() {
+		req.Delegation = delegationFrom(r)
 	}
 	if req.AgentID != "" && req.AgentID != a.AgentID {
 		writeJSON(w, 403, errBody("agent_id does not match the credential"))
@@ -205,6 +212,9 @@ func (s *Server) holdStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func holdTitle(req DecideRequest) string {
+	if req.Phase == "delegate" {
+		return "Approve delegation to " + req.TargetAgent
+	}
 	if req.Action.Tool != "" {
 		return "Approve " + req.Action.Tool
 	}
@@ -212,7 +222,8 @@ func holdTitle(req DecideRequest) string {
 }
 
 func holdSummary(req DecideRequest, o Outcome) string {
-	b, _ := json.Marshal(map[string]any{"tool": req.Action.Tool, "operation": req.Action.Operation, "resource": req.Resource, "model": req.Model, "rules": ruleNames(o.Decisions)})
+	b, _ := json.Marshal(map[string]any{"tool": req.Action.Tool, "operation": req.Action.Operation, "resource": req.Resource, "model": req.Model, "rules": ruleNames(o.Decisions),
+		"target_agent": req.TargetAgent, "delegation": req.Delegation})
 	return string(b)
 }
 

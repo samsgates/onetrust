@@ -150,5 +150,25 @@ public class GatewayTests
     }
 
     [Fact]
+    public async Task DelegatesAndSubAgentCarriesTheContext()
+    {
+        var (gw, h) = Make();
+        h.Decide.Enqueue((200, """{"decision":"allow","reasons":[],"delegation":{"parent_agent":"orch","root_agent":"orch","target_agent":"researcher","depth":1,"declared":true,"headers":{"x-agent-parent":"orch","x-agent-root":"orch","x-agent-delegation-depth":"1","x-agent-delegation-chain":"orch"}}}"""));
+        var ctx = await gw.DelegateAsync("researcher", "run-1");
+        Assert.Contains("\"phase\":\"delegate\"", h.Seen[0].Body);
+        Assert.Contains("\"target_agent\":\"researcher\"", h.Seen[0].Body);
+        Assert.Equal("orch", ctx.ParentAgent);
+        var sub = gw.ForSubAgent("ak_sub.secret", ctx);
+        await sub.DecideAsync(DecideRequest.ModelCall("gpt-4.1"));
+        Assert.Equal("ak_sub.secret", h.Seen[1].Req.Headers.GetValues("x-agent-key").Single());
+        Assert.Equal("orch", h.Seen[1].Req.Headers.GetValues("x-agent-parent").Single());
+        Assert.Equal("1", h.Seen[1].Req.Headers.GetValues("x-agent-delegation-depth").Single());
+        h.Decide.Enqueue((200, """{"decision":"deny","reasons":["delegation_depth_exceeded"]}"""));
+        await Assert.ThrowsAsync<BlockedException>(() => gw.DelegateAsync("deep"));
+        Assert.Null(Delegation.FromHeaders(new Dictionary<string, string>()));
+        Assert.Equal("b", Delegation.FromHeaders(new Dictionary<string, string> { ["X-Agent-Delegation-Chain"] = "a,b" })!.ParentAgent);
+    }
+
+    [Fact]
     public void RequiresUrlAndKey() => Assert.Throws<ArgumentException>(() => new Gateway(new GatewayOptions { Url = "", AgentKey = "" }));
 }

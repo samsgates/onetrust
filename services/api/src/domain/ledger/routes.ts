@@ -230,15 +230,17 @@ export function ledgerRoutes(r: Router) {
   // Ledger entries with source references (FR-LED-04).
   r.route('GET', '/v1/ledger/entries', 'ledger:read', async (ctx) => {
     const q = ctx.query(z.object({ agent_id: z.string().uuid().optional(), contract_id: z.string().uuid().optional(), period: z.string().regex(/^\d{4}-\d{2}$/).optional(),
-      entry_type: z.enum(['benefit', 'cost']).optional(), limit: z.coerce.number().int().min(1).max(500).default(100), offset: z.coerce.number().int().min(0).default(0) }));
+      entry_type: z.enum(['benefit', 'cost']).optional(), sub_agent_id: z.string().uuid().optional(),
+      limit: z.coerce.number().int().min(1).max(500).default(100), offset: z.coerce.number().int().min(0).default(0) }));
     const params: unknown[] = [];
     const where = [scopeClause(buScope(ctx.p, 'ledger:read'), params)];
     if (q.agent_id) where.push(`e.agent_id = $${params.push(q.agent_id)}`);
+    if (q.sub_agent_id) where.push(`e.sub_agent_id = $${params.push(q.sub_agent_id)}`);
     if (q.contract_id) where.push(`e.contract_id = $${params.push(q.contract_id)}`);
     if (q.period) { const m = monthRange(q.period); where.push(`e.period_date BETWEEN $${params.push(m.from)} AND $${params.push(m.to)}`); }
     if (q.entry_type) where.push(`e.entry_type = $${params.push(q.entry_type)}`);
     return ctx.tx(async (db) => ({
-      items: await many(db, `SELECT e.* FROM ledger_entry e JOIN agent a ON a.agent_id = e.agent_id WHERE ${where.join(' AND ')}
+      items: await many(db, `SELECT e.*, s.name AS sub_agent_name FROM ledger_entry e JOIN agent a ON a.agent_id = e.agent_id LEFT JOIN agent s ON s.agent_id = e.sub_agent_id WHERE ${where.join(' AND ')}
         ORDER BY e.period_date DESC, e.created_at DESC LIMIT ${q.limit} OFFSET ${q.offset}`, params)
     }));
   });
@@ -263,6 +265,11 @@ export function ledgerRoutes(r: Router) {
       const guard = contract ? await many(db, `SELECT name, guard_min, guard_max, unit FROM kpi_definition WHERE contract_id = $1 AND role = 'guard'`, [contract.contract_id]) : [];
       const period = await one(db, `SELECT status, closed_at FROM ledger_period WHERE period = $1`, [q.period]);
       const prev = await one(db, `SELECT sum(net_value) AS nv FROM value_snapshot WHERE agent_id = $1 AND period_date >= ($2::date - interval '1 month') AND period_date < $2::date`, [a.agent_id, m.from]);
+      // Multi-agent systems: cost of each sub-agent's work charged to this orchestrator.
+      const subAgents = await many(db, `SELECT e.sub_agent_id AS agent_id, s.name, s.slug, round(sum(e.amount), 2)::float8 AS cost, round(sum(e.quantity), 0)::float8 AS tokens
+        FROM ledger_entry e LEFT JOIN agent s ON s.agent_id = e.sub_agent_id
+        WHERE e.agent_id = $1 AND e.entry_type = 'cost' AND e.sub_agent_id IS NOT NULL AND e.period_date BETWEEN $2 AND $3
+        GROUP BY e.sub_agent_id, s.name, s.slug HAVING sum(e.amount) <> 0 ORDER BY 4 DESC`, [a.agent_id, m.from, m.to]);
       return {
         agent_id: a.agent_id, period: q.period, period_status: period?.status ?? 'open', contract_id: contract?.contract_id ?? null, currency: contract?.currency ?? 'USD',
         benefit: Math.round(benefit * 100) / 100, cost: Math.round(cost * 100) / 100, net_value: net,
@@ -270,7 +277,7 @@ export function ledgerRoutes(r: Router) {
         pct_target_to_date: target && elapsed ? net / (target * elapsed / daysInMonth(q.period)) : null,
         previous_month_net_value: prev?.nv === null ? null : Number(prev?.nv),
         confidence: confidence === null ? null : Math.round(confidence * 100) / 100,
-        benefit_by_kpi: sumBy(daily, 'benefit_by_kpi'), cost_by_component: sumBy(daily, 'cost_by_component'),
+        benefit_by_kpi: sumBy(daily, 'benefit_by_kpi'), cost_by_component: sumBy(daily, 'cost_by_component'), cost_by_sub_agent: subAgents,
         volume: daily.reduce((s, d) => s + Number(d.volume), 0), estimated: daily.some((d) => d.estimated), guard_kpis: guard,
         daily: daily.map((d) => ({ date: d.period_date, benefit: Number(d.benefit), cost: Number(d.cost_total), net_value: Number(d.net_value), volume: Number(d.volume), confidence: Number(d.confidence) }))
       };
