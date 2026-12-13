@@ -20,11 +20,13 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           ports: [{ name: http, containerPort: {{ $v.port }} }]
           env:
+            - { name: PORT, value: {{ $v.port | quote }} }
             - { name: LOG_LEVEL, value: {{ .Values.logLevel | upper | quote }} }
             {{- include "platform.secretEnv" (dict "root" . "env" "INTERNAL_SERVICE_TOKEN" "key" "internal-service-token") | nindent 12 }}
           securityContext: {{ toJson .Values.containerSecurityContext }}
           resources: {{ toJson $v.resources }}
           readinessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 10 }
+          livenessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 15, failureThreshold: 4 }
           volumeMounts: [{ name: tmp, mountPath: /tmp }]
       volumes: [{ name: tmp, emptyDir: {} }]
 ---
@@ -59,11 +61,13 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           ports: [{ name: http, containerPort: {{ $wv.port }} }]
           env:
+            - { name: WEB_PORT, value: {{ $wv.port | quote }} }
             - { name: API_UPSTREAM, value: "http://{{ .Release.Name }}-api:{{ .Values.components.api.port }}" }
             - { name: CSP_CONNECT_EXTRA, value: {{ .Values.auth.cspConnectExtra | quote }} }
           securityContext: {{ toJson .Values.containerSecurityContext }}
           resources: {{ toJson $wv.resources }}
           readinessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 10 }
+          livenessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 15, failureThreshold: 4 }
           volumeMounts:
             - { name: tmp, mountPath: /tmp }
             - { name: cache, mountPath: /var/cache/nginx }

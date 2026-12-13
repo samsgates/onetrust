@@ -8,10 +8,10 @@ import client from 'prom-client';
 import { config } from '../config.js';
 import { Problem } from '../lib/errors.js';
 import { authenticate } from '../auth/authenticate.js';
-import { withTenant } from '../db/pool.js';
+import { getPool, withTenant } from '../db/pool.js';
 import { audit } from '../services/audit.js';
 import { idempotencyPreHandler, idempotencyOnSend } from './idempotency.js';
-import type { Permission } from '../auth/rbac.js';
+import { requirePerm, type Permission } from '../auth/rbac.js';
 import { makeCtx, type Ctx } from './context.js';
 
 const httpDuration = new client.Histogram({
@@ -38,7 +38,7 @@ export function router(app: FastifyInstance): Router {
         method,
         url: path,
         bodyLimit: opts.bodyLimit,
-        config: { public: opts.public ?? false },
+        config: { public: opts.public ?? false, perm: perm ?? undefined },
         handler: async (req: FastifyRequest, reply: FastifyReply) => {
           const ctx = makeCtx(req, reply, perm ?? undefined, opts.public ?? false);
           const out = await handler(ctx);
@@ -61,16 +61,26 @@ export async function buildApp(register: (r: Router) => Promise<void> | void): P
     },
     bodyLimit: 10 * 1024 * 1024,
     trustProxy: true,
-    genReqId: (req) => (req.headers['x-request-id'] as string) || randomBytes(8).toString('hex')
+    genReqId: (req) => {
+      const h = req.headers['x-request-id'];
+      return typeof h === 'string' && /^[A-Za-z0-9._-]{1,128}$/.test(h) ? h : randomBytes(8).toString('hex');
+    }
   });
 
   await app.register(helmet, { contentSecurityPolicy: false, crossOriginResourcePolicy: { policy: 'same-site' } });
   await app.register(cookie);
+  let rateLimitRedis: Redis | undefined;
   if (cfg.NODE_ENV !== 'test') {
+    if (cfg.REDIS_URL) {
+      rateLimitRedis = new Redis(cfg.REDIS_URL, { maxRetriesPerRequest: 1, enableOfflineQueue: false });
+      rateLimitRedis.on('error', (err) => { app.log.warn({ err }, 'redis rate-limit error'); });
+      app.addHook('onClose', async () => { await rateLimitRedis?.quit().catch(() => rateLimitRedis?.disconnect()); });
+    }
     await app.register(rateLimit, {
+      hook: 'preHandler',
       max: cfg.RATE_LIMIT_PER_MINUTE,
       timeWindow: '1 minute',
-      redis: cfg.REDIS_URL ? new Redis(cfg.REDIS_URL, { maxRetriesPerRequest: 1, enableOfflineQueue: false }) : undefined,
+      redis: rateLimitRedis,
       keyGenerator: (req) => (req.principal ? `${req.principal.tenantId}:${req.principal.id}` : req.ip),
       skipOnError: true,
       errorResponseBuilder: (_req, ctx) => ({
@@ -86,10 +96,15 @@ export async function buildApp(register: (r: Router) => Promise<void> | void): P
   app.decorateRequest('traceId', '');
   app.addHook('onRequest', async (req, reply) => {
     const tp = req.headers.traceparent as string | undefined;
-    req.traceId = (tp && tp.split('-')[1]) || randomBytes(16).toString('hex');
+    const match = typeof tp === 'string' ? /^00-([0-9a-f]{32})-[0-9a-f]{16}-[0-9a-f]{2}$/i.exec(tp.trim()) : null;
+    req.traceId = match ? match[1].toLowerCase() : randomBytes(16).toString('hex');
     reply.header('x-trace-id', req.traceId);
-    const isPublic = (req.routeOptions.config as { public?: boolean } | undefined)?.public;
-    if (!isPublic) await authenticate(req);
+    const routeCfg = req.routeOptions.config as { public?: boolean; perm?: Permission } | undefined;
+    if (!routeCfg?.public) {
+      await authenticate(req);
+      // Enforce RBAC before preHandler hooks (such as idempotency replay) ever execute.
+      if (routeCfg?.perm && req.principal) requirePerm(req.principal, routeCfg.perm);
+    }
   });
   app.addHook('preHandler', idempotencyPreHandler);
   app.addHook('onSend', idempotencyOnSend);
@@ -99,6 +114,8 @@ export async function buildApp(register: (r: Router) => Promise<void> | void): P
     httpDuration.labels(req.method, req.routeOptions.url ?? 'unknown', String(reply.statusCode)).observe(reply.elapsedTime / 1000);
     if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) || !req.principal) return;
     if (req.principal.kind === 'service') return;
+    // GraphQL is strictly read-only; avoid taking the tenant audit lock on every dashboard query.
+    if (req.routeOptions.url === '/v1/graphql') return;
     const p = req.principal;
     try {
       await withTenant(p.tenantId, (db) => audit(db, p.tenantId,
@@ -126,10 +143,11 @@ export async function buildApp(register: (r: Router) => Promise<void> | void): P
         type: 'https://docs.platform.example/problems/http', title: err.name ?? 'Error', status: err.statusCode, detail: err.message, trace_id: traceId
       });
     }
-    // Map constraint violations to 409/422 instead of 500.
-    if (err.code === '23505') return reply.code(409).type('application/problem+json').send({ type: 'https://docs.platform.example/problems/conflict', title: 'Conflict', status: 409, detail: 'A record with these values already exists', constraint: err.constraint, trace_id: traceId });
-    if (err.code === '23503' || err.code === '23514' || err.code === '22P02') return reply.code(422).type('application/problem+json').send({ type: 'https://docs.platform.example/problems/validation', title: 'Validation failed', status: 422, detail: err.detail ?? err.message, trace_id: traceId });
-    if (err.code === '42501') return reply.code(409).type('application/problem+json').send({ type: 'https://docs.platform.example/problems/immutable', title: 'Not allowed', status: 409, detail: err.message, trace_id: traceId });
+    // Map constraint violations to 409/422 instead of 500 without leaking raw schema details.
+    if (err.code === '23505') return reply.code(409).type('application/problem+json').send({ type: 'https://docs.platform.example/problems/conflict', title: 'Conflict', status: 409, detail: 'A record with these values already exists', trace_id: traceId });
+    if (err.code === '23503') return reply.code(422).type('application/problem+json').send({ type: 'https://docs.platform.example/problems/validation', title: 'Validation failed', status: 422, detail: 'Referenced record does not exist', trace_id: traceId });
+    if (err.code === '23514' || err.code === '22P02') return reply.code(422).type('application/problem+json').send({ type: 'https://docs.platform.example/problems/validation', title: 'Validation failed', status: 422, detail: 'One or more field values are invalid', trace_id: traceId });
+    if (err.code === '42501') return reply.code(409).type('application/problem+json').send({ type: 'https://docs.platform.example/problems/immutable', title: 'Not allowed', status: 409, detail: 'Operation is not permitted on an immutable record', trace_id: traceId });
     req.log.error({ err }, 'unhandled error');
     return reply.code(500).type('application/problem+json').send({
       type: 'https://docs.platform.example/problems/internal', title: 'Internal error', status: 500,
@@ -140,7 +158,6 @@ export async function buildApp(register: (r: Router) => Promise<void> | void): P
   app.get('/healthz', { config: { public: true } }, async () => ({ status: 'ok' }));
   app.get('/readyz', { config: { public: true } }, async (_req, reply) => {
     try {
-      const { getPool } = await import('../db/pool.js');
       await getPool().query('SELECT 1');
       return { status: 'ready' };
     } catch {

@@ -1,7 +1,9 @@
 import { z } from 'zod';
 import type { Router } from '../../http/app.js';
 import { many, one, type Db } from '../../db/pool.js';
-import { can } from '../../auth/rbac.js';
+import { assertBuAccess, buScope, can } from '../../auth/rbac.js';
+import { escapeLike } from '../../lib/csv.js';
+import { scopeClause } from '../registry/routes.js';
 import { badRequest, conflict, notFound } from '../../lib/errors.js';
 import { telemetry } from '../../services/clickhouse.js';
 import { config } from '../../config.js';
@@ -20,30 +22,47 @@ const gatewayUrl = (slug: string) => (config().GATEWAY_PUBLIC_URL ? `${config().
 export function mcpRoutes(r: Router) {
   // ---- Registry -----------------------------------------------------------------------------
   r.route('GET', '/v1/mcp-servers', 'mcp:read', async (ctx) => {
-    const q = ctx.query(z.object({ status: z.enum(MCP_STATES).optional(), q: z.string().max(200).optional(), risk_tier: z.coerce.number().int().min(1).max(4).optional() }));
+    const q = ctx.query(z.object({
+      status: z.enum(MCP_STATES).optional(),
+      q: z.string().max(200).optional(),
+      risk_tier: z.coerce.number().int().min(1).max(4).optional(),
+      max_risk_tier: z.coerce.number().int().min(1).max(4).optional(),
+      bu_id: z.string().uuid().optional()
+    }));
+    const params: unknown[] = [];
+    const where: string[] = [scopeClause(buScope(ctx.p, 'mcp:read'), params, 's.bu_id')];
+    if (q.status) where.push(`s.status = $${params.push(q.status)}`);
+    if (q.risk_tier !== undefined) where.push(`s.risk_tier = $${params.push(q.risk_tier)}`);
+    if (q.max_risk_tier !== undefined) where.push(`s.risk_tier <= $${params.push(q.max_risk_tier)}`);
+    if (q.bu_id) where.push(`s.bu_id = $${params.push(q.bu_id)}`);
+    if (q.q) {
+      const p = params.push(`%${escapeLike(q.q)}%`);
+      where.push(`(s.name ILIKE $${p} ESCAPE '\\' OR s.slug ILIKE $${p} ESCAPE '\\' OR s.endpoint_url ILIKE $${p} ESCAPE '\\')`);
+    }
     return ctx.tx(async (db) => ({
       items: await many(db, `SELECT s.server_id, s.slug, s.name, s.description, s.endpoint_url, s.transport, s.source, s.vendor, s.risk_tier, s.status, s.data_classes,
-          s.unlisted_tools, s.price_per_call, s.currency, s.recertify_due, s.last_seen_at, s.created_at, s.owner_id, o.display_name AS owner_name, o.status AS owner_status,
+          s.unlisted_tools, s.price_per_call, s.currency, s.recertify_due, s.last_seen_at, s.created_at, s.bu_id, s.owner_id, o.display_name AS owner_name, o.status AS owner_status,
           (SELECT count(*) FROM mcp_tool t WHERE t.server_id = s.server_id AND t.status = 'Approved')::int AS tools_approved,
           (SELECT count(*) FROM mcp_tool t WHERE t.server_id = s.server_id AND t.status = 'Pending')::int AS tools_pending,
           (SELECT count(*) FROM mcp_tool t WHERE t.server_id = s.server_id AND t.status = 'Blocked')::int AS tools_blocked,
           (SELECT count(*) FROM mcp_tool t WHERE t.server_id = s.server_id AND t.change_note IS NOT NULL)::int AS tools_changed,
           (SELECT count(DISTINCT d.from_id) FROM dependency d WHERE d.to_type = 'mcp_server' AND d.to_id = s.server_id::text)::int AS agent_count
         FROM mcp_server s LEFT JOIN person o ON o.person_id = s.owner_id
-        WHERE ($1::text IS NULL OR s.status = $1) AND ($2::int IS NULL OR s.risk_tier <= $2)
-          AND ($3::text IS NULL OR s.name ILIKE '%' || $3 || '%' OR s.slug ILIKE '%' || $3 || '%' OR s.endpoint_url ILIKE '%' || $3 || '%')
-        ORDER BY s.status = 'Retired', s.name LIMIT 1000`, [q.status ?? null, q.risk_tier ?? null, q.q ?? null])
+        WHERE ${where.join(' AND ')}
+        ORDER BY s.status = 'Retired', s.name LIMIT 1000`, params)
     }));
   });
 
   r.route('GET', '/v1/mcp-servers/summary', 'mcp:read', async (ctx) => ctx.tx(async (db) => {
-    const states = await many(db, `SELECT status, count(*)::int AS n FROM mcp_server GROUP BY status`);
+    const params: unknown[] = [];
+    const scope = scopeClause(buScope(ctx.p, 'mcp:read'), params, 's.bu_id');
+    const states = await many(db, `SELECT s.status, count(*)::int AS n FROM mcp_server s WHERE ${scope} GROUP BY s.status`, params);
     const tools = await one(db, `SELECT count(*) FILTER (WHERE t.status = 'Approved')::int AS approved, count(*) FILTER (WHERE t.status = 'Pending')::int AS pending,
         count(*) FILTER (WHERE t.status = 'Blocked')::int AS blocked, count(*) FILTER (WHERE t.change_note IS NOT NULL)::int AS changed
-      FROM mcp_tool t JOIN mcp_server s ON s.server_id = t.server_id WHERE s.status <> 'Retired'`);
+      FROM mcp_tool t JOIN mcp_server s ON s.server_id = t.server_id WHERE s.status <> 'Retired' AND ${scope}`, params);
     const sightings = await one(db, `SELECT count(*)::int AS n FROM mcp_sighting WHERE status = 'open'`);
     const unowned = await one(db, `SELECT count(*)::int AS n FROM mcp_server s LEFT JOIN person p ON p.person_id = s.owner_id
-      WHERE s.status NOT IN ('Retired','Rejected') AND (s.owner_id IS NULL OR p.status <> 'active')`);
+      WHERE s.status NOT IN ('Retired','Rejected') AND (s.owner_id IS NULL OR p.status <> 'active') AND ${scope}`, params);
     const t = await one(db, `SELECT settings->>'mcp_enforcement' AS mode FROM tenant WHERE tenant_id = $1`, [ctx.tenantId]);
     return {
       by_status: Object.fromEntries(MCP_STATES.map((s) => [s, states.find((x) => x.status === s)?.n ?? 0])),
@@ -54,6 +73,7 @@ export function mcpRoutes(r: Router) {
 
   r.route('POST', '/v1/mcp-servers', 'mcp:write', async (ctx) => {
     const b = ctx.body(serverInput.extend({ submit: z.boolean().optional(), note: z.string().max(2000).optional() }));
+    assertBuAccess(ctx.p, 'mcp:write', b.bu_id ?? null);
     return ctx.tx(async (db) => {
       const s = await createServer(db, ctx.tenantId, b, ctx.actor, 'Discovered');
       if (b.submit) return submitServer(db, ctx.tenantId, s.server_id, { note: b.note }, ctx.actor, ctx.p.roles.map((g) => g.role));
@@ -61,25 +81,43 @@ export function mcpRoutes(r: Router) {
     });
   }, { status: 201 });
 
-  r.route('GET', '/v1/mcp-servers/:id', 'mcp:read', async (ctx) => ctx.tx((db) => serverDetail(db, ctx.params.id)));
+  r.route('GET', '/v1/mcp-servers/:id', 'mcp:read', async (ctx) => ctx.tx(async (db) => {
+    const d = await serverDetail(db, ctx.params.id);
+    assertBuAccess(ctx.p, 'mcp:read', d.bu_id);
+    return d;
+  }));
 
   r.route('PATCH', '/v1/mcp-servers/:id', 'mcp:write', async (ctx) => {
     const patch = ctx.body(serverInput.omit({ slug: true }).partial());
-    return ctx.tx((db) => updateServer(db, ctx.tenantId, ctx.params.id, patch, ctx.actor, can(ctx.p, 'mcp:approve')));
+    return ctx.tx(async (db) => {
+      const cur = await getServer(db, ctx.params.id);
+      assertBuAccess(ctx.p, 'mcp:write', cur.bu_id);
+      if (patch.bu_id !== undefined) assertBuAccess(ctx.p, 'mcp:write', patch.bu_id);
+      return updateServer(db, ctx.tenantId, ctx.params.id, patch, ctx.actor, can(ctx.p, 'mcp:approve'));
+    });
   });
 
   r.route('POST', '/v1/mcp-servers/:id/submit', 'mcp:write', async (ctx) => {
     const b = ctx.body(z.object({ tools: z.array(z.string().max(128)).max(500).optional(), note: z.string().max(2000).optional() }));
-    return ctx.tx((db) => submitServer(db, ctx.tenantId, ctx.params.id, b, ctx.actor, ctx.p.roles.map((g) => g.role)));
+    return ctx.tx(async (db) => {
+      const cur = await getServer(db, ctx.params.id);
+      assertBuAccess(ctx.p, 'mcp:write', cur.bu_id);
+      return submitServer(db, ctx.tenantId, ctx.params.id, b, ctx.actor, ctx.p.roles.map((g) => g.role));
+    });
   });
 
   r.route('POST', '/v1/mcp-servers/:id/transitions', 'mcp:write', async (ctx) => {
     const b = ctx.body(z.object({ to: z.enum(MCP_STATES), reason: z.string().max(2000).optional() }));
-    return ctx.tx((db) => transitionServer(db, ctx.tenantId, ctx.params.id, { to: b.to, reason: b.reason, actor: ctx.actor, canApprove: can(ctx.p, 'mcp:approve') }));
+    return ctx.tx(async (db) => {
+      const cur = await getServer(db, ctx.params.id);
+      assertBuAccess(ctx.p, 'mcp:write', cur.bu_id);
+      return transitionServer(db, ctx.tenantId, ctx.params.id, { to: b.to, reason: b.reason, actor: ctx.actor, canApprove: can(ctx.p, 'mcp:approve') });
+    });
   });
 
   r.route('GET', '/v1/mcp-servers/:id/transitions', 'mcp:read', async (ctx) => ctx.tx(async (db) => {
     const s = await getServer(db, ctx.params.id);
+    assertBuAccess(ctx.p, 'mcp:read', s.bu_id);
     return { items: await many(db, `SELECT * FROM mcp_server_transition WHERE server_id = $1 ORDER BY at DESC`, [s.server_id]) };
   }));
 
@@ -88,6 +126,7 @@ export function mcpRoutes(r: Router) {
     const b = ctx.body(z.object({ tools: z.array(toolInput).min(1).max(500) }));
     return ctx.tx(async (db) => {
       const s = await getServer(db, ctx.params.id);
+      assertBuAccess(ctx.p, 'mcp:write', s.bu_id);
       if (s.status === 'Retired') throw badRequest('Retired MCP servers cannot be changed');
       await upsertTools(db, ctx.tenantId, s, b.tools, 'manual', ctx.actor, can(ctx.p, 'mcp:approve'));
       await ctx.audit(db, { action: 'mcp_server.tools_updated', subjectType: 'mcp_server', subjectId: s.server_id, payload: { tools: b.tools.map((t) => t.name) } });
@@ -99,19 +138,24 @@ export function mcpRoutes(r: Router) {
 
   r.route('POST', '/v1/mcp-servers/:id/tools/:name/decision', 'mcp:approve', async (ctx) => {
     const b = ctx.body(z.object({ status: z.enum(['Approved', 'Blocked', 'Pending']), note: z.string().max(2000).optional() }));
-    return ctx.tx(async (db) => setToolStatus(db, ctx.tenantId, await getServer(db, ctx.params.id), ctx.params.name, b.status, ctx.actor, b.note));
+    return ctx.tx(async (db) => {
+      const s = await getServer(db, ctx.params.id);
+      assertBuAccess(ctx.p, 'mcp:approve', s.bu_id);
+      return setToolStatus(db, ctx.tenantId, s, ctx.params.name, b.status, ctx.actor, b.note);
+    });
   });
 
   // ---- Telemetry and cost -------------------------------------------------------------------
   r.route('GET', '/v1/mcp-servers/:id/usage', 'mcp:read', async (ctx) => {
     const q = ctx.query(windowQ);
     const s = await ctx.tx((db) => getServer(db, ctx.params.id));
+    assertBuAccess(ctx.p, 'mcp:read', s.bu_id);
     const p = { tenant_id: ctx.tenantId, hours: q.hours, server: s.slug };
     const [totals] = await telemetry().query<any>(`SELECT sum(calls) AS calls_n, sum(errors) AS errors_n, sum(blocked) AS blocked_n, sum(cost) AS cost_sum,
         sum(latency_sum) AS latency_total, quantilesMerge(0.5, 0.95)(latency_q) AS latency_quantiles
       FROM mcp_tool_hourly WHERE tenant_id = {tenant_id:UUID} AND server = {server:String} AND hour >= now() - toIntervalHour({hours:UInt32})`, p);
     const byTool = await telemetry().query<any>(`SELECT tool, sum(calls) AS calls_n, sum(errors) AS errors_n, sum(blocked) AS blocked_n, sum(cost) AS cost_sum,
-        sum(latency_sum) AS latency_total, quantilesMerge(0.95)(latency_q) AS latency_quantiles, max(hour) AS last_hour
+        sum(latency_sum) AS latency_total, quantilesMerge(0.5, 0.95)(latency_q) AS latency_quantiles, max(hour) AS last_hour
       FROM mcp_tool_hourly WHERE tenant_id = {tenant_id:UUID} AND server = {server:String} AND hour >= now() - toIntervalHour({hours:UInt32})
       GROUP BY tool ORDER BY calls_n DESC LIMIT 500`, p);
     const byAgent = await telemetry().query<any>(`SELECT toString(agent_id) AS agent_ref, sum(calls) AS calls_n, sum(errors) AS errors_n, sum(blocked) AS blocked_n, sum(cost) AS cost_sum
@@ -132,7 +176,7 @@ export function mcpRoutes(r: Router) {
         p50_ms: totals?.latency_quantiles?.[0] ?? null, p95_ms: totals?.latency_quantiles?.[1] ?? null
       },
       tools: byTool.map((t) => ({ tool: t.tool, calls: n(t.calls_n), errors: n(t.errors_n), blocked: n(t.blocked_n), cost: round(n(t.cost_sum)),
-        avg_ms: n(t.calls_n) ? Math.round(n(t.latency_total) / n(t.calls_n)) : null, p95_ms: t.latency_quantiles?.[0] ?? null, last_seen: t.last_hour })),
+        avg_ms: n(t.calls_n) ? Math.round(n(t.latency_total) / n(t.calls_n)) : null, p95_ms: t.latency_quantiles?.[1] ?? t.latency_quantiles?.[0] ?? null, last_seen: t.last_hour })),
       agents: byAgent.map((a) => ({ agent_id: a.agent_ref, agent_name: nameOf.get(a.agent_ref) ?? a.agent_ref, calls: n(a.calls_n), errors: n(a.errors_n), blocked: n(a.blocked_n), cost: round(n(a.cost_sum)) })),
       daily: daily.map((d) => ({ day: d.day, calls: n(d.calls_n), blocked: n(d.blocked_n), cost: round(n(d.cost_sum)) }))
     };
@@ -162,6 +206,7 @@ export function mcpRoutes(r: Router) {
   r.route('GET', '/v1/agents/:id/mcp', 'agents:read', async (ctx) => {
     const q = ctx.query(windowQ);
     const a = await ctx.tx((db) => getAgent(db, ctx.params.id));
+    assertBuAccess(ctx.p, 'agents:read', a.bu_id);
     const observed = await telemetry().query<any>(`SELECT server, tool, sum(calls) AS calls_n, sum(blocked) AS blocked_n, sum(cost) AS cost_sum
       FROM mcp_tool_hourly WHERE tenant_id = {tenant_id:UUID} AND agent_id = {agent:UUID} AND hour >= now() - toIntervalHour({hours:UInt32})
       GROUP BY server, tool ORDER BY calls_n DESC LIMIT 500`, { tenant_id: ctx.tenantId, agent: a.agent_id, hours: q.hours });
@@ -244,17 +289,15 @@ export function mcpRoutes(r: Router) {
 
 /** A server with its owner, catalogue, agents, pending approval and sightings. */
 export async function serverDetail(db: Db, ref: string) {
-    const s = await getServer(db, ref);
-    const [tools, agents, owner, techOwner, bu, approval, sightings] = await Promise.all([
-      listTools(db, s.server_id),
-      many(db, `SELECT a.agent_id, a.name, a.slug, a.platform, a.risk_tier, a.lifecycle_state, array_agg(DISTINCT d.relation) AS relations
-        FROM dependency d JOIN agent a ON a.agent_id::text = d.from_id WHERE d.from_type = 'agent' AND d.to_type = 'mcp_server' AND d.to_id = $1
-        GROUP BY a.agent_id ORDER BY a.name`, [s.server_id]),
-      one(db, `SELECT person_id, display_name, email, status FROM person WHERE person_id = $1`, [s.owner_id]),
-      one(db, `SELECT person_id, display_name, email, status FROM person WHERE person_id = $1`, [s.tech_owner_id]),
-      one(db, `SELECT bu_id, name FROM business_unit WHERE bu_id = $1`, [s.bu_id]),
-      s.approval_request_id ? one(db, `SELECT request_id, status, title, created_at, decided_at FROM approval_request WHERE request_id = $1`, [s.approval_request_id]) : null,
-      many(db, `SELECT sighting_id, source, calls, first_seen_at, last_seen_at FROM mcp_sighting WHERE server_id = $1 ORDER BY last_seen_at DESC`, [s.server_id])
-    ]);
-    return { ...s, gateway_url: gatewayUrl(s.slug), owner, tech_owner: techOwner, business_unit: bu, tools, agents, approval_request: approval, sightings };
+  const s = await getServer(db, ref);
+  const tools = await listTools(db, s.server_id);
+  const agents = await many(db, `SELECT a.agent_id, a.name, a.slug, a.platform, a.risk_tier, a.lifecycle_state, array_agg(DISTINCT d.relation) AS relations
+    FROM dependency d JOIN agent a ON a.agent_id::text = d.from_id WHERE d.from_type = 'agent' AND d.to_type = 'mcp_server' AND d.to_id = $1
+    GROUP BY a.agent_id ORDER BY a.name`, [s.server_id]);
+  const owner = s.owner_id ? await one(db, `SELECT person_id, display_name, email, status FROM person WHERE person_id = $1`, [s.owner_id]) : null;
+  const techOwner = s.tech_owner_id ? await one(db, `SELECT person_id, display_name, email, status FROM person WHERE person_id = $1`, [s.tech_owner_id]) : null;
+  const bu = s.bu_id ? await one(db, `SELECT bu_id, name FROM business_unit WHERE bu_id = $1`, [s.bu_id]) : null;
+  const approval = s.approval_request_id ? await one(db, `SELECT request_id, status, title, created_at, decided_at FROM approval_request WHERE request_id = $1`, [s.approval_request_id]) : null;
+  const sightings = await many(db, `SELECT sighting_id, source, calls, first_seen_at, last_seen_at FROM mcp_sighting WHERE server_id = $1 ORDER BY last_seen_at DESC`, [s.server_id]);
+  return { ...s, gateway_url: gatewayUrl(s.slug), owner, tech_owner: techOwner, business_unit: bu, tools, agents, approval_request: approval, sightings };
 }

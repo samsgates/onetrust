@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -45,10 +46,39 @@ type googleToken struct {
 }
 
 func NewGoogleTokens() *GoogleTokens {
-	return &GoogleTokens{HTTP: &http.Client{Timeout: 10 * time.Second}, Now: time.Now, cache: map[string]googleToken{}}
+	return &GoogleTokens{
+		HTTP: &http.Client{
+			Timeout: 10 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		Now:   time.Now,
+		cache: map[string]googleToken{},
+	}
 }
 
-const cloudPlatformScope = "https://www.googleapis.com/auth/cloud-platform"
+const (
+	cloudPlatformScope   = "https://www.googleapis.com/auth/cloud-platform"
+	defaultGoogleTokURI  = "https://oauth2.googleapis.com/token"
+	maxGoogleTokenCached = 256
+)
+
+func validateGoogleTokenURI(raw string) (string, error) {
+	if raw == "" {
+		return defaultGoogleTokURI, nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Host == "" {
+		return "", errors.New("service account token_uri must be a valid https Google OAuth endpoint")
+	}
+	host := strings.ToLower(u.Hostname())
+	allowed := host == "oauth2.googleapis.com" || host == "www.googleapis.com" || host == "accounts.google.com" || strings.HasSuffix(host, ".googleapis.com")
+	if !allowed {
+		return "", fmt.Errorf("service account token_uri host %q is not an allowed Google OAuth host", host)
+	}
+	return u.String(), nil
+}
 
 // AccessToken returns a bearer token for the stored credential.
 func (g *GoogleTokens) AccessToken(ctx context.Context, stored string) (string, error) {
@@ -60,20 +90,24 @@ func (g *GoogleTokens) AccessToken(ctx context.Context, stored string) (string, 
 	if err := json.Unmarshal([]byte(stored), &sa); err != nil || sa.ClientEmail == "" || sa.PrivateKey == "" {
 		return "", errors.New("vertex credential is JSON but not a service account key")
 	}
-	ck := sa.ClientEmail + "|" + sa.PrivateKeyID
+	tokenURI, err := validateGoogleTokenURI(sa.TokenURI)
+	if err != nil {
+		return "", err
+	}
+	sa.TokenURI = tokenURI
+	keyDigest := sha256.Sum256([]byte(sa.ClientEmail + "\x00" + sa.PrivateKeyID + "\x00" + sa.PrivateKey + "\x00" + tokenURI))
+	ck := hex.EncodeToString(keyDigest[:])
 	g.mu.Lock()
-	if t, ok := g.cache[ck]; ok && g.Now().Before(t.expires) {
-		g.mu.Unlock()
-		return t.token, nil
+	if g.cache != nil {
+		if t, ok := g.cache[ck]; ok && g.Now().Before(t.expires) {
+			g.mu.Unlock()
+			return t.token, nil
+		}
 	}
 	g.mu.Unlock()
 	assertion, err := signGoogleJWT(sa, g.Now())
 	if err != nil {
 		return "", err
-	}
-	tokenURI := sa.TokenURI
-	if tokenURI == "" {
-		tokenURI = "https://oauth2.googleapis.com/token"
 	}
 	form := url.Values{"grant_type": {"urn:ietf:params:oauth:grant-type:jwt-bearer"}, "assertion": {assertion}}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURI, strings.NewReader(form.Encode()))
@@ -101,8 +135,22 @@ func (g *GoogleTokens) AccessToken(ctx context.Context, stored string) (string, 
 	if life <= 0 {
 		life = time.Hour
 	}
+	now := g.Now()
 	g.mu.Lock()
-	g.cache[ck] = googleToken{token: out.AccessToken, expires: g.Now().Add(life - time.Minute)}
+	if g.cache == nil {
+		g.cache = map[string]googleToken{}
+	}
+	if len(g.cache) >= maxGoogleTokenCached {
+		for k, v := range g.cache {
+			if !now.Before(v.expires) {
+				delete(g.cache, k)
+			}
+		}
+		if len(g.cache) >= maxGoogleTokenCached {
+			g.cache = map[string]googleToken{}
+		}
+	}
+	g.cache[ck] = googleToken{token: out.AccessToken, expires: now.Add(life - time.Minute)}
 	g.mu.Unlock()
 	return out.AccessToken, nil
 }

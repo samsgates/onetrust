@@ -11,9 +11,18 @@ import { useToast } from '../lib/toast';
 import { useApi } from '../lib/useApi';
 
 const COMP_COLORS = ['var(--tx)', 'var(--info)', 'var(--t2)', 'var(--warn)', 'var(--pos)', 'var(--bd)'];
+const IMPORT_SOURCES = [
+  { value: 'focus', label: 'Source: FOCUS CSV' },
+  { value: 'aws', label: 'Source: AWS' },
+  { value: 'azure', label: 'Source: Azure' },
+  { value: 'gcp', label: 'Source: Google Cloud' },
+  { value: 'openai', label: 'Source: OpenAI' },
+  { value: 'anthropic', label: 'Source: Anthropic' },
+];
 
 export default function Cost() {
   const [period, setPeriod] = useState(currentPeriod());
+  const [importSource, setImportSource] = useState('focus');
   const s = useApi<any>(`/v1/costs/summary?period=${period}`, [period]);
   const plat = useApi<any>(`/v1/costs/by-platform?period=${period}`, [period]);
   const budgets = useApi<any>(`/v1/costs/budgets?period=${period}`, [period]);
@@ -26,7 +35,7 @@ export default function Cost() {
   const d = s.data;
   const upload = async (file: File) => {
     try {
-      const r = await api<any>(`/v1/costs/imports?source=focus&file_name=${encodeURIComponent(file.name)}`, { method: 'POST', body: await file.text(), headers: { 'content-type': 'text/csv' } });
+      const r = await api<any>(`/v1/costs/imports?source=${encodeURIComponent(importSource)}&file_name=${encodeURIComponent(file.name)}`, { method: 'POST', body: await file.text(), headers: { 'content-type': 'text/csv' } });
       toast(`Loaded ${num(r.rows_loaded)} rows, ${num(r.rows_unallocated)} unallocated`);
       imports.reload(); s.reload(); agents.reload();
     } catch (e) { toast((e as Error).message, true); }
@@ -35,7 +44,15 @@ export default function Cost() {
     <Page title="Cost and FinOps" sub="Model, cloud, licence and people costs allocated to each agent, reconciled to invoices"
       actions={<>
         <PeriodSelect value={period} onChange={setPeriod} />
-        {can('costs:write') && <><input ref={fileRef} type="file" accept=".csv,text/csv" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) upload(f); e.target.value = ''; }} /><button className="btn" onClick={() => fileRef.current?.click()}>Import FOCUS CSV</button></>}
+        {can('costs:write') && (
+          <>
+            <select className="input" style={{ width: 175 }} value={importSource} onChange={(e) => setImportSource(e.target.value)} aria-label="Import source">
+              {IMPORT_SOURCES.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+            </select>
+            <input ref={fileRef} type="file" accept=".csv,text/csv" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) upload(f); e.target.value = ''; }} />
+            <button className="btn" onClick={() => fileRef.current?.click()}>Import CSV</button>
+          </>
+        )}
       </>}>
       <ErrorBox error={s.error} onRetry={s.reload} />
       <div className="grid g4">
@@ -78,7 +95,7 @@ export default function Cost() {
             <tbody>{agents.data.items.map((a: any) => {
               const comps = Object.entries<any>(a.cost_by_component ?? {}).sort((x, y) => Number(y[1]) - Number(x[1]));
               const over = a.cost_cap_monthly && Number(a.cost) > Number(a.cost_cap_monthly);
-              return <tr key={a.agent_id}><td><Link to={`/agents/${a.agent_id}?tab=cost`}>{a.name}</Link></td><td>{platformLabel(a.platform)}</td><td className="right num">{money(Number(a.cost))}</td>
+              return <tr key={a.agent_id}><td><Link to={`/agents/${a.agent_id}?tab=value`}>{a.name}</Link></td><td>{platformLabel(a.platform)}</td><td className="right num">{money(Number(a.cost))}</td>
                 <td className="right">{a.cost_cap_monthly ? (over ? <Pill tone="neg">{money(Number(a.cost_cap_monthly))}</Pill> : <span className="num">{money(Number(a.cost_cap_monthly))}</span>) : '—'}</td>
                 <td className="right num">{money(a.cost_per_outcome == null ? null : Number(a.cost_per_outcome), 'USD')}</td><td className="small">{comps[0] ? `${titleCase(comps[0][0])} ${money(Number(comps[0][1]))}` : '—'}</td></tr>;
             })}</tbody>

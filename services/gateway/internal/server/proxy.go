@@ -4,11 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -324,12 +327,19 @@ func (s *Server) proxyModel(def string) http.HandlerFunc {
 			return
 		}
 		model, _ := m["model"].(string)
-		if dep := r.PathValue("deployment"); dep != "" && model == "" {
+		dep := r.PathValue("deployment")
+		if dep != "" && model == "" {
 			model = dep
 		}
 		stream, _ := m["stream"].(bool)
 		path := r.URL.Path
-		s.governModel(w, r, t, a, modelCall{up: up, model: model, stream: stream, body: m, path: func(string) string { return path },
+		pathFn := func(targetModel string) string {
+			if dep != "" && targetModel != "" && targetModel != dep {
+				return strings.Replace(path, "/openai/deployments/"+dep+"/", "/openai/deployments/"+url.PathEscape(targetModel)+"/", 1)
+			}
+			return path
+		}
+		s.governModel(w, r, t, a, modelCall{up: up, model: model, stream: stream, body: m, path: pathFn,
 			textKeys: []string{"messages", "system", "input", "prompt", "instructions"}})
 	}
 }
@@ -388,7 +398,7 @@ func (s *Server) proxyVertex(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	prefix := "/v1/projects/" + r.PathValue("project") + "/locations/" + r.PathValue("location") + "/publishers/" + r.PathValue("publisher") + "/models/"
+	prefix := "/v1/projects/" + url.PathEscape(r.PathValue("project")) + "/locations/" + url.PathEscape(r.PathValue("location")) + "/publishers/" + url.PathEscape(r.PathValue("publisher")) + "/models/"
 	stream := strings.HasPrefix(method, "stream")
 	if sb, ok := m["stream"].(bool); ok && method == "rawPredict" {
 		stream = sb
@@ -442,6 +452,26 @@ func (s *Server) governModel(w http.ResponseWriter, r *http.Request, t *bundle.T
 		}
 		model = o.TargetModel
 		w.Header().Set("x-guardrail-routed-model", o.TargetModel)
+	} else if exp := t.ExperimentFor(a.AgentID); exp != nil {
+		// Deterministic experiment traffic splitting (sticky per trace/session when present).
+		seed := req.TraceID
+		if seed == "" {
+			seed = r.Header.Get("x-session-id")
+		}
+		if seed == "" {
+			seed = o.DecisionID
+		}
+		if v, ok := pickExperimentVariant(exp, seed); ok {
+			w.Header().Set("x-guardrail-experiment", exp.ExperimentID)
+			w.Header().Set("x-guardrail-variant", v.Key)
+			if v.Model != "" && v.Model != model {
+				if _, inBody := m["model"]; inBody || mc.textKeys != nil {
+					m["model"] = v.Model
+				}
+				model = v.Model
+				w.Header().Set("x-guardrail-routed-model", v.Model)
+			}
+		}
 	}
 	if len(o.RedactEntities) > 0 {
 		redact := func(s string) string { return detect.Redact(s, o.RedactEntities) }
@@ -626,8 +656,13 @@ func (s *Server) proxyMCP(w http.ResponseWriter, r *http.Request) {
 	mode := t.MCPMode()
 	reg := t.MCPServer(server)
 	target, known := s.Cfg.MCPServers[server]
+	fromRegistry := false
 	if !known && reg != nil && reg.Endpoint != "" && s.Cfg.MCPRegistryEndpoints {
-		target, known = strings.TrimRight(reg.Endpoint, "/"), true
+		if err := validateMCPEndpoint(reg.Endpoint, s.Cfg.MCPRegistryPublicOnly); err != nil {
+			writeJSON(w, 403, rpcError(nil, -32002, "MCP server endpoint refused: "+err.Error(), ""))
+			return
+		}
+		target, known, fromRegistry = strings.TrimRight(reg.Endpoint, "/"), true, true
 	}
 	raw, err := readAll(r)
 	if err != nil {
@@ -685,8 +720,8 @@ func (s *Server) proxyMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	toolOf := map[any]*mcpCall{}
-	listIDs := map[any]bool{}
+	toolOf := map[string]*mcpCall{}
+	listIDs := map[string]bool{}
 	for _, c := range calls {
 		if c["method"] == "tools/list" {
 			listIDs[idKey(c["id"])] = true
@@ -734,10 +769,10 @@ func (s *Server) proxyMCP(w http.ResponseWriter, r *http.Request) {
 		fwd, _ = json.Marshal(msg)
 	}
 	// MCP server credentials come from Vault (mcp-<server>) or MCP_AUTH_<SERVER>; an agent's own
-	// x-provider-authorization is forwarded only when passthrough is allowed. Servers that need
-	// no credential are called without one.
+	// x-provider-authorization is forwarded only when passthrough is allowed. For registry-sourced
+	// endpoints, only resolve gateway credentials when the server's auth_mode explicitly requests it.
 	authEnv, ok := s.Cfg.MCPAuthEnv[server]
-	if !ok {
+	if !ok && (!fromRegistry || (reg != nil && reg.AuthMode == "gateway_credential")) {
 		authEnv = "MCP_AUTH_" + strings.ToUpper(strings.NewReplacer("-", "_", ".", "_").Replace(server))
 	}
 	mcpUp := config.Upstream{Name: "mcp-" + server, Style: "mcp", APIKeyEnv: authEnv, AuthHeader: "authorization", NoAuth: true}
@@ -857,11 +892,83 @@ func boolInt(b bool) int {
 	return 0
 }
 
-func idKey(v any) any {
-	if n, ok := v.(json.Number); ok {
-		return n.String()
+func idKey(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return "s:" + x
+	case json.Number:
+		return "n:" + x.String()
+	default:
+		b, _ := json.Marshal(v)
+		return "j:" + string(b)
 	}
-	return v
+}
+
+func pickExperimentVariant(exp *bundle.Experiment, seed string) (bundle.ExperimentVariant, bool) {
+	if exp == nil || len(exp.Variants) == 0 {
+		return bundle.ExperimentVariant{}, false
+	}
+	var total float64
+	for _, v := range exp.Variants {
+		if v.Weight > 0 {
+			total += v.Weight
+		}
+	}
+	if total <= 0 {
+		return exp.Variants[0], true
+	}
+	sum := sha256.Sum256([]byte(exp.ExperimentID + "|" + seed))
+	// Map 64-bit hash uniformly into [0, total).
+	r := float64(binary.BigEndian.Uint64(sum[:8])) / float64(^uint64(0)) * total
+	var acc float64
+	for _, v := range exp.Variants {
+		if v.Weight <= 0 {
+			continue
+		}
+		acc += v.Weight
+		if r <= acc {
+			return v, true
+		}
+	}
+	return exp.Variants[len(exp.Variants)-1], true
+}
+
+// validateMCPEndpoint guards registry-provided MCP endpoints against SSRF (metadata services,
+// non-HTTP schemes, embedded credentials, and private/loopback targets when publicOnly is set).
+func validateMCPEndpoint(raw string, publicOnly bool) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return errors.New("invalid URL")
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return errors.New("scheme must be http or https")
+	}
+	if u.User != nil {
+		return errors.New("credentials in URL are not allowed")
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "" {
+		return errors.New("missing host")
+	}
+	if host == "metadata.google.internal" || host == "metadata" {
+		return errors.New("metadata host is not allowed")
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		addr = addr.Unmap()
+		if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsUnspecified() || addr.IsMulticast() {
+			return errors.New("link-local or unspecified IP is not allowed")
+		}
+		if publicOnly && (addr.IsLoopback() || addr.IsPrivate()) {
+			return errors.New("private or loopback IP is not allowed")
+		}
+		return nil
+	}
+	if publicOnly && (host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local")) {
+		return errors.New("local hostname is not allowed")
+	}
+	return nil
 }
 
 func rpcError(id any, code int, msg, decisionID string) map[string]any {

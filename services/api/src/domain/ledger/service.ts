@@ -35,8 +35,8 @@ async function measure(db: Db, tenantId: string, agentId: string, src: any, day:
   const f = src.filter ?? {};
   const params: unknown[] = [];
   let where = `${evidenceWhere(src, params)} AND ts >= $${params.push(day)}::date AND ts < $${params.length}::date + 1 ${extraWhere}`;
-  if (method === 'direct') {
-    // Direct linkage: record linked to the agent, or its id carried on a run as the outcome reference.
+  if (method === 'direct' || method === 'modelled') {
+    // Direct and modelled linkage: record linked to the agent, or its id carried on a run as the outcome reference.
     const refs = src.join_key === 'linked_agent' ? [] : await outcomeRefs(tenantId, agentId, day);
     where += ` AND (linked_agent_id = $${params.push(agentId)} OR record_id = ANY($${params.push(refs)}::text[]) OR outcome_ref = ANY($${params.length}::text[]))`;
   }
@@ -154,11 +154,20 @@ export async function loadCosts(db: Db, tenantId: string, contract: any, day: st
   return costs;
 }
 
-async function fxRate(db: Db, period: string, from: string, to: string): Promise<number> {
+async function fxRateToReporting(db: Db, period: string, currency: string, reportingCurrency: string): Promise<number> {
+  const from = currency.toUpperCase();
+  const to = reportingCurrency.toUpperCase();
   if (from === to) return 1;
-  const r = await one(db, `SELECT rate_to_reporting FROM fx_rate WHERE period <= $1 AND currency = $2 ORDER BY period DESC LIMIT 1`, [period, from]);
+  const r = await one(db, `SELECT rate_to_reporting FROM fx_rate WHERE period <= $1 AND upper(currency) = $2 ORDER BY period DESC LIMIT 1`, [period, from]);
   if (!r) throw conflict(`No approved FX rate for ${from} in ${period}`);
   return Number(r.rate_to_reporting);
+}
+
+async function convertCurrency(db: Db, period: string, amount: number, from: string, to: string, reportingCurrency: string): Promise<number> {
+  if (from.toUpperCase() === to.toUpperCase()) return amount;
+  const fromRate = await fxRateToReporting(db, period, from, reportingCurrency);
+  const toRate = await fxRateToReporting(db, period, to, reportingCurrency);
+  return Math.round((amount * fromRate / toRate) * 10000) / 10000;
 }
 
 export interface DayResult { day: string; posted: number; reversed: number; net_value: number; skipped?: string }
@@ -172,23 +181,28 @@ export async function computeContractDay(db: Db, tenantId: string, contract: any
   const settings = tenant.settings ?? {};
   const conf: ConfidenceTable = { ...DEFAULT_CONFIDENCE, ...(settings.confidence ?? {}) };
   const kpis = await loadKpis(db, tenantId, contract, day);
+  // Convert KPI unit values to the contract currency so benefits and costs share one currency.
+  for (const k of kpis) {
+    if (k.unit_value !== null && k.unit_value !== undefined && k.currency.toUpperCase() !== contract.currency.toUpperCase()) {
+      k.unit_value = await convertCurrency(db, period, Number(k.unit_value), k.currency, contract.currency, tenant.reporting_currency);
+      k.currency = contract.currency;
+    }
+  }
   const costs = await loadCosts(db, tenantId, { ...contract, cost_components: contract.cost_components }, day, settings);
   // Convert cost inputs to the contract currency.
   for (const c of costs) {
-    if (c.currency !== contract.currency) {
-      const toReporting = await fxRate(db, period, c.currency, tenant.reporting_currency);
-      const contractRate = await fxRate(db, period, contract.currency, tenant.reporting_currency);
-      c.amount = Math.round((c.amount * toReporting / contractRate) * 10000) / 10000;
+    if (c.currency.toUpperCase() !== contract.currency.toUpperCase()) {
+      c.amount = await convertCurrency(db, period, c.amount, c.currency, contract.currency, tenant.reporting_currency);
       c.currency = contract.currency;
     }
   }
   const desired: EntryDraft[] = [...benefitEntries(kpis, conf), ...costEntries(costs, contract.cost_components as CostComponent[])];
   const version = await one(db, `SELECT agent_version_id FROM agent_version WHERE agent_id = $1 AND valid_from < $2::date + 1 ORDER BY valid_from DESC LIMIT 1`, [contract.agent_id, day]);
   const active = await many(db, `SELECT e.entry_id, e.entry_type, e.component, e.kpi_id, e.amount, e.sub_agent_id FROM ledger_entry e
-    WHERE e.contract_id = $1 AND e.period_date = $2 AND e.reverses_entry_id IS NULL
+    WHERE e.contract_id = $1 AND e.period_date = $2 AND e.reverses_entry_id IS NULL AND e.is_correction = false
       AND NOT EXISTS (SELECT 1 FROM ledger_entry r WHERE r.reverses_entry_id = e.entry_id AND r.period_date = e.period_date)`, [contract.contract_id, day]);
   const plan = reconcileEntries(active, desired);
-  const rate = await fxRate(db, period, contract.currency, tenant.reporting_currency);
+  const rate = await fxRateToReporting(db, period, contract.currency, tenant.reporting_currency);
   for (const id of plan.reverse) {
     await db.query(`INSERT INTO ledger_entry (tenant_id, contract_id, agent_id, agent_version_id, kpi_id, period_date, entry_type, component, amount, currency, amount_reporting,
         quantity, unit, method, confidence, sub_agent_id, source_refs, reverses_entry_id, reason, created_by)
@@ -208,10 +222,19 @@ export async function computeContractDay(db: Db, tenantId: string, contract: any
 
 /** value_snapshot is derived and rebuildable from the ledger. */
 export async function refreshSnapshot(db: Db, tenantId: string, contract: any, day: string, kpis?: KpiInput[]) {
-  const entries = await many(db, `SELECT entry_type, component, amount, confidence, method FROM ledger_entry WHERE contract_id = $1 AND period_date = $2`, [contract.contract_id, day]);
+  // Use only active (unreversed) entries so cancelled reversal pairs do not distort amount-weighted confidence.
+  const entries = await many(db, `SELECT e.entry_type, e.component, e.amount, e.confidence, e.method
+    FROM ledger_entry e
+    WHERE e.contract_id = $1 AND e.period_date = $2 AND e.reverses_entry_id IS NULL
+      AND NOT EXISTS (SELECT 1 FROM ledger_entry r WHERE r.reverses_entry_id = e.entry_id AND r.period_date = e.period_date)`,
+    [contract.contract_id, day]);
   const targetDaily = Number(contract.target_net_value_monthly) / daysInMonth(monthOf(day));
   const s = snapshotOf(entries.map((e) => ({ ...e, amount: Number(e.amount), confidence: Number(e.confidence) })), targetDaily);
-  const volume = kpis?.find((k) => k.role === 'primary')?.measured ?? 0;
+  let volume = kpis ? (kpis.find((k) => k.role === 'primary')?.measured ?? 0) : null;
+  if (volume === null) {
+    const existing = await one(db, `SELECT volume FROM value_snapshot WHERE agent_id = $1 AND period_date = $2`, [contract.agent_id, day]);
+    volume = Number(existing?.volume ?? 0);
+  }
   const estimated = contract.attribution_method === 'modelled' || entries.some((e) => e.method === 'declared' && e.entry_type === 'benefit');
   await db.query(`INSERT INTO value_snapshot (tenant_id, agent_id, contract_id, period_date, benefit, benefit_by_kpi, cost_by_component, cost_total, net_value, target_daily, pct_target, confidence, volume, estimated, computed_at)
     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14, now())

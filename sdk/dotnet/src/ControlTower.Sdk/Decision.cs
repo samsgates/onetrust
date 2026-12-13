@@ -22,7 +22,7 @@ public sealed record Decision
     /// <summary>True when the call may proceed (possibly re-routed or with redacted content).</summary>
     [JsonIgnore] public bool Allowed => Proceeds.Contains(Result);
 
-    public override string ToString() => Reasons.Count == 0 ? Result : $"{Result}: {string.Join("; ", Reasons)}";
+    public override string ToString() => Reasons is null || Reasons.Count == 0 ? Result : $"{Result}: {string.Join("; ", Reasons)}";
 
     /// <summary>The delegation the gateway checked.</summary>
     public sealed record DelegationInfo
@@ -97,7 +97,7 @@ public sealed record DecideRequest
 public class BlockedException : Exception
 {
     public Decision Decision { get; }
-    public BlockedException(Decision d) : base($"{d.Result}: {(d.Reasons.Count == 0 ? "blocked by policy" : string.Join("; ", d.Reasons))}") => Decision = d;
+    public BlockedException(Decision d) : base($"{d.Result}: {(d.Reasons is null || d.Reasons.Count == 0 ? "blocked by policy" : string.Join("; ", d.Reasons))}") => Decision = d;
 }
 
 /// <summary>Nobody approved a held call in time and the policy denies on timeout.</summary>

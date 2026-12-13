@@ -7,8 +7,14 @@ import { brand } from '../lib/brand';
 import { finishSso, startSso, type SsoConfig } from '../lib/oidc';
 import { useSession } from '../lib/session';
 import { useTheme } from '../lib/theme';
+import { useDebouncedValue } from '../lib/useApi';
 
 interface AuthConfig { tenant: { slug: string; name: string; region: string } | null; sso: SsoConfig | null; local_auth: boolean }
+
+function safeNext(raw: string | null | undefined): string {
+  if (!raw || !raw.startsWith('/') || raw.startsWith('//') || raw.includes('\\')) return '/';
+  return raw;
+}
 
 export function SignIn() {
   const { me, signIn, signInWithIdToken } = useSession();
@@ -16,21 +22,26 @@ export function SignIn() {
   const [params] = useSearchParams();
   const nav = useNavigate();
   const [tenant, setTenant] = useState(params.get('tenant') ?? localStorage.getItem('tenant') ?? '');
+  const debouncedTenant = useDebouncedValue(tenant, 300);
   const [cfg, setCfg] = useState<AuthConfig | null>(null);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  const next = params.get('next') || '/';
+  const next = safeNext(params.get('next'));
 
   useEffect(() => {
-    get<AuthConfig>(`/v1/auth/config${qs({ tenant })}`).then(setCfg).catch(() => setCfg({ tenant: null, sso: null, local_auth: false }));
-  }, [tenant]);
+    const controller = new AbortController();
+    get<AuthConfig>(`/v1/auth/config${qs({ tenant: debouncedTenant })}`, controller.signal)
+      .then(setCfg)
+      .catch(() => { if (!controller.signal.aborted) setCfg({ tenant: null, sso: null, local_auth: false }); });
+    return () => controller.abort();
+  }, [debouncedTenant]);
   useEffect(() => {
     if (!cfg?.sso || !params.get('code')) return;
     setBusy(true);
     finishSso(cfg.sso)
-      .then(async (r) => { if (r) { await signInWithIdToken(r.tenant, r.idToken); nav(r.next || '/', { replace: true }); } })
+      .then(async (r) => { if (r) { await signInWithIdToken(r.tenant, r.idToken); nav(safeNext(r.next), { replace: true }); } })
       .catch((e) => setError(e.message))
       .finally(() => setBusy(false));
   }, [cfg, params, signInWithIdToken, nav]);

@@ -36,7 +36,7 @@ const fake: TelemetryStore = {
       cost_sum: rs.reduce((a, b) => a + b.cost, 0), latency_total: rs.reduce((a, b) => a + b.calls * 120, 0) });
     const group = (key: (c: (typeof calls)[number]) => string) => [...new Set(rows.map(key))].map((k) => ({ k, rs: rows.filter((c) => key(c) === k) }));
     if (sql.includes('GROUP BY server, tool')) return group((c) => `${c.server}|${c.tool}`).map(({ k, rs }) => ({ server: k.split('|')[0], tool: k.split('|')[1], ...sum(rs) })) as T[];
-    if (sql.includes('GROUP BY tool')) return group((c) => c.tool).map(({ k, rs }) => ({ tool: k, ...sum(rs), latency_quantiles: [180], last_hour: '2026-12-10 10:00:00' })) as T[];
+    if (sql.includes('GROUP BY tool')) return group((c) => c.tool).map(({ k, rs }) => ({ tool: k, ...sum(rs), latency_quantiles: [100, 180], last_hour: '2026-12-10 10:00:00' })) as T[];
     if (sql.includes('GROUP BY agent_id')) return group((c) => c.agent).map(({ k, rs }) => ({ agent_ref: k, ...sum(rs) })) as T[];
     if (sql.includes('GROUP BY day')) return [{ day: '2026-12-10', ...sum(rows) }] as T[];
     if (sql.includes('GROUP BY server')) return group((c) => c.server).map(({ k, rs }) => ({ server: k, ...sum(rs), tools_used: new Set(rs.map((r) => r.tool)).size, agents_n: new Set(rs.map((r) => r.agent)).size, unregistered_calls: rs.filter((r) => !r.registered).reduce((a, b) => a + b.calls, 0) })) as T[];

@@ -49,7 +49,8 @@ export const MCP_RULES: Rule[] = [
   { from: ['Restricted'], event: 'lift_restriction', to: 'Approved', direct: true, guard: (f) => [...needApprover(f), ...needReason(f)] },
   { from: ['Approved', 'Restricted'], event: 'suspend', to: 'Suspended', direct: true, guard: (f) => [...needApprover(f), ...needReason(f)] },
   { from: ['Suspended'], event: 'reinstate', to: 'Approved', direct: true, guard: (f) => [...needApprover(f), ...needReason(f)] },
-  { from: ['Discovered', 'Intake', 'Approved', 'Restricted', 'Suspended', 'Rejected'], event: 'retire', to: 'Retired', direct: true, guard: needReason }
+  { from: ['Discovered', 'Intake', 'Rejected'], event: 'retire', to: 'Retired', direct: true, guard: needReason },
+  { from: ['Approved', 'Restricted', 'Suspended'], event: 'retire', to: 'Retired', direct: true, guard: (f) => [...needApprover(f), ...needReason(f)] }
 ];
 
 export function mcpEventFor(from: McpState, to: McpState): McpEvent | undefined {

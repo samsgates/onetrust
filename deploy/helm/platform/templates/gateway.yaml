@@ -6,7 +6,9 @@ metadata:
   name: {{ .Release.Name }}-gateway
   labels: {{- include "platform.labels" . | nindent 4 }}
 spec:
+  {{- if not $v.autoscaling.enabled }}
   replicas: {{ $v.replicas }}
+  {{- end }}
   selector:
     matchLabels: {{- include "platform.selector" $c | nindent 6 }}
   template:
@@ -37,7 +39,7 @@ spec:
             - { name: OPENFGA_STORE_ID, value: {{ .Values.openfga.storeId | quote }} }
             - { name: OPENFGA_MODEL_ID, value: {{ .Values.openfga.modelId | quote }} }
             - { name: MCP_SERVERS, value: {{ .Values.gateway.mcpServers | quote }} }
-            - { name: MCP_REGISTRY_ENDPOINTS, value: {{ .Values.gateway.mcpRegistryEndpoints | default true | quote }} }
+            - { name: MCP_REGISTRY_ENDPOINTS, value: {{ .Values.gateway.mcpRegistryEndpoints | quote }} }
             - { name: GATEWAY_UPSTREAMS_JSON, value: {{ .Values.gateway.upstreamsJson | quote }} }
             - { name: LOG_LEVEL, value: {{ .Values.logLevel | quote }} }
             - { name: OPENFGA_REQUIRED, value: {{ .Values.openfga.required | quote }} }

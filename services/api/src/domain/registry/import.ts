@@ -43,14 +43,20 @@ export async function mapRow(db: Db, row: Record<string, any>) {
 
 export interface ImportResult { created: number; updated: number; failed: number; errors: { row: number; message: string }[] }
 
-export async function importAgents(db: Db, tenantId: string, rows: Record<string, any>[], mode: 'create' | 'upsert', actor: Actor, offset = 0): Promise<ImportResult> {
+export async function importAgents(db: Db, tenantId: string, rows: Record<string, any>[], mode: 'create' | 'upsert', actor: Actor, offset = 0, allowedBus: string[] | null = null): Promise<ImportResult> {
   const res: ImportResult = { created: 0, updated: 0, failed: 0, errors: [] };
   for (let i = 0; i < rows.length; i++) {
     await db.query('SAVEPOINT row_import');
     try {
       const input = await mapRow(db, rows[i]);
-      const existing = await one(db, `SELECT agent_id FROM agent WHERE slug = $1`, [input.slug ?? slugify(input.name)]);
+      if (allowedBus !== null && (!input.bu_id || !allowedBus.includes(input.bu_id))) {
+        throw new Error('Business unit is outside your scope');
+      }
+      const existing = await one(db, `SELECT agent_id, bu_id FROM agent WHERE slug = $1`, [input.slug ?? slugify(input.name)]);
       if (existing && mode === 'upsert') {
+        if (allowedBus !== null && (!existing.bu_id || !allowedBus.includes(existing.bu_id))) {
+          throw new Error('Existing agent belongs to a business unit outside your scope');
+        }
         const { platform_links: _l, slug: _s, ...patch } = input;
         await updateAgent(db, tenantId, existing.agent_id, patch, actor);
         res.updated++;

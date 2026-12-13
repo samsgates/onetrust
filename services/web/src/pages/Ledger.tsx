@@ -1,10 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { Page } from '../components/Layout';
 import { PeriodSelect } from '../components/PeriodSelect';
-import { Card, Empty, ErrorBox, Field, Loading, Modal, Pill, Stat, StatusPill } from '../components/ui';
+import { Card, Combobox, Confirm, Empty, ErrorBox, Field, Loading, Modal, Pill, Stat, StatusPill, type SelectOption } from '../components/ui';
 import { download, post, qs } from '../lib/api';
-import { currentPeriod, date, money, monthLabel, num, pct } from '../lib/format';
+import { currentPeriod, date, money, monthLabel, num, pct, platformLabel } from '../lib/format';
 import { useSession } from '../lib/session';
 import { useToast } from '../lib/toast';
 import { useApi } from '../lib/useApi';
@@ -17,10 +17,12 @@ export default function Ledger() {
   const nav = useNavigate();
   const contracts = useApi<any>('/v1/contracts?status=approved');
   const agentId = id ?? contracts.data?.items?.[0]?.agent_id ?? null;
+  const directAgent = useApi<any>(id && !(contracts.data?.items ?? []).some((c: any) => c.agent_id === id) ? `/v1/agents/${id}` : null, [id, contracts.data]);
   const [period, setPeriod] = useState(currentPeriod(-1));
   const [offset, setOffset] = useState(0);
   const [type, setType] = useState('');
   const [correct, setCorrect] = useState<any>(null);
+  const [confirmClose, setConfirmClose] = useState(false);
   const toast = useToast();
   const { can } = useSession();
   useEffect(() => setOffset(0), [agentId, period, type]);
@@ -28,18 +30,38 @@ export default function Ledger() {
   const entries = useApi<any>(agentId ? `/v1/ledger/entries${qs({ agent_id: agentId, period, entry_type: type, limit: PAGE, offset })}` : null);
   const periods = useApi<any>('/v1/ledger/periods');
   const pstate = (periods.data?.items ?? []).find((p: any) => p.period === period);
-  const agentName = (contracts.data?.items ?? []).find((c: any) => c.agent_id === agentId)?.agent_name ?? '';
+
+  const agentOptions = useMemo<SelectOption[]>(() => {
+    const opts: SelectOption[] = (contracts.data?.items ?? []).map((c: any) => ({
+      value: c.agent_id,
+      label: c.agent_name,
+      hint: platformLabel(c.platform),
+    }));
+    if (id && !opts.some((o) => o.value === id)) {
+      opts.unshift({ value: id, label: directAgent.data?.name ?? id.slice(0, 8), hint: 'No approved contract' });
+    }
+    return opts;
+  }, [contracts.data, id, directAgent.data]);
+
+  const agentName = agentOptions.find((o) => o.value === agentId)?.label ?? '';
   const v = value.data;
   const kpi = Object.entries(v?.benefit_by_kpi ?? {})[0];
   return (
     <Page title={agentName ? `Outcome ledger · ${agentName}` : 'Outcome ledger'} sub={v ? `${monthLabel(period)}: ${money(v.benefit, v.currency, true)} benefit becomes ${money(v.net_value, v.currency, true)} net value` : 'Append-only value ledger per agent'}
       actions={<>
-        <select className="input" style={{ width: 220 }} value={agentId ?? ''} onChange={(e) => nav(`/agents/${e.target.value}/ledger`)} aria-label="Agent">
-          {(contracts.data?.items ?? []).map((c: any) => <option key={c.agent_id} value={c.agent_id}>{c.agent_name}</option>)}
-        </select>
+        <div style={{ width: 240 }}>
+          <Combobox
+            value={agentId ?? ''}
+            onChange={(nextId) => nextId && nav(`/agents/${nextId}/ledger`)}
+            options={agentOptions}
+            clearable={false}
+            placeholder="Select agent…"
+            ariaLabel="Agent"
+          />
+        </div>
         <PeriodSelect value={period} onChange={setPeriod} />
       </>}>
-      {contracts.data && !contracts.data.items.length && <Empty>No approved contracts yet. <Link to="/contracts/new">Create an intent contract</Link> to start the ledger.</Empty>}
+      {contracts.data && !contracts.data.items.length && !id && <Empty>No approved contracts yet. <Link to="/contracts/new">Create an intent contract</Link> to start the ledger.</Empty>}
       <ErrorBox error={value.error ?? entries.error} />
       {agentId && (
         <>
@@ -53,7 +75,7 @@ export default function Ledger() {
           <Card flush title="Ledger entries" actions={<>
             <select className="input" style={{ width: 140 }} value={type} onChange={(e) => setType(e.target.value)} aria-label="Entry type"><option value="">All entries</option><option value="benefit">Benefit</option><option value="cost">Cost</option></select>
             {can('ledger:export') && <button className="btn sm" onClick={() => download(`/v1/ledger/export${qs({ period, format: 'csv' })}`, `ledger-${period}.csv`).catch((e) => toast(e.message, true))}>Export for finance</button>}
-            {can('ledger:close') && pstate?.status !== 'closed' && period < currentPeriod() && <button className="btn sm primary" onClick={async () => { try { await post(`/v1/ledger/periods/${period}/close`); toast(`${monthLabel(period)} closed`); periods.reload(); } catch (e) { toast((e as Error).message, true); } }}>Close {monthLabel(period).split(' ')[0]}</button>}
+            {can('ledger:close') && pstate?.status !== 'closed' && period < currentPeriod() && <button className="btn sm primary" onClick={() => setConfirmClose(true)}>Close {monthLabel(period).split(' ')[0]}</button>}
           </>}>
             {entries.loading && !entries.data ? <div style={{ padding: 20 }}><Loading /></div> : (
               <div className="table-wrap">
@@ -88,6 +110,18 @@ export default function Ledger() {
         </>
       )}
       {correct && <CorrectionDialog entry={correct} onClose={() => setCorrect(null)} onDone={() => { setCorrect(null); entries.reload(); }} />}
+      {confirmClose && (
+        <Confirm
+          title={`Close accounting period ${monthLabel(period)}`}
+          confirmLabel={`Close ${monthLabel(period)}`}
+          body={<p>Closing <strong>{monthLabel(period)}</strong> freezes ledger entries across all agents for finance reporting. Later adjustments must be posted as audited reversing entries.</p>}
+          onClose={() => setConfirmClose(false)}
+          onConfirm={async () => {
+            try { await post(`/v1/ledger/periods/${period}/close`); toast(`${monthLabel(period)} closed`); periods.reload(); }
+            catch (e) { toast((e as Error).message, true); }
+          }}
+        />
+      )}
     </Page>
   );
 }

@@ -24,7 +24,12 @@ const P: Record<string, string> = {
   plus: 'M12 5v14M5 12h14',
   download: 'M12 4v12M6 10l6 6 6-6M4 20h16',
   pause: 'M8 5v14M16 5v14',
-  arrow: 'M5 12h14M13 6l6 6-6 6'
+  arrow: 'M5 12h14M13 6l6 6-6 6',
+  menu: 'M4 6h16M4 12h16M4 18h16',
+  copy: 'M9 9h11v11H9zM5 15H4a1 1 0 01-1-1V4a1 1 0 011-1h10a1 1 0 011 1v1',
+  chevron: 'M6 9l6 6 6-6',
+  close: 'M6 6l12 12M18 6L6 18',
+  rollback: 'M9 14l-5-5 5-5M4 9h10.5a5.5 5.5 0 010 11H11'
 };
 
 export function Icon({ name, size = 18 }: { name: keyof typeof P | string; size?: number }) {

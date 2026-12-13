@@ -1,6 +1,9 @@
 import type { Span } from '@opentelemetry/api';
 
-const env = (k: string) => (typeof process !== 'undefined' ? process.env[k] : undefined);
+const env = (k: string) => {
+  const v = typeof process !== 'undefined' ? process.env[k]?.trim() : undefined;
+  return v ? v : undefined;
+};
 const slug = env('CT_BRAND_SLUG') ?? 'onetrust';
 export const AGENT_ID_ATTR = `${slug}.agent.id`;
 export const PARENT_AGENT_ATTR = `${slug}.agent.parent.id`;
@@ -19,7 +22,11 @@ export async function agentRun<T>(name: string, agentId: string, fn: (span: Span
     span.setAttributes({ 'gen_ai.operation.name': 'invoke_agent', 'gen_ai.agent.name': name, 'gen_ai.agent.id': agentId, [AGENT_ID_ATTR]: agentId });
     if (o.parentAgentId) span.setAttribute(PARENT_AGENT_ATTR, o.parentAgentId);
     if (o.outcomeRef) span.setAttribute(OUTCOME_REF_ATTR, o.outcomeRef);
-    try { return await fn(span); } catch (e) { span.recordException(e as Error); span.setStatus({ code: SpanStatusCode.ERROR }); throw e; } finally { span.end(); }
+    try { return await fn(span); } catch (e) {
+      span.recordException(e as Error);
+      span.setStatus({ code: SpanStatusCode.ERROR, message: e instanceof Error ? e.message : String(e) });
+      throw e;
+    } finally { span.end(); }
   });
 }
 

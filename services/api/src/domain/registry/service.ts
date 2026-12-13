@@ -5,6 +5,7 @@ import { badRequest, guardFailed, notFound, validation } from '../../lib/errors.
 import { sha256 } from '../../lib/crypto.js';
 import { canonicalJson } from '../../lib/canonical.js';
 import { emit } from '../../services/outbox.js';
+import { enqueue } from '../../services/jobs.js';
 import { audit, type Actor } from '../../services/audit.js';
 import { delegationSchema, memberRef, setMembers } from './members.js';
 import { evaluateTransition, eventFor, missingRequiredFields, type State, type TransitionEvent, STATES } from './lifecycle.js';
@@ -154,6 +155,8 @@ const PATCHABLE = ['name', 'description', 'purpose', 'category', 'platform', 'bu
   'risk_tier', 'integration_depth', 'data_classes', 'user_population', 'external_actions', 'regulated_use', 'environments', 'tools', 'models',
   'policy_keys', 'custom_attributes', 'timezone', 'approval_channel', 'fallback_model', 'content_capture', 'content_retention_days', 'sampling_rate', 'delegation'] as const;
 
+const GATEWAY_FIELDS = new Set(['risk_tier', 'autonomy_level', 'tools', 'models', 'policy_keys', 'fallback_model', 'approval_channel', 'data_classes', 'sampling_rate', 'content_capture', 'delegation', 'bu_id', 'timezone', 'integration_depth']);
+
 export async function updateAgent(db: Db, tenantId: string, id: string, patch: Partial<AgentInput>, actor: Actor): Promise<any> {
   const before = await getAgent(db, id);
   if (before.lifecycle_state === 'Retired') throw badRequest('Retired agents cannot be changed');
@@ -163,6 +166,17 @@ export async function updateAgent(db: Db, tenantId: string, id: string, patch: P
     for (const [k, v] of Object.entries(patch.custom_attributes)) { if (v === null) delete merged[k]; else merged[k] = v; }
     await validateCustomAttributes(db, tenantId, merged);
     patch = { ...patch, custom_attributes: merged };
+  }
+  // Enforce tenant content_capture policy when enabling content capture or setting retention days.
+  if (patch.content_capture === true || patch.content_retention_days !== undefined) {
+    const t = await one(db, `SELECT settings FROM tenant WHERE tenant_id = $1`, [tenantId]);
+    if (patch.content_capture === true && t?.settings?.content_capture_allowed !== true) {
+      throw badRequest('Content capture is disabled by tenant settings');
+    }
+    const maxDays = Number(t?.settings?.content_retention_days_max ?? 30);
+    if (patch.content_retention_days !== undefined && patch.content_retention_days > maxDays) {
+      throw badRequest(`content_retention_days cannot exceed tenant maximum of ${maxDays} days`);
+    }
   }
   // Delegation limits are part of the agent's permissions: a change is versioned.
   if (patch.delegation !== undefined && canonicalJson(patch.delegation) !== canonicalJson(before.delegation ?? {})) {
@@ -188,6 +202,9 @@ export async function updateAgent(db: Db, tenantId: string, id: string, patch: P
   if (patch.members !== undefined) await setMembers(db, tenantId, after.agent_id, patch.members, actor);
   await audit(db, tenantId, actor, { action: 'agent.updated', subjectType: 'agent', subjectId: before.agent_id, before, after });
   await emit(db, tenantId, 'agent.updated', `agents/${before.agent_id}`, { agent_id: before.agent_id, fields: Object.keys(patch) });
+  if (Object.keys(patch).some((k) => GATEWAY_FIELDS.has(k))) {
+    await enqueue(db, tenantId, 'policy.bundle_build', {}, { dedupeKey: `bundle:${tenantId}` });
+  }
   return getAgent(db, before.agent_id);
 }
 
@@ -227,6 +244,7 @@ export async function transitionAgent(db: Db, tenantId: string, id: string, opts
     policiesBound: policyKeys.length > 0,
     actorIsApproverOrSecurity: opts.actorRoles.some((r) => ['security_analyst', 'governance_lead', 'tenant_admin', 'agent_owner', 'business_owner'].includes(r))
       && (event !== 'kill_switch' || opts.actorRoles.some((r) => ['security_analyst', 'tenant_admin'].includes(r))),
+    actorIsGovernanceApprover: opts.skipApproval === true || opts.actorRoles.some((r) => ['security_analyst', 'governance_lead', 'tenant_admin'].includes(r)),
     rootCauseRecorded: !!(await one(db, `SELECT 1 FROM incident WHERE agent_id = $1 AND root_cause IS NOT NULL AND opened_at > now() - interval '90 days'`, [a.agent_id])) || !!(opts.reason && opts.reason.toLowerCase().startsWith('root cause:')),
     identityRevoked: !!(await one(db, `SELECT 1 FROM change_action WHERE agent_id = $1 AND action_type IN ('revoke_identity','retire','kill') AND state IN ('executed','verified')`, [a.agent_id])) || a.platform === 'custom',
     ledgerClosed: !(await one(db, `SELECT 1 FROM intent_contract WHERE agent_id = $1 AND status IN ('approved','in_review','draft')`, [a.agent_id])),
@@ -240,5 +258,6 @@ export async function transitionAgent(db: Db, tenantId: string, id: string, opts
     [tenantId, a.agent_id, from, res.to, event, opts.actor.id, opts.reason ?? null]);
   await audit(db, tenantId, opts.actor, { action: `agent.transition.${event}`, subjectType: 'agent', subjectId: a.agent_id, payload: { from, to: res.to, reason: opts.reason } });
   await emit(db, tenantId, 'agent.state_changed', `agents/${a.agent_id}`, { agent_id: a.agent_id, from, to: res.to, event, reason: opts.reason ?? null });
+  await enqueue(db, tenantId, 'policy.bundle_build', {}, { dedupeKey: `bundle:${tenantId}` });
   return getAgent(db, a.agent_id);
 }

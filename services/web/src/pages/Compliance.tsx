@@ -1,9 +1,9 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Page } from '../components/Layout';
-import { Bar, Card, Chips, Empty, ErrorBox, Field, Loading, Modal, Pill, Stat, StatusPill } from '../components/ui';
+import { Bar, Card, Chips, Combobox, Empty, ErrorBox, Field, Loading, Modal, Pill, Stat, StatusPill, type SelectOption } from '../components/ui';
 import { download, post } from '../lib/api';
-import { date, dateTime, num, pct } from '../lib/format';
+import { date, dateTime, num, pct, platformLabel } from '../lib/format';
 import { useSession } from '../lib/session';
 import { useToast } from '../lib/toast';
 import { useApi } from '../lib/useApi';
@@ -18,6 +18,7 @@ export default function Compliance() {
   const [fw, setFw] = useState('EU_AI_ACT');
   const [gen, setGen] = useState(false);
   const { can } = useSession();
+  const toast = useToast();
   const s = summary.data;
   const frameworks = s ? Object.entries<any>(s.frameworks) : [];
   return (
@@ -64,8 +65,8 @@ export default function Compliance() {
                   <div className="grow"><strong>{p.agent_name}</strong><div className="muted small">{date(p.period_from)} to {date(p.period_to)} · {dateTime(p.created_at)}</div></div>
                   <StatusPill status={p.status} />
                   {p.status === 'completed' && <>
-                    <button className="btn sm" onClick={() => download(`/v1/evidence-packs/${p.pack_id}/files/pdf`, `evidence-${p.pack_id}.pdf`)}>PDF</button>
-                    <button className="btn sm" onClick={() => download(`/v1/evidence-packs/${p.pack_id}/files/json`, `evidence-${p.pack_id}.json`)}>JSON</button>
+                    <button className="btn sm" onClick={() => download(`/v1/evidence-packs/${p.pack_id}/files/pdf`, `evidence-${p.pack_id}.pdf`).catch((e) => toast(e.message, true))}>PDF</button>
+                    <button className="btn sm" onClick={() => download(`/v1/evidence-packs/${p.pack_id}/files/json`, `evidence-${p.pack_id}.json`).catch((e) => toast(e.message, true))}>JSON</button>
                   </>}
                 </div>
               ))}</div>
@@ -86,19 +87,41 @@ export default function Compliance() {
 }
 
 function GeneratePack({ onClose, onDone }: { onClose: () => void; onDone: () => void }) {
-  const agents = useApi<any>('/v1/agents?limit=500');
+  const agents = useApi<any>('/v1/agents?limit=500&sort=name');
   const toast = useToast();
   const today = new Date().toISOString().slice(0, 10);
-  const [f, setF] = useState({ agent_id: '', period_from: new Date(Date.now() - 90 * 864e5).toISOString().slice(0, 10), period_to: today });
+  const daysAgo = (n: number) => new Date(Date.now() - n * 864e5).toISOString().slice(0, 10);
+  const [preset, setPreset] = useState('90');
+  const [f, setF] = useState({ agent_id: '', period_from: daysAgo(90), period_to: today });
+  const agentOptions = useMemo<SelectOption[]>(() => (agents.data?.items ?? []).map((a: any) => ({
+    value: a.agent_id,
+    label: a.name,
+    hint: `${platformLabel(a.platform)} · Tier ${a.risk_tier}`,
+  })), [agents.data]);
+  const badDates = f.period_from > f.period_to;
   return (
-    <Modal title="Generate evidence pack" onClose={onClose} footer={<><button className="btn" onClick={onClose}>Cancel</button><button className="btn primary" disabled={!f.agent_id} onClick={async () => {
+    <Modal title="Generate evidence pack" onClose={onClose} footer={<><button className="btn" onClick={onClose}>Cancel</button><button className="btn primary" disabled={!f.agent_id || badDates} onClick={async () => {
       try { await post('/v1/evidence-packs', f); toast('Evidence pack is being generated'); onDone(); } catch (e) { toast((e as Error).message, true); }
     }}>Generate</button></>}>
-      <Field label="Agent"><select className="input" value={f.agent_id} onChange={(e) => setF({ ...f, agent_id: e.target.value })}><option value="">Choose an agent</option>{(agents.data?.items ?? []).map((a: any) => <option key={a.agent_id} value={a.agent_id}>{a.name}</option>)}</select></Field>
+      <Field label="Agent"><Combobox value={f.agent_id} onChange={(v) => setF({ ...f, agent_id: v })} options={agentOptions} placeholder="Search registered agents…" ariaLabel="Agent" /></Field>
+      <Field label="Reporting period">
+        <select className="input" value={preset} onChange={(e) => {
+          const v = e.target.value;
+          setPreset(v);
+          if (v !== 'custom') setF((prev) => ({ ...prev, period_from: daysAgo(Number(v)), period_to: today }));
+        }}>
+          <option value="30">Last 30 days</option>
+          <option value="90">Last 90 days (Quarter)</option>
+          <option value="180">Last 180 days (6 months)</option>
+          <option value="365">Last 365 days (Annual)</option>
+          <option value="custom">Custom dates</option>
+        </select>
+      </Field>
       <div className="grid g2">
-        <Field label="From"><input className="input" type="date" value={f.period_from} onChange={(e) => setF({ ...f, period_from: e.target.value })} /></Field>
-        <Field label="To"><input className="input" type="date" value={f.period_to} max={today} onChange={(e) => setF({ ...f, period_to: e.target.value })} /></Field>
+        <Field label="From"><input className="input" type="date" value={f.period_from} max={today} onChange={(e) => { setPreset('custom'); setF({ ...f, period_from: e.target.value }); }} /></Field>
+        <Field label="To"><input className="input" type="date" value={f.period_to} max={today} onChange={(e) => { setPreset('custom'); setF({ ...f, period_to: e.target.value }); }} /></Field>
       </div>
+      {badDates && <span className="small neg">Start date must be on or before end date.</span>}
     </Modal>
   );
 }

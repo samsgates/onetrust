@@ -34,7 +34,10 @@ func NewCA() (*CA, error) {
 	if err != nil {
 		return nil, err
 	}
-	serial, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 120))
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 120))
+	if err != nil {
+		return nil, err
+	}
 	tmpl := &x509.Certificate{SerialNumber: serial, Subject: pkix.Name{CommonName: "Agent gateway sidecar CA", Organization: []string{"Agent control tower"}},
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(365 * 24 * time.Hour), IsCA: true, BasicConstraintsValid: true,
 		MaxPathLen: 0, MaxPathLenZero: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign}
@@ -42,7 +45,10 @@ func NewCA() (*CA, error) {
 	if err != nil {
 		return nil, err
 	}
-	cert, _ := x509.ParseCertificate(der)
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		return nil, err
+	}
 	return &CA{Cert: cert, CertPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), key: key, leaves: map[string]*tls.Certificate{}, now: time.Now}, nil
 }
 
@@ -71,19 +77,32 @@ func LoadCA(certPEM, keyPEM []byte) (*CA, error) {
 	return &CA{Cert: cert, CertPEM: certPEM, key: key, leaves: map[string]*tls.Certificate{}, now: time.Now}, nil
 }
 
+const maxLeafCache = 1024
+
 // Leaf returns a certificate for host, issuing and caching one when needed.
 func (c *CA) Leaf(host string) (*tls.Certificate, error) {
+	if host == "" {
+		return nil, errors.New("sidecar CA: host is required")
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if l, ok := c.leaves[host]; ok && c.now().Before(l.Leaf.NotAfter.Add(-time.Hour)) {
+	now := c.now()
+	if l, ok := c.leaves[host]; ok && now.Before(l.Leaf.NotAfter.Add(-time.Hour)) {
 		return l, nil
 	}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, err
 	}
-	serial, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 120))
-	tmpl := &x509.Certificate{SerialNumber: serial, Subject: pkix.Name{CommonName: host}, NotBefore: c.now().Add(-time.Hour), NotAfter: c.now().Add(7 * 24 * time.Hour),
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 120))
+	if err != nil {
+		return nil, err
+	}
+	notAfter := now.Add(7 * 24 * time.Hour)
+	if c.Cert != nil && notAfter.After(c.Cert.NotAfter) {
+		notAfter = c.Cert.NotAfter
+	}
+	tmpl := &x509.Certificate{SerialNumber: serial, Subject: pkix.Name{CommonName: host}, NotBefore: now.Add(-time.Hour), NotAfter: notAfter,
 		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
 	if ip := net.ParseIP(host); ip != nil {
 		tmpl.IPAddresses = []net.IP{ip}
@@ -94,7 +113,20 @@ func (c *CA) Leaf(host string) (*tls.Certificate, error) {
 	if err != nil {
 		return nil, err
 	}
-	leaf, _ := x509.ParseCertificate(der)
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		return nil, err
+	}
+	if len(c.leaves) >= maxLeafCache {
+		for k, v := range c.leaves {
+			if !now.Before(v.Leaf.NotAfter.Add(-time.Hour)) {
+				delete(c.leaves, k)
+			}
+		}
+		if len(c.leaves) >= maxLeafCache {
+			c.leaves = map[string]*tls.Certificate{}
+		}
+	}
 	tc := &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}
 	c.leaves[host] = tc
 	return tc, nil

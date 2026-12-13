@@ -82,8 +82,9 @@ type Config struct {
 }
 
 type Proxy struct {
-	cfg Config
-	rp  *httputil.ReverseProxy
+	cfg      Config
+	rp       *httputil.ReverseProxy
+	directRP *httputil.ReverseProxy
 }
 
 func New(c Config) *Proxy {
@@ -105,6 +106,11 @@ func New(c Config) *Proxy {
 			w.WriteHeader(http.StatusBadGateway)
 			_, _ = w.Write([]byte(`{"error":{"message":"agent gateway unreachable from the sidecar","type":"sidecar_error"}}`))
 		}}
+	p.directRP = &httputil.ReverseProxy{
+		Transport:     &http.Transport{Proxy: nil, MaxIdleConnsPerHost: 32, IdleConnTimeout: 90 * time.Second},
+		Rewrite:       func(pr *httputil.ProxyRequest) { pr.Out.URL = pr.In.URL; pr.Out.Host = pr.In.Host },
+		FlushInterval: -1,
+	}
 	return p
 }
 
@@ -140,9 +146,14 @@ func (p *Proxy) rewrite(pr *httputil.ProxyRequest) {
 	}
 	pr.SetURL(p.cfg.Gateway)
 	out.URL.Path = joinPath(p.cfg.Gateway.Path, in.URL.Path)
-	out.URL.RawPath = ""
+	if in.URL.RawPath != "" {
+		out.URL.RawPath = joinPath(p.cfg.Gateway.EscapedPath(), in.URL.RawPath)
+	} else {
+		out.URL.RawPath = ""
+	}
 	if rule.MCPServer != "" {
 		out.URL.Path = joinPath(p.cfg.Gateway.Path, "/mcp/"+url.PathEscape(rule.MCPServer))
+		out.URL.RawPath = ""
 	}
 	out.URL.RawQuery = in.URL.RawQuery
 	out.Host = p.cfg.Gateway.Host
@@ -216,7 +227,7 @@ func (p *Proxy) ForwardHandler() http.Handler {
 			http.Error(w, "host not allowed by the agent sidecar", http.StatusForbidden)
 			return
 		}
-		(&httputil.ReverseProxy{Rewrite: func(pr *httputil.ProxyRequest) { pr.Out.URL = pr.In.URL; pr.Out.Host = pr.In.Host }, FlushInterval: -1}).ServeHTTP(w, r)
+		p.directRP.ServeHTTP(w, r)
 	})
 }
 
@@ -260,14 +271,18 @@ func (p *Proxy) serveTLS(c net.Conn, host string, rule Rule) {
 	}
 	cfg := &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"},
 		GetCertificate: func(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
-			name := h.ServerName
+			name := strings.TrimSuffix(h.ServerName, ".")
+			expected := strings.TrimSuffix(host, ".")
+			if name != "" && expected != "" && !strings.EqualFold(name, expected) {
+				return nil, errors.New("sidecar: TLS SNI does not match CONNECT host")
+			}
 			if name == "" {
-				name = host
+				name = expected
 			}
 			return p.cfg.CA.Leaf(name)
 		}}
 	tc := tls.Server(c, cfg)
-	srv := &http.Server{ReadHeaderTimeout: 30 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := &http.Server{ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 90 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p.toGateway(w, r, rule)
 	})}
 	_ = srv.Serve(&oneConn{c: tc})
@@ -316,7 +331,7 @@ func (p *Proxy) ServeTransparent(l net.Listener) error {
 
 func (p *Proxy) handleTransparent(c net.Conn) {
 	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
-	br := bufio.NewReaderSize(c, 16<<10)
+	br := bufio.NewReaderSize(c, 20<<10)
 	hello, sni, err := peekClientHello(br)
 	_ = c.SetReadDeadline(time.Time{})
 	if err != nil || sni == "" {

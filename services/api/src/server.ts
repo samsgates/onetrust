@@ -1,3 +1,5 @@
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { buildApp } from './http/app.js';
 import { config } from './config.js';
 import { closePool } from './db/pool.js';
@@ -32,11 +34,16 @@ export function registerAll(r: Router) {
   r.route('GET', '/v1/brand', null, async () => ({ name: brand.name, product_name: brand.productName, tagline: brand.tagline }), { public: true });
 }
 
-const isMain = import.meta.url === `file://${process.argv[1]}`;
+const isMain = !!process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1]);
 if (isMain) {
   const cfg = config();
   const app = await buildApp(registerAll);
-  const close = async () => { await app.close(); await closePool(); process.exit(0); };
+  let closing = false;
+  const close = async () => {
+    if (closing) return;
+    closing = true;
+    try { await app.close(); } finally { await closePool(); process.exit(0); }
+  };
   process.on('SIGTERM', close); process.on('SIGINT', close);
-  await app.listen({ host: '0.0.0.0', port: cfg.PORT });
+  await app.listen({ host: cfg.HOST, port: cfg.PORT });
 }

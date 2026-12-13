@@ -1,12 +1,25 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { Page } from '../components/Layout';
-import { Card, Chips, Empty, ErrorBox, Field, Loading, Modal, Pill, StatusPill } from '../components/ui';
+import { Card, Chips, Combobox, Empty, ErrorBox, Field, Loading, Modal, MultiSelect, Pill, StatusPill, type SelectOption } from '../components/ui';
 import { api, post, qs } from '../lib/api';
-import { CATEGORY_LABELS, dateTime, pct, PLATFORM_LABELS, titleCase } from '../lib/format';
+import { dateTime, pct, platformLabel, titleCase } from '../lib/format';
+import { CATEGORY_OPTIONS, PLATFORM_OPTIONS } from '../lib/options';
 import { useSession } from '../lib/session';
 import { useToast } from '../lib/toast';
 import { useApi } from '../lib/useApi';
+
+const USE_CASE_OPTIONS: SelectOption[] = [
+  { value: 'customer_support', label: 'Customer support & service' },
+  { value: 'it_service_desk', label: 'IT service desk & ITSM' },
+  { value: 'finance_invoicing', label: 'Finance, billing & invoicing' },
+  { value: 'code_devops', label: 'Software engineering & DevOps' },
+  { value: 'data_analytics', label: 'Data & analytics' },
+  { value: 'sales_crm', label: 'Sales & CRM' },
+  { value: 'hr_people', label: 'HR & employee operations' },
+  { value: 'legal_compliance', label: 'Legal, risk & compliance' },
+  { value: 'procurement_ops', label: 'Procurement & supply chain' },
+];
 
 const CHANNELS: Record<string, string> = { use_case_request: 'Use-case requests', developer_registration: 'Developer registration', platform_sync: 'Platform sync', discovery: 'Shadow AI found', vendor: 'Vendor products', bulk_import: 'Bulk import' };
 const LANE_DAYS: Record<string, number> = { fast: 1, standard: 5, full: 15 };
@@ -26,7 +39,7 @@ export default function Intake() {
   return (
     <Page title="Intake and onboarding" sub="Every way an agent enters the estate, triaged into fast, standard or full review"
       actions={<>{can('agents:import') && <button className="btn" onClick={() => setImporting(true)}>Import inventory</button>}{can('intake:submit') && <button className="btn primary" onClick={() => setNewReq(true)}>New request</button>}</>}>
-      <div className="grid g3" style={{ gridTemplateColumns: 'repeat(6, minmax(0, 1fr))' }}>
+      <div className="channel-grid">
         {Object.entries(CHANNELS).map(([k, label]) => (
           <button key={k} className="card stack" style={{ gap: 4, textAlign: 'left', cursor: 'pointer', outline: channel === k ? '2px solid var(--tx)' : undefined }} onClick={() => setChannel(channel === k ? '' : k)}>
             <span className="stat-label">{label}</span><span className="stat-value">{metrics.data?.by_channel?.[k]?.open ?? '—'}</span><span className="stat-note">{metrics.data?.by_channel?.[k]?.n ?? 0} all time</span>
@@ -131,31 +144,78 @@ function ItemDialog({ id, onClose, onChange }: { id: string; onClose: () => void
 }
 
 function NewRequest({ onClose, onDone }: { onClose: () => void; onDone: (id: string) => void }) {
-  const [f, setF] = useState({ title: '', description: '', category: 'TASK', platform: '', use_case_type: '', members: '', max_depth: '3', max_fan_out: '10' });
+  const bus = useApi<any>('/v1/business-units');
+  const people = useApi<any>('/v1/people?limit=200');
+  const agents = useApi<any>('/v1/agents?limit=200&sort=name');
+  const [f, setF] = useState({
+    title: '',
+    description: '',
+    category: 'TASK',
+    platform: '',
+    use_case_type: '',
+    bu_id: '',
+    owner_id: '',
+    members: [] as string[],
+    max_depth: '3',
+    max_fan_out: '10',
+  });
   const mas = f.category === 'MAS';
+  const buOptions = useMemo<SelectOption[]>(() => (bus.data?.items ?? []).map((b: any) => ({ value: b.bu_id, label: b.name, hint: b.cost_centre || undefined })), [bus.data]);
+  const ownerOptions = useMemo<SelectOption[]>(() => (people.data?.items ?? []).map((p: any) => ({ value: p.person_id, label: p.display_name, hint: p.email || undefined })), [people.data]);
+  const memberOptions = useMemo<SelectOption[]>(() => (agents.data?.items ?? []).filter((a: any) => a.lifecycle_state !== 'Retired').map((a: any) => ({
+    value: a.slug || a.name,
+    label: a.name,
+    hint: `${platformLabel(a.platform)} · Tier ${a.risk_tier}`,
+  })), [agents.data]);
   const masAnswers = () => ({
-    member_agents: f.members.split(/[\n,]/).map((x) => x.trim()).filter(Boolean),
-    delegation_rules: { max_depth: Number(f.max_depth) || 3, max_fan_out: Number(f.max_fan_out) || 10 }
+    member_agents: f.members,
+    delegation_rules: { max_depth: Number(f.max_depth) || 3, max_fan_out: Number(f.max_fan_out) || 10 },
   });
   const toast = useToast();
   const set = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => setF({ ...f, [k]: e.target.value });
   return (
-    <Modal title="New use-case request" onClose={onClose} footer={<><button className="btn" onClick={onClose}>Cancel</button><button className="btn primary" disabled={f.title.length < 3} onClick={async () => {
-      try { const r = await post('/v1/intake/items', { channel: 'use_case_request', title: f.title, description: f.description, category: f.category, platform: f.platform || undefined, use_case_type: f.use_case_type || undefined, ...(mas ? { answers: masAnswers() } : {}) }); toast(`INT-${r.ref_no} submitted`); onDone(r.item_id); }
-      catch (e) { toast((e as Error).message, true); }
+    <Modal wide title="New use-case request" onClose={onClose} footer={<><button className="btn" onClick={onClose}>Cancel</button><button className="btn primary" disabled={f.title.trim().length < 3} onClick={async () => {
+      try {
+        const r = await post('/v1/intake/items', {
+          channel: 'use_case_request',
+          title: f.title.trim(),
+          description: f.description,
+          category: f.category,
+          platform: f.platform || undefined,
+          use_case_type: f.use_case_type || undefined,
+          bu_id: f.bu_id || undefined,
+          owner_id: f.owner_id || undefined,
+          ...(mas ? { answers: masAnswers() } : {}),
+        });
+        toast(`INT-${r.ref_no} submitted`);
+        onDone(r.item_id);
+      } catch (e) { toast((e as Error).message, true); }
     }}>Submit</button></>}>
-      <Field label="What should the agent do?"><input className="input" value={f.title} onChange={set('title')} autoFocus /></Field>
+      <Field label="What should the agent do?"><input className="input" value={f.title} onChange={set('title')} placeholder="e.g. Triage incoming billing disputes" autoFocus /></Field>
       <Field label="Describe the problem and who benefits"><textarea className="input" value={f.description} onChange={set('description')} /></Field>
       <div className="grid g2">
-        <Field label="Category"><select className="input" value={f.category} onChange={set('category')}>{Object.entries(CATEGORY_LABELS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select></Field>
-        <Field label="Preferred platform"><select className="input" value={f.platform} onChange={set('platform')}><option value="">No preference</option>{Object.entries(PLATFORM_LABELS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select></Field>
+        <Field label="Category"><Combobox value={f.category} onChange={(v) => setF({ ...f, category: v || 'TASK' })} options={CATEGORY_OPTIONS} clearable={false} ariaLabel="Category" /></Field>
+        <Field label="Use-case area"><Combobox value={f.use_case_type} onChange={(v) => setF({ ...f, use_case_type: v })} options={USE_CASE_OPTIONS} allowCustom placeholder="Select use case…" ariaLabel="Use-case area" /></Field>
+        <Field label="Preferred platform"><Combobox value={f.platform} onChange={(v) => setF({ ...f, platform: v })} options={PLATFORM_OPTIONS} allowCustom placeholder="No preference" ariaLabel="Preferred platform" /></Field>
+        <Field label="Business unit"><Combobox value={f.bu_id} onChange={(v) => setF({ ...f, bu_id: v })} options={buOptions} placeholder="Select business unit…" ariaLabel="Business unit" /></Field>
+        <Field label="Proposed owner"><Combobox value={f.owner_id} onChange={(v) => setF({ ...f, owner_id: v })} options={ownerOptions} placeholder="Search people…" ariaLabel="Proposed owner" /></Field>
       </div>
       {mas && (
         <div className="stack">
-          <Field label="Member agents" hint="One per line. Name an agent already registered to link it, or describe a new one; new members are registered when the request is approved."><textarea className="input" value={f.members} onChange={set('members')} placeholder={'invoice-reader\nPolicy checker\nPayment executor'} /></Field>
+          <Field label="Member agents" hint="Select existing agents to link, or type a new member name and press Enter (new members are registered on approval).">
+            <MultiSelect values={f.members} onChange={(v) => setF({ ...f, members: v })} options={memberOptions} allowCustom placeholder="Select or add member agents…" ariaLabel="Member agents" />
+          </Field>
           <div className="grid g2">
-            <Field label="Maximum delegation depth"><input className="input" type="number" min={1} max={10} value={f.max_depth} onChange={set('max_depth')} /></Field>
-            <Field label="Maximum fan-out per parent"><input className="input" type="number" min={1} max={200} value={f.max_fan_out} onChange={set('max_fan_out')} /></Field>
+            <Field label="Maximum delegation depth">
+              <select className="input" value={f.max_depth} onChange={set('max_depth')}>
+                {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((d) => <option key={d} value={d}>{d} {d === 1 ? 'hop' : 'hops'}</option>)}
+              </select>
+            </Field>
+            <Field label="Maximum fan-out per parent">
+              <select className="input" value={f.max_fan_out} onChange={set('max_fan_out')}>
+                {[1, 2, 3, 5, 10, 15, 25, 50, 100, 200].map((n) => <option key={n} value={n}>{n} sub-agent{n === 1 ? '' : 's'}</option>)}
+              </select>
+            </Field>
           </div>
         </div>
       )}

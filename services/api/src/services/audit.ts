@@ -23,7 +23,7 @@ export function chainHash(prevHash: string, record: Record<string, unknown>): st
 
 /** Append one event to the tenant's hash chain. Serialised per tenant by an advisory lock. */
 export async function audit(db: Db, tenantId: string, actor: Actor, input: AuditInput): Promise<{ seq: number; hash: string }> {
-  await db.query("SELECT pg_advisory_xact_lock(hashtext('audit:' || $1))", [tenantId]);
+  await db.query("SELECT pg_advisory_xact_lock(727201, hashtext($1))", [tenantId]);
   const last = await one<{ seq: number; hash: string }>(db,
     'SELECT seq, hash FROM audit_event WHERE tenant_id = $1 ORDER BY seq DESC LIMIT 1', [tenantId]);
   const seq = (last?.seq ?? 0) + 1;
@@ -47,20 +47,38 @@ export async function audit(db: Db, tenantId: string, actor: Actor, input: Audit
   return { seq, hash };
 }
 
-/** Recompute the chain over a range; returns the first broken sequence number, if any. */
+/** Recompute the chain over a range in bounded batches; returns the first broken sequence number, if any. */
 export async function verifyChain(db: Db, tenantId: string, fromSeq = 1, toSeq?: number): Promise<{ ok: boolean; checked: number; broken_at?: number; head?: string }> {
-  const rows = await many(db,
-    `SELECT * FROM audit_event WHERE tenant_id = $1 AND seq >= $2 AND ($3::bigint IS NULL OR seq <= $3) ORDER BY seq`,
-    [tenantId, fromSeq, toSeq ?? null]);
-  let prev = fromSeq === 1 ? GENESIS : rows[0]?.prev_hash;
-  for (const r of rows) {
-    const record = {
-      tenant_id: r.tenant_id, seq: Number(r.seq), actor_type: r.actor_type, actor_id: r.actor_id, action: r.action,
-      subject_type: r.subject_type, subject_id: r.subject_id, before_hash: r.before_hash, after_hash: r.after_hash,
-      payload: r.payload, at: new Date(r.at).toISOString()
-    };
-    if (r.prev_hash !== prev || chainHash(prev, record) !== r.hash) return { ok: false, checked: rows.length, broken_at: Number(r.seq) };
-    prev = r.hash;
+  const BATCH = 2000;
+  let prev: string | undefined;
+  if (fromSeq <= 1) {
+    prev = GENESIS;
+  } else {
+    const anchor = await one<{ hash: string }>(db,
+      `SELECT hash FROM audit_event WHERE tenant_id = $1 AND seq = $2`, [tenantId, fromSeq - 1]);
+    if (!anchor) return { ok: false, checked: 0, broken_at: fromSeq };
+    prev = anchor.hash;
   }
-  return { ok: true, checked: rows.length, head: prev };
+  let cursor = fromSeq - 1;
+  let checked = 0;
+  for (;;) {
+    const rows = await many(db,
+      `SELECT * FROM audit_event WHERE tenant_id = $1 AND seq > $2 AND ($3::bigint IS NULL OR seq <= $3) ORDER BY seq LIMIT $4`,
+      [tenantId, cursor, toSeq ?? null, BATCH]);
+    if (rows.length === 0) break;
+    for (const r of rows) {
+      checked++;
+      const seq = Number(r.seq);
+      const record = {
+        tenant_id: r.tenant_id, seq, actor_type: r.actor_type, actor_id: r.actor_id, action: r.action,
+        subject_type: r.subject_type, subject_id: r.subject_id, before_hash: r.before_hash, after_hash: r.after_hash,
+        payload: r.payload, at: new Date(r.at).toISOString()
+      };
+      if (r.prev_hash !== prev || chainHash(prev!, record) !== r.hash) return { ok: false, checked, broken_at: seq };
+      prev = r.hash;
+      cursor = seq;
+    }
+    if (rows.length < BATCH) break;
+  }
+  return { ok: true, checked, head: prev };
 }

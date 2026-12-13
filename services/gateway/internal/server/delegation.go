@@ -55,7 +55,7 @@ func delegationFrom(r *http.Request) *Delegation {
 		d.Depth = v
 	}
 	for _, c := range strings.Split(r.Header.Get(HeaderChain), ",") {
-		if c = strings.TrimSpace(c); c != "" && len(d.Chain) < 64 {
+		if c = strings.TrimSpace(c); c != "" && len(d.Chain) < 65 {
 			d.Chain = append(d.Chain, c)
 		}
 	}
@@ -181,16 +181,40 @@ func (e *Engine) checkDelegation(ctx context.Context, t *bundle.Tenant, a *bundl
 	case "Paused", "Retired":
 		deny("delegation_parent_"+strings.ToLower(parent.State), "The delegating agent "+parent.Name+" is "+strings.ToLower(parent.State)+" in the registry")
 	}
-	// Root of the chain: its limits apply to the whole team.
+	if len(chain) > 64 {
+		deny("delegation_chain_too_long", "The delegation chain exceeds the maximum supported length")
+	}
+	// Verify every ancestor in the chain is registered and not paused/retired, so pausing an
+	// upstream orchestrator stops indirect sub-agents too.
+	for _, ref := range chain {
+		anc := t.Lookup(ref)
+		if anc == nil {
+			deny("delegation_unknown_ancestor", "An ancestor in the delegation chain is not in the registry")
+			break
+		}
+		if anc.AgentID != parent.AgentID && (anc.State == "Paused" || anc.State == "Retired") {
+			deny("delegation_ancestor_"+strings.ToLower(anc.State), "Ancestor agent "+anc.Name+" in the delegation chain is "+strings.ToLower(anc.State)+" in the registry")
+			break
+		}
+	}
+	// Root of the chain: its limits apply to the whole team. Reject unknown or mismatched roots.
 	root := parent
+	var chainRoot *bundle.Agent
+	if len(chain) > 0 {
+		chainRoot = t.Lookup(chain[0])
+	}
 	if d != nil && d.Root != "" {
-		if r := t.Lookup(d.Root); r != nil {
+		r := t.Lookup(d.Root)
+		if r == nil {
+			deny("delegation_unknown_root", "The root orchestrator is not in the registry")
+		} else {
+			if chainRoot != nil && r.AgentID != chainRoot.AgentID {
+				deny("delegation_root_mismatch", "The root orchestrator header does not match the start of the delegation chain")
+			}
 			root = r
 		}
-	} else if len(chain) > 0 {
-		if r := t.Lookup(chain[0]); r != nil {
-			root = r
-		}
+	} else if chainRoot != nil {
+		root = chainRoot
 	}
 	res.Root = root
 	in["root_id"] = root.AgentID
@@ -231,13 +255,13 @@ func billTo(t *bundle.Tenant, a *bundle.Agent, d *Delegation) *bundle.Agent {
 	if !d.present() {
 		return a
 	}
-	if d.Root != "" {
-		if r := t.Lookup(d.Root); r != nil {
+	if len(d.Chain) > 0 {
+		if r := t.Lookup(d.Chain[0]); r != nil {
 			return r
 		}
 	}
-	if len(d.Chain) > 0 {
-		if r := t.Lookup(d.Chain[0]); r != nil {
+	if d.Root != "" {
+		if r := t.Lookup(d.Root); r != nil {
 			return r
 		}
 	}

@@ -1,6 +1,7 @@
 import { getPool, withTenant, withTx } from '../db/pool.js';
 import { config } from '../config.js';
 import { HANDLERS, ensurePartitions } from './handlers.js';
+import { refreshGateways } from '../services/policy-engine.js';
 
 interface Job { job_id: string; tenant_id: string | null; kind: string; payload: any; attempts: number; max_attempts: number }
 
@@ -18,11 +19,17 @@ export async function runJob(job: Job): Promise<void> {
     if (!handler) throw new Error(`No handler for job kind ${job.kind}`);
     if (!job.tenant_id) throw new Error('Job has no tenant');
     const result = await withTenant(job.tenant_id, (db) => handler(db, job.tenant_id!, job.payload));
-    await getPool().query(`UPDATE job SET status = 'succeeded', finished_at = now(), result = $2, last_error = NULL WHERE job_id = $1`, [job.job_id, JSON.stringify(result ?? null)?.slice(0, 100_000) ?? null]);
+    // Post-commit gateway refresh so gateways always see the newly committed bundle revision.
+    if (result && typeof result === 'object' && ((result as any).refresh_gateways || (job.kind === 'policy.bundle_build' && (result as any).changed))) {
+      await refreshGateways();
+    }
+    const serialized = JSON.stringify(result ?? null);
+    const stored = serialized && serialized.length > 100_000 ? JSON.stringify({ truncated: true, bytes: serialized.length }) : (serialized ?? null);
+    await getPool().query(`UPDATE job SET status = 'succeeded', finished_at = now(), result = $2::jsonb, last_error = NULL, locked_by = NULL, locked_at = NULL WHERE job_id = $1`, [job.job_id, stored]);
   } catch (e: any) {
     const dead = job.attempts >= job.max_attempts;
     const backoff = Math.min(3600, 15 * 2 ** job.attempts);
-    await getPool().query(`UPDATE job SET status = $2, last_error = $3, run_at = now() + make_interval(secs => $4), locked_by = NULL, finished_at = CASE WHEN $2 = 'dead' THEN now() END WHERE job_id = $1`,
+    await getPool().query(`UPDATE job SET status = $2, last_error = $3, run_at = now() + make_interval(secs => $4), locked_by = NULL, locked_at = NULL, finished_at = CASE WHEN $2 = 'dead' THEN now() END WHERE job_id = $1`,
       [job.job_id, dead ? 'dead' : 'queued', String(e?.stack ?? e).slice(0, 4000), backoff]);
     console.error(JSON.stringify({ level: 'error', msg: 'job failed', job_id: job.job_id, kind: job.kind, attempt: job.attempts, dead, error: String(e?.message ?? e) }));
   }
@@ -59,23 +66,37 @@ async function tick(): Promise<void> {
       if (Date.now() - last < s.everySeconds * 1000) continue;
       for (const t of tenants) {
         if (s.kind === 'discovery.start') {
-          await db.query("SELECT set_config('app.tenant_id', $1, true)", [t]);
-          const { startDiscovery } = await import('../domain/discovery/service.js');
-          const has = await db.query(`SELECT 1 FROM connector WHERE enabled LIMIT 1`);
-          if (has.rowCount) await startDiscovery(db, t, 'schedule', null);
+          await db.query('SAVEPOINT sched_disc');
+          try {
+            await db.query("SELECT set_config('app.tenant_id', $1, true)", [t]);
+            const { startDiscovery } = await import('../domain/discovery/service.js');
+            const has = await db.query(`SELECT 1 FROM connector WHERE enabled LIMIT 1`);
+            if (has.rowCount) await startDiscovery(db, t, 'schedule', null);
+            await db.query("SELECT set_config('app.tenant_id', '', true)");
+            await db.query('RELEASE SAVEPOINT sched_disc');
+          } catch (err: any) {
+            await db.query('ROLLBACK TO SAVEPOINT sched_disc');
+            await db.query("SELECT set_config('app.tenant_id', '', true)");
+            console.error(JSON.stringify({ level: 'error', msg: 'scheduled discovery failed', tenant_id: t, error: String(err?.message ?? err) }));
+          }
           continue;
         }
         await db.query(`INSERT INTO job (tenant_id, kind, payload, dedupe_key, max_attempts) VALUES ($1,$2,$3,$4,3)
-          ON CONFLICT (dedupe_key) WHERE dedupe_key IS NOT NULL AND status IN ('queued','running') DO NOTHING`, [t, s.kind, s.payload?.() ?? {}, `sched:${s.name}:${t}`]);
+          ON CONFLICT (dedupe_key) WHERE dedupe_key IS NOT NULL AND status = 'queued' DO NOTHING`, [t, s.kind, s.payload?.() ?? {}, `sched:${s.name}:${t}`]);
       }
       await db.query(`INSERT INTO schedule_state (name, last_run_at) VALUES ($1, now()) ON CONFLICT (name) DO UPDATE SET last_run_at = now()`, [s.name]);
     }
   });
 }
 
-/** Requeue jobs whose worker died mid-run. */
+/** Requeue (or dead-letter) jobs whose worker died mid-run. */
 async function reapStale() {
-  await getPool().query(`UPDATE job SET status = 'queued', locked_by = NULL WHERE status = 'running' AND locked_at < now() - interval '30 minutes'`);
+  await getPool().query(`UPDATE job
+    SET status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'queued' END,
+        finished_at = CASE WHEN attempts >= max_attempts THEN now() ELSE finished_at END,
+        last_error = CASE WHEN attempts >= max_attempts THEN coalesce(last_error, 'worker timed out repeatedly') ELSE last_error END,
+        locked_by = NULL, locked_at = NULL
+    WHERE status = 'running' AND locked_at < now() - interval '30 minutes'`);
 }
 
 export async function startWorker(signal: AbortSignal): Promise<void> {

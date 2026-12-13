@@ -56,7 +56,8 @@ func mcpCheck(t *bundle.Tenant, req *DecideRequest) *mcpResult {
 		add("deny", "mcp_server_unregistered", "The MCP server "+req.MCPServer+" is not registered")
 	} else {
 		res.Tool = s.Tool(res.ToolName)
-		if res.Tool != nil && req.Action.Operation == "" {
+		if res.Tool != nil && res.Tool.Operation != "" {
+			// Always enforce the catalogued operation so caller _meta cannot downgrade a write to read.
 			req.Action.Operation = res.Tool.Operation
 		}
 		if req.Phase == "tool_call" {
@@ -135,5 +136,3 @@ func shortHash(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:8])
 }
-
-func jsonMarshal(v any) ([]byte, error) { return json.Marshal(v) }

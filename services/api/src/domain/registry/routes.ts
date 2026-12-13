@@ -5,8 +5,9 @@ import { one, many } from '../../db/pool.js';
 import { compileFilter, type FieldSpec } from '../../lib/filter.js';
 import { decodeCursor, pageOf, parseLimit } from '../../lib/pagination.js';
 import { badRequest, notFound } from '../../lib/errors.js';
-import { assertBuAccess, buScope, requirePerm, hasRole } from '../../auth/rbac.js';
+import { assertBuAccess, buScope, requirePerm } from '../../auth/rbac.js';
 import { randomToken, sha256 } from '../../lib/crypto.js';
+import { csvCell, escapeLike } from '../../lib/csv.js';
 import { enqueue } from '../../services/jobs.js';
 import { agentInput, createAgent, getAgent, transitionAgent, updateAgent, effectivePolicyKeys } from './service.js';
 import { STATES } from './lifecycle.js';
@@ -50,8 +51,9 @@ export function registryRoutes(r: Router) {
     const f = compileFilter(q.filter, AGENT_FIELDS, params);
     if (f) where.push(`(${f})`);
     if (q.q) {
-      params.push(q.q);
-      where.push(`(a.search @@ websearch_to_tsquery('english', $${params.length}) OR a.name ILIKE '%' || $${params.length} || '%' OR a.slug = $${params.length})`);
+      const pRaw = params.push(q.q);
+      const pLike = params.push(`%${escapeLike(q.q)}%`);
+      where.push(`(a.search @@ websearch_to_tsquery('english', $${pRaw}) OR a.name ILIKE $${pLike} ESCAPE '\\' OR a.slug = $${pRaw})`);
     }
     const sortCol = SORTS[q.sort];
     const cur = decodeCursor(q.cursor);
@@ -76,7 +78,7 @@ export function registryRoutes(r: Router) {
         LEFT JOIN LATERAL (
           SELECT sum(net_value) AS net_value, CASE WHEN sum(target_daily) > 0 THEN sum(net_value) / sum(target_daily) END AS pct_target,
                  avg(confidence) AS confidence, bool_or(estimated) AS estimated
-          FROM value_snapshot s WHERE s.agent_id = a.agent_id AND s.period_date >= date_trunc('month', now() - interval '1 day')::date
+          FROM value_snapshot s WHERE s.agent_id = a.agent_id AND s.period_date >= date_trunc('month', now() AT TIME ZONE 'UTC')::date
         ) v ON TRUE
         WHERE ${where.join(' AND ')}
         ORDER BY ${sortCol} ${q.order}, a.agent_id ${q.order}
@@ -116,24 +118,23 @@ export function registryRoutes(r: Router) {
   r.route('GET', '/v1/agents/:id', 'agents:read', async (ctx) => ctx.tx(async (db) => {
     const a = await getAgent(db, ctx.params.id);
     assertBuAccess(ctx.p, 'agents:read', a.bu_id);
-    const [version, links, owner, techOwner, bu, contract, findings, value, assessment] = await Promise.all([
-      one(db, `SELECT * FROM agent_version WHERE agent_version_id = $1`, [a.current_version_id]),
-      many(db, `SELECT * FROM platform_link WHERE agent_id = $1`, [a.agent_id]),
-      one(db, `SELECT person_id, display_name, email, status FROM person WHERE person_id = $1`, [a.owner_id]),
-      one(db, `SELECT person_id, display_name, email, status FROM person WHERE person_id = $1`, [a.tech_owner_id]),
-      one(db, `SELECT bu_id, name, cost_centre FROM business_unit WHERE bu_id = $1`, [a.bu_id]),
-      one(db, `SELECT contract_id, version, status, outcome_statement, target_net_value_monthly, cost_cap_monthly, currency, attribution_method
-               FROM intent_contract WHERE agent_id = $1 ORDER BY (status = 'approved') DESC, version DESC LIMIT 1`, [a.agent_id]),
-      many(db, `SELECT finding_id, type, severity, title, detected_at FROM finding WHERE agent_id = $1 AND status = 'open' ORDER BY detected_at DESC LIMIT 20`, [a.agent_id]),
-      one(db, `SELECT sum(benefit) AS benefit, sum(cost_total) AS cost, sum(net_value) AS net_value,
-                 CASE WHEN sum(target_daily) > 0 THEN sum(net_value)/sum(target_daily) END AS pct_target,
-                 CASE WHEN sum(abs(net_value)) > 0 THEN sum(confidence * abs(net_value)) / sum(abs(net_value)) ELSE avg(confidence) END AS confidence,
-                 bool_or(estimated) AS estimated, sum(volume) AS volume
-               FROM value_snapshot WHERE agent_id = $1 AND period_date >= date_trunc('month', now() - interval '1 day')::date`, [a.agent_id]),
-      one(db, `SELECT * FROM risk_assessment WHERE agent_id = $1 ORDER BY created_at DESC LIMIT 1`, [a.agent_id])
-    ]);
+    const version = a.current_version_id ? await one(db, `SELECT * FROM agent_version WHERE agent_version_id = $1`, [a.current_version_id]) : null;
+    const links = await many(db, `SELECT * FROM platform_link WHERE agent_id = $1`, [a.agent_id]);
+    const owner = a.owner_id ? await one(db, `SELECT person_id, display_name, email, status FROM person WHERE person_id = $1`, [a.owner_id]) : null;
+    const techOwner = a.tech_owner_id ? await one(db, `SELECT person_id, display_name, email, status FROM person WHERE person_id = $1`, [a.tech_owner_id]) : null;
+    const bu = a.bu_id ? await one(db, `SELECT bu_id, name, cost_centre FROM business_unit WHERE bu_id = $1`, [a.bu_id]) : null;
+    const contract = await one(db, `SELECT contract_id, version, status, outcome_statement, target_net_value_monthly, cost_cap_monthly, currency, attribution_method
+      FROM intent_contract WHERE agent_id = $1 ORDER BY (status = 'approved') DESC, version DESC LIMIT 1`, [a.agent_id]);
+    const findings = await many(db, `SELECT finding_id, type, severity, title, detected_at FROM finding WHERE agent_id = $1 AND status = 'open' ORDER BY detected_at DESC LIMIT 20`, [a.agent_id]);
+    const value = await one(db, `SELECT sum(benefit) AS benefit, sum(cost_total) AS cost, sum(net_value) AS net_value,
+        CASE WHEN sum(target_daily) > 0 THEN sum(net_value)/sum(target_daily) END AS pct_target,
+        CASE WHEN sum(abs(net_value)) > 0 THEN sum(confidence * abs(net_value)) / sum(abs(net_value)) ELSE avg(confidence) END AS confidence,
+        bool_or(estimated) AS estimated, sum(volume) AS volume
+      FROM value_snapshot WHERE agent_id = $1 AND period_date >= date_trunc('month', now() AT TIME ZONE 'UTC')::date`, [a.agent_id]);
+    const assessment = await one(db, `SELECT * FROM risk_assessment WHERE agent_id = $1 ORDER BY created_at DESC LIMIT 1`, [a.agent_id]);
     const policies = await effectivePolicyKeys(db, a);
-    const [members, orchestrators] = await Promise.all([listMembers(db, a.agent_id), listOrchestrators(db, a.agent_id)]);
+    const members = await listMembers(db, a.agent_id);
+    const orchestrators = await listOrchestrators(db, a.agent_id);
     return {
       ...a, members, orchestrators, delegation_effective: effectiveDelegation(a.delegation), current_version: version, platform_links: links, owner, tech_owner: techOwner, business_unit: bu, contract, open_findings: findings,
       value_mtd: value?.net_value === null ? null : value, effective_policies: policies, latest_assessment: assessment,
@@ -148,6 +149,14 @@ export function registryRoutes(r: Router) {
       const a = await getAgent(db, ctx.params.id);
       assertBuAccess(ctx.p, 'agents:write', a.bu_id);
       if (patch.bu_id !== undefined) assertBuAccess(ctx.p, 'agents:write', patch.bu_id);
+      if (patch.risk_tier !== undefined && patch.risk_tier !== a.risk_tier && !['Discovered', 'Intake'].includes(a.lifecycle_state)) {
+        requirePerm(ctx.p, 'risk:override');
+      }
+      if (patch.policy_keys !== undefined) {
+        const beforeKeys = [...(a.policy_keys ?? [])].sort().join(',');
+        const afterKeys = [...patch.policy_keys].sort().join(',');
+        if (beforeKeys !== afterKeys) requirePerm(ctx.p, 'policies:write');
+      }
       return updateAgent(db, ctx.tenantId, a.agent_id, patch, ctx.actor);
     });
   });
@@ -163,22 +172,43 @@ export function registryRoutes(r: Router) {
 
   r.route('GET', '/v1/agents/:id/transitions', 'agents:read', async (ctx) => ctx.tx(async (db) => {
     const a = await getAgent(db, ctx.params.id);
+    assertBuAccess(ctx.p, 'agents:read', a.bu_id);
     return { items: await many(db, `SELECT * FROM agent_state_transition WHERE agent_id = $1 ORDER BY at DESC`, [a.agent_id]) };
   }));
 
   r.route('GET', '/v1/agents/:id/versions', 'agents:read', async (ctx) => ctx.tx(async (db) => {
     const a = await getAgent(db, ctx.params.id);
+    assertBuAccess(ctx.p, 'agents:read', a.bu_id);
     return { items: await many(db, `SELECT * FROM agent_version WHERE agent_id = $1 ORDER BY version_no DESC`, [a.agent_id]) };
   }));
 
   // Dependency graph and blast radius (FR-REG-06, UC-G10).
   r.route('GET', '/v1/agents/:id/graph', 'agents:read', async (ctx) => ctx.tx(async (db) => {
     const a = await getAgent(db, ctx.params.id);
+    assertBuAccess(ctx.p, 'agents:read', a.bu_id);
     const out = await many(db, `SELECT * FROM dependency WHERE from_type = 'agent' AND from_id = $1`, [a.agent_id]);
     const inbound = await many(db, `SELECT * FROM dependency WHERE to_type = 'agent' AND to_id = $1`, [a.agent_id]);
     const nodes = new Map<string, any>([[`agent:${a.agent_id}`, { id: `agent:${a.agent_id}`, type: 'agent', label: a.name }]]);
+    const agentUuids = new Set<string>();
+    const mcpUuids = new Set<string>();
     for (const d of [...out, ...inbound]) {
-      for (const [t, id] of [[d.from_type, d.from_id], [d.to_type, d.to_id]]) if (!nodes.has(`${t}:${id}`)) nodes.set(`${t}:${id}`, { id: `${t}:${id}`, type: t, label: id });
+      for (const [t, id] of [[d.from_type, d.from_id], [d.to_type, d.to_id]]) {
+        if (!nodes.has(`${t}:${id}`)) nodes.set(`${t}:${id}`, { id: `${t}:${id}`, type: t, label: id });
+        if (t === 'agent' && /^[0-9a-f-]{36}$/i.test(id)) agentUuids.add(id);
+        if (t === 'mcp_server' && /^[0-9a-f-]{36}$/i.test(id)) mcpUuids.add(id);
+      }
+    }
+    if (agentUuids.size) {
+      for (const ag of await many(db, `SELECT agent_id, name FROM agent WHERE agent_id = ANY($1::uuid[])`, [[...agentUuids]])) {
+        const n = nodes.get(`agent:${ag.agent_id}`);
+        if (n) n.label = ag.name;
+      }
+    }
+    if (mcpUuids.size) {
+      for (const srv of await many(db, `SELECT server_id, name FROM mcp_server WHERE server_id = ANY($1::uuid[])`, [[...mcpUuids]])) {
+        const n = nodes.get(`mcp_server:${srv.server_id}`);
+        if (n) n.label = srv.name;
+      }
     }
     return { nodes: [...nodes.values()], edges: [...out, ...inbound].map((d) => ({ from: `${d.from_type}:${d.from_id}`, to: `${d.to_type}:${d.to_id}`, relation: d.relation })) };
   }));
@@ -187,7 +217,8 @@ export function registryRoutes(r: Router) {
   r.route('GET', '/v1/agents/:id/members', 'agents:read', async (ctx) => ctx.tx(async (db) => {
     const a = await getAgent(db, ctx.params.id);
     assertBuAccess(ctx.p, 'agents:read', a.bu_id);
-    const [members, orchestrators] = await Promise.all([listMembers(db, a.agent_id), listOrchestrators(db, a.agent_id)]);
+    const members = await listMembers(db, a.agent_id);
+    const orchestrators = await listOrchestrators(db, a.agent_id);
     return { agent_id: a.agent_id, delegation: a.delegation ?? {}, delegation_effective: effectiveDelegation(a.delegation), members, orchestrators };
   }));
 
@@ -196,6 +227,10 @@ export function registryRoutes(r: Router) {
     return ctx.tx(async (db) => {
       const a = await getAgent(db, ctx.params.id);
       assertBuAccess(ctx.p, 'agents:write', a.bu_id);
+      for (const m of b.members) {
+        const target = await one(db, `SELECT bu_id FROM agent WHERE agent_id::text = $1 OR slug = $1`, [m.agent_id]);
+        if (target) assertBuAccess(ctx.p, 'agents:read', target.bu_id);
+      }
       return { items: await setMembers(db, ctx.tenantId, a.agent_id, b.members, ctx.actor) };
     });
   });
@@ -205,6 +240,8 @@ export function registryRoutes(r: Router) {
     return ctx.tx(async (db) => {
       const a = await getAgent(db, ctx.params.id);
       assertBuAccess(ctx.p, 'agents:write', a.bu_id);
+      const target = await one(db, `SELECT bu_id FROM agent WHERE agent_id::text = $1 OR slug = $1`, [b.agent_id]);
+      if (target) assertBuAccess(ctx.p, 'agents:read', target.bu_id);
       return { items: await addMember(db, ctx.tenantId, a.agent_id, b, ctx.actor) };
     });
   }, { status: 201 });
@@ -234,10 +271,12 @@ export function registryRoutes(r: Router) {
 
   r.route('GET', '/v1/impact', 'agents:read', async (ctx) => {
     const q = ctx.query(z.object({ type: z.enum(['model', 'tool', 'data_source', 'agent', 'mcp_server']), id: z.string().min(1) }));
+    const params: unknown[] = [q.type, q.id];
+    const scope = scopeClause(buScope(ctx.p, 'agents:read'), params);
     return ctx.tx(async (db) => ({
       items: await many(db, `SELECT a.agent_id, a.name, a.platform, a.risk_tier, a.lifecycle_state, d.relation
         FROM dependency d JOIN agent a ON a.agent_id::text = d.from_id AND d.from_type = 'agent'
-        WHERE d.to_type = $1 AND d.to_id = $2 AND a.lifecycle_state <> 'Retired' ORDER BY a.risk_tier, a.name`, [q.type, q.id])
+        WHERE d.to_type = $1 AND d.to_id = $2 AND a.lifecycle_state <> 'Retired' AND ${scope} ORDER BY a.risk_tier, a.name`, params)
     }));
   });
 
@@ -245,6 +284,7 @@ export function registryRoutes(r: Router) {
     const b = ctx.body(z.object({ platform: z.string(), platform_agent_id: z.string(), identity_id: z.string().optional(), endpoint_fingerprint: z.string().optional() }));
     return ctx.tx(async (db) => {
       const a = await getAgent(db, ctx.params.id);
+      assertBuAccess(ctx.p, 'agents:write', a.bu_id);
       const l = await one(db, `INSERT INTO platform_link (tenant_id, agent_id, platform, platform_agent_id, identity_id, endpoint_fingerprint, match_method)
         VALUES ($1,$2,$3,$4,$5,$6,'manual') RETURNING *`, [ctx.tenantId, a.agent_id, b.platform, b.platform_agent_id, b.identity_id ?? null, b.endpoint_fingerprint ?? null]);
       await ctx.audit(db, { action: 'agent.link_added', subjectType: 'agent', subjectId: a.agent_id, after: l });
@@ -259,7 +299,7 @@ export function registryRoutes(r: Router) {
     const prefix = `ak_${randomToken(6).replace(/[-_]/g, 'x')}`;
     const secret = randomToken(32);
     const k = await one(db, `INSERT INTO agent_key (tenant_id, agent_id, prefix, key_hash, created_by, expires_at)
-      VALUES ($1,$2,$3,$4,$5, now() + interval '90 days') RETURNING key_id, prefix, created_at, expires_at`, [ctx.tenantId, a.agent_id, prefix, sha256(secret), ctx.p.id]);
+      VALUES ($1,$2,$3,$4,$5, now() + interval '90 days') RETURNING key_id, prefix, created_at, expires_at`, [ctx.tenantId, a.agent_id, prefix, sha256(secret), ctx.p.kind === 'user' ? ctx.p.id : null]);
     await ctx.audit(db, { action: 'agent.key_issued', subjectType: 'agent', subjectId: a.agent_id, payload: { prefix } });
     await enqueue(db, ctx.tenantId, 'policy.bundle_build', {}, { dedupeKey: `bundle:${ctx.tenantId}` });
     return { ...k, api_key: `${prefix}.${secret}`, note: 'Store this key now. It is not shown again.' };
@@ -267,11 +307,13 @@ export function registryRoutes(r: Router) {
 
   r.route('GET', '/v1/agents/:id/keys', 'agents:read', async (ctx) => ctx.tx(async (db) => {
     const a = await getAgent(db, ctx.params.id);
+    assertBuAccess(ctx.p, 'agents:read', a.bu_id);
     return { items: await many(db, `SELECT key_id, prefix, created_at, expires_at, revoked_at FROM agent_key WHERE agent_id = $1 ORDER BY created_at DESC`, [a.agent_id]) };
   }));
 
   r.route('DELETE', '/v1/agents/:id/keys/:keyId', 'agents:keys', async (ctx) => ctx.tx(async (db) => {
     const a = await getAgent(db, ctx.params.id);
+    assertBuAccess(ctx.p, 'agents:keys', a.bu_id);
     const k = await one(db, `UPDATE agent_key SET revoked_at = now() WHERE key_id = $1 AND agent_id = $2 RETURNING prefix`, [ctx.params.keyId, a.agent_id]);
     if (!k) throw notFound('Key');
     await ctx.audit(db, { action: 'agent.key_revoked', subjectType: 'agent', subjectId: a.agent_id, payload: { prefix: k.prefix } });
@@ -285,9 +327,12 @@ export function registryRoutes(r: Router) {
     return ctx.tx(async (db) => {
       const a = await getAgent(db, ctx.params.id);
       assertBuAccess(ctx.p, 'agents:write', a.bu_id);
-      const days = a.risk_tier === 1 ? 90 : a.risk_tier === 2 ? 180 : 365;
+      const t = await one(db, `SELECT settings->'recertification_days' AS rd FROM tenant WHERE tenant_id = $1`, [ctx.tenantId]);
+      const rd = t?.rd ?? {};
+      const defaults: Record<number, number> = { 1: 90, 2: 180, 3: 365, 4: 365 };
+      const days = Math.max(1, Number(rd[`tier${a.risk_tier}`] ?? defaults[a.risk_tier] ?? 365));
       const u = await one(db, `UPDATE agent SET last_recertified_at = now(), recertify_due = (now() + make_interval(days => $2))::date WHERE agent_id = $1 RETURNING recertify_due, last_recertified_at`, [a.agent_id, days]);
-      await db.query(`UPDATE finding SET status = 'resolved', resolved_at = now() WHERE agent_id = $1 AND type = 'recertification_due' AND status = 'open'`, [a.agent_id]);
+      await db.query(`UPDATE finding SET status = 'resolved', resolved_at = now() WHERE agent_id = $1 AND type = 'recertification_due' AND status IN ('open','acknowledged')`, [a.agent_id]);
       await ctx.audit(db, { action: 'agent.recertified', subjectType: 'agent', subjectId: a.agent_id, payload: b });
       return u;
     });
@@ -335,23 +380,29 @@ export function registryRoutes(r: Router) {
     const ct = String(ctx.req.headers['content-type'] ?? '');
     let rows: any[];
     if (ct.includes('text/csv')) {
-      rows = parseCsv(String(ctx.req.body), { columns: true, skip_empty_lines: true, trim: true, bom: true });
+      try {
+        rows = parseCsv(String(ctx.req.body), { columns: true, skip_empty_lines: true, trim: true, bom: true });
+      } catch (e: any) {
+        throw badRequest(`Invalid CSV: ${e?.message ?? 'parse error'}`);
+      }
     } else {
       const b = parse(z.object({ items: z.array(z.record(z.string(), z.unknown())).max(200_000) }), ctx.req.body);
       rows = b.items;
     }
     if (rows.length === 0) throw badRequest('No rows to import');
     const mode = (ctx.req.query as any).mode === 'upsert' ? 'upsert' : 'create';
+    const scope = buScope(ctx.p, 'agents:import');
     if (rows.length > 1000) {
+      if (scope !== null) throw badRequest('BU-scoped users can import up to 1,000 rows per request');
       const jobId = await ctx.tx(async (db) => {
         const { storeImportPayload } = await import('./import.js');
         const ref = await storeImportPayload(ctx.tenantId, rows);
-        return enqueue(db, ctx.tenantId, 'registry.import', { ref, mode, actor: ctx.actor }, { maxAttempts: 1, createdBy: ctx.p.id });
+        return enqueue(db, ctx.tenantId, 'registry.import', { ref, mode, actor: ctx.actor }, { maxAttempts: 1, createdBy: ctx.p.kind === 'user' ? ctx.p.id : undefined });
       });
       ctx.reply.code(202);
       return { job_id: jobId, rows: rows.length, status: 'queued' };
     }
-    return ctx.tx((db) => importAgents(db, ctx.tenantId, rows, mode, ctx.actor));
+    return ctx.tx((db) => importAgents(db, ctx.tenantId, rows, mode, ctx.actor, 0, scope));
   }, { bodyLimit: 200 * 1024 * 1024 });
 
   r.route('GET', '/v1/jobs/:id', null, async (ctx) => ctx.tx(async (db) => {
@@ -374,13 +425,8 @@ export function registryRoutes(r: Router) {
       WHERE ${where.join(' AND ')} ORDER BY a.name`, params));
     if (q.format === 'json') return { items: rows };
     const cols = rows.length ? Object.keys(rows[0]) : ['agent_id'];
-    const esc = (v: unknown) => {
-      const s = v instanceof Date ? v.toISOString() : v === null || v === undefined ? '' : String(v);
-      const safe = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s; // neutralise spreadsheet formulas
-      return /[",\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
-    };
     ctx.reply.header('content-type', 'text/csv; charset=utf-8').header('content-disposition', 'attachment; filename="agents.csv"');
-    return [cols.join(','), ...rows.map((r) => cols.map((c) => esc((r as any)[c])).join(','))].join('\n');
+    return [cols.join(','), ...rows.map((r) => cols.map((c) => csvCell((r as any)[c])).join(','))].join('\n');
   });
 
   r.route('GET', '/v1/custom-attributes', 'agents:read', async (ctx) => ctx.tx(async (db) => ({ items: await many(db, `SELECT * FROM custom_attribute_def ORDER BY key`) })));
@@ -393,8 +439,23 @@ export function registryRoutes(r: Router) {
   });
 
   r.route('GET', '/v1/people', 'agents:read', async (ctx) => {
-    const q = ctx.query(z.object({ q: z.string().max(100).optional() }));
-    return ctx.tx(async (db) => ({ items: await many(db, `SELECT person_id, display_name, email, status, bu_id FROM person WHERE ($1::text IS NULL OR display_name ILIKE '%' || $1 || '%' OR email ILIKE '%' || $1 || '%') ORDER BY display_name LIMIT 50`, [q.q ?? null]) }));
+    const q = ctx.query(z.object({
+      q: z.string().max(100).optional(),
+      status: z.enum(['active', 'inactive', 'all']).optional(),
+      bu_id: z.string().uuid().optional(),
+      limit: z.coerce.number().int().min(1).max(500).default(100)
+    }));
+    const params: unknown[] = [];
+    const where: string[] = ['true'];
+    if (q.q) {
+      const p = params.push(`%${escapeLike(q.q)}%`);
+      where.push(`(display_name ILIKE $${p} ESCAPE '\\' OR email ILIKE $${p} ESCAPE '\\')`);
+    }
+    if (q.status && q.status !== 'all') where.push(`status = $${params.push(q.status)}`);
+    if (q.bu_id) where.push(`bu_id = $${params.push(q.bu_id)}`);
+    return ctx.tx(async (db) => ({
+      items: await many(db, `SELECT person_id, display_name, email, status, bu_id FROM person WHERE ${where.join(' AND ')} ORDER BY display_name LIMIT ${q.limit}`, params)
+    }));
   });
   r.route('GET', '/v1/business-units', 'agents:read', async (ctx) => ctx.tx(async (db) => ({ items: await many(db, `SELECT * FROM business_unit ORDER BY name`) })));
   r.route('GET', '/v1/models', 'agents:read', async (ctx) => ctx.tx(async (db) => ({ items: await many(db, `SELECT * FROM model ORDER BY provider, name`) })));
@@ -439,13 +500,15 @@ export async function callGraph(db: any, root: any, tree: { nodes: any[]; edges:
     }
   }
   const list = [...edges.values()];
+  const treeNodeIds = new Set(tree.nodes.map((n) => n.agent_id));
+  const outbound = list.filter((e) => e.from === root.agent_id || treeNodeIds.has(e.from));
   return {
     agent_id: root.agent_id, window_hours: hours, telemetry_available: telemetry().available(),
     nodes: [...nodes.values()],
     edges: list,
     totals: {
-      delegated_runs: list.filter((e) => e.from === root.agent_id || tree.nodes.some((n) => n.agent_id === e.from)).reduce((s, e) => s + e.runs, 0),
-      delegated_cost: Math.round(list.filter((e) => e.observed).reduce((s, e) => s + e.cost, 0) * 100) / 100,
+      delegated_runs: outbound.reduce((s, e) => s + e.runs, 0),
+      delegated_cost: Math.round(outbound.filter((e) => e.observed).reduce((s, e) => s + e.cost, 0) * 100) / 100,
       undeclared_edges: list.filter((e) => e.observed && !e.declared).length,
       unused_members: list.filter((e) => e.declared && !e.observed).length
     }

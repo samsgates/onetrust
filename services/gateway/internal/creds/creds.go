@@ -57,6 +57,7 @@ type Resolver struct {
 	Now        func() time.Time
 	mu         sync.Mutex
 	cache      map[string]entry
+	gen        uint64
 	negativeTT time.Duration
 }
 
@@ -112,10 +113,25 @@ func (r *Resolver) Resolve(ctx context.Context, q Request) (string, Source, erro
 			return v, SourceEnv, nil
 		}
 	}
-	if c := strings.TrimSpace(strings.TrimPrefix(q.CallerCredential, "Bearer ")); c != "" && r.AllowPass && q.TenantAllowsPassthrough {
+	if c := stripBearer(q.CallerCredential); c != "" && r.AllowPass && q.TenantAllowsPassthrough {
 		return c, SourcePassthrough, nil
 	}
 	return "", SourceNone, ErrNoCredential
+}
+
+func stripBearer(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) >= 7 && strings.EqualFold(s[:7], "bearer ") {
+		return strings.TrimSpace(s[7:])
+	}
+	return s
+}
+
+func safeSegment(s string) bool {
+	if s == "." || s == ".." || strings.ContainsAny(s, "/\\") || strings.Contains(s, "..") {
+		return false
+	}
+	return true
 }
 
 // PassthroughAllowed reports whether a caller credential may be forwarded for this tenant.
@@ -140,6 +156,9 @@ func (r *Resolver) paths(tenant, name string) []string {
 }
 
 func (r *Resolver) fromVault(ctx context.Context, tenant, name string) (string, error) {
+	if (tenant != "" && !safeSegment(tenant)) || !safeSegment(name) {
+		return "", errors.New("invalid vault credential path segment")
+	}
 	ck := tenant + "|" + name
 	now := r.Now()
 	r.mu.Lock()
@@ -153,6 +172,7 @@ func (r *Resolver) fromVault(ctx context.Context, tenant, name string) (string, 
 			return e.val, nil
 		}
 	}
+	gen := r.gen
 	r.mu.Unlock()
 	val := ""
 	for _, p := range r.paths(tenant, name) {
@@ -166,7 +186,12 @@ func (r *Resolver) fromVault(ctx context.Context, tenant, name string) (string, 
 		}
 	}
 	r.mu.Lock()
-	r.cache[ck] = entry{val: val, at: now}
+	if r.gen == gen {
+		if len(r.cache) >= 4096 {
+			r.cache = map[string]entry{}
+		}
+		r.cache[ck] = entry{val: val, at: now}
+	}
 	r.mu.Unlock()
 	return val, nil
 }
@@ -185,6 +210,7 @@ func firstField(m map[string]string, keys ...string) string {
 func (r *Resolver) Invalidate(tenant, name string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.gen++
 	if tenant == "" && name == "" {
 		r.cache = map[string]entry{}
 		return

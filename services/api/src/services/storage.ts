@@ -1,5 +1,6 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { dirname, resolve, normalize } from 'node:path';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { dirname, resolve, normalize, sep } from 'node:path';
 import { S3Client, PutObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
 import { config } from '../config.js';
 
@@ -10,16 +11,25 @@ export interface ObjectStore {
 }
 
 class LocalStore implements ObjectStore {
-  constructor(private readonly root: string) {}
+  private readonly rootDir: string;
+  constructor(root: string) { this.rootDir = resolve(root); }
   private path(key: string) {
-    const p = normalize(resolve(this.root, key));
-    if (!p.startsWith(resolve(this.root))) throw new Error('Invalid object key');
+    if (!key || key.includes('\0')) throw new Error('Invalid object key');
+    const p = normalize(resolve(this.rootDir, key));
+    if (!p.startsWith(this.rootDir + sep)) throw new Error('Invalid object key');
     return p;
   }
-  async put(key: string, body: Buffer | string): Promise<string> {
+  async put(key: string, body: Buffer | string, _contentType: string, opts: { retainDays?: number } = {}): Promise<string> {
     const p = this.path(key);
     await mkdir(dirname(p), { recursive: true });
-    await writeFile(p, body, { flag: 'wx' }).catch(async (e) => { if (e.code === 'EEXIST') await writeFile(p, body); else throw e; });
+    if (opts.retainDays) {
+      // WORM semantics for retained objects: do not silently overwrite existing files.
+      await writeFile(p, body, { flag: 'wx' });
+      return `file://${key}`;
+    }
+    const tmp = `${p}.tmp.${randomBytes(6).toString('hex')}`;
+    await writeFile(tmp, body, { flag: 'wx' });
+    await rename(tmp, p);
     return `file://${key}`;
   }
   async get(key: string): Promise<Buffer> { return readFile(this.path(key.replace(/^file:\/\//, ''))); }
@@ -39,8 +49,12 @@ class S3Store implements ObjectStore {
     return `s3://${this.bucket}/${key}`;
   }
   async get(ref: string): Promise<Buffer> {
-    // Accept the s3://bucket/key reference returned by put() as well as a bare key.
-    const key = ref.startsWith(`s3://${this.bucket}/`) ? ref.slice(`s3://${this.bucket}/`.length) : ref;
+    let key = ref;
+    if (ref.startsWith('s3://')) {
+      const prefix = `s3://${this.bucket}/`;
+      if (!ref.startsWith(prefix)) throw new Error('Object reference points to a different bucket');
+      key = ref.slice(prefix.length);
+    }
     const r = await this.s3.send(new GetObjectCommand({ Bucket: this.bucket, Key: key }));
     return Buffer.from(await r.Body!.transformToByteArray());
   }

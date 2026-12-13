@@ -71,9 +71,9 @@ function Routed() {
 
 function Themed() {
   const { me } = useSession();
-  // Persist the theme choice per user (FR-ADM-04); the local copy applies before sign-in.
+  // Persist the theme choice per user (FR-ADM-04); sync server preference on sign-in.
   const onChange = useCallback((p: ThemePref) => { if (me) void patch('/v1/me/preferences', { theme: p }).catch(() => {}); }, [me]);
-  return <ThemeProvider onChange={onChange}><ToastProvider><Routed /></ToastProvider></ThemeProvider>;
+  return <ThemeProvider serverPref={(me as any)?.theme ?? null} onChange={onChange}><ToastProvider><Routed /></ToastProvider></ThemeProvider>;
 }
 
 export function App() {

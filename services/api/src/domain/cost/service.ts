@@ -2,6 +2,7 @@ import { parse as parseCsv } from 'csv-parse/sync';
 import type { Db } from '../../db/pool.js';
 import { one, many } from '../../db/pool.js';
 import { sha256 } from '../../lib/crypto.js';
+import { canonicalJson } from '../../lib/canonical.js';
 import { badRequest } from '../../lib/errors.js';
 import { brand } from '../../brand.js';
 
@@ -26,33 +27,47 @@ function parseTags(v: unknown): Record<string, string> {
 
 /** Parse a FOCUS CSV export (AWS CUR 2.0 FOCUS, Azure Cost Management FOCUS, GCP FOCUS BigQuery export). */
 export function parseFocusCsv(csv: string, source: string): CostRow[] {
-  const records: Record<string, string>[] = parseCsv(csv, { columns: true, skip_empty_lines: true, bom: true, relax_column_count: true, trim: true });
+  let records: Record<string, string>[];
+  try {
+    records = parseCsv(csv, { columns: true, skip_empty_lines: true, bom: true, relax_column_count: true, trim: true });
+  } catch (e: any) {
+    throw badRequest(`Invalid FOCUS CSV: ${e?.message ?? 'parse error'}`);
+  }
   if (!records.length) return [];
   const cols = Object.keys(records[0]);
   const need = ['BilledCost', 'ChargePeriodStart', 'ChargePeriodEnd'];
   const missing = need.filter((c) => !cols.includes(c));
   if (missing.length) throw badRequest(`Not a FOCUS file: missing ${missing.join(', ')}`);
   return records.map((r, i) => {
+    const rowNo = i + 2;
     const billed = Number(r.BilledCost);
-    if (!Number.isFinite(billed)) throw badRequest(`Row ${i + 2}: BilledCost is not a number`);
+    if (!Number.isFinite(billed)) throw badRequest(`Row ${rowNo}: BilledCost is not a number`);
+    const effective = r.EffectiveCost !== undefined && r.EffectiveCost !== '' ? Number(r.EffectiveCost) : billed;
+    if (!Number.isFinite(effective)) throw badRequest(`Row ${rowNo}: EffectiveCost is not a number`);
+    const qty = r.ConsumedQuantity !== undefined && r.ConsumedQuantity !== '' ? Number(r.ConsumedQuantity) : undefined;
+    if (qty !== undefined && !Number.isFinite(qty)) throw badRequest(`Row ${rowNo}: ConsumedQuantity is not a number`);
+    const start = new Date(r.ChargePeriodStart);
+    const end = new Date(r.ChargePeriodEnd);
+    if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) throw badRequest(`Row ${rowNo}: invalid ChargePeriodStart or ChargePeriodEnd`);
+    if (start.getTime() > end.getTime()) throw badRequest(`Row ${rowNo}: ChargePeriodStart must be on or before ChargePeriodEnd`);
     const service = r.ServiceName || r.ServiceCategory || '';
     const sku = r.SkuDescription || r.ChargeDescription || '';
     const component: CostRow['component'] = r.ChargeCategory === 'Purchase' && /licen[cs]e|subscription|seat/i.test(sku) ? 'licence'
       : MODEL_SERVICES.test(`${service} ${sku}`) || r.ServiceCategory === 'AI and Machine Learning' ? 'model' : 'cloud';
     return {
       source, account: r.SubAccountId || r.BillingAccountId, resource_id: r.ResourceId || undefined, service, usage_type: r.ChargeDescription || r.SkuId,
-      model: r['x_Model'] || r['x_ModelName'] || undefined, quantity: r.ConsumedQuantity ? Number(r.ConsumedQuantity) : undefined,
-      billed_cost: billed, effective_cost: Number(r.EffectiveCost || r.BilledCost), currency: (r.BillingCurrency || 'USD').toUpperCase(),
-      charge_period_start: new Date(r.ChargePeriodStart).toISOString(), charge_period_end: new Date(r.ChargePeriodEnd).toISOString(),
+      model: r['x_Model'] || r['x_ModelName'] || undefined, quantity: qty,
+      billed_cost: billed, effective_cost: effective, currency: (r.BillingCurrency || 'USD').toUpperCase(),
+      charge_period_start: start.toISOString(), charge_period_end: end.toISOString(),
       tags: parseTags(r.Tags), component, is_invoice: r['x_IsInvoice'] === 'true'
     };
   });
 }
 
-export interface Allocation { agent_id: string | null; bu_id: string | null; method: string; rule_id: string | null }
+export interface Allocation { agent_id: string | null; bu_id: string | null; method: string; rule_id: string | null; component?: CostRow['component'] | null }
 
 /** Allocation order: agent tag, explicit rule (by priority), unallocated (FR-TEL-04). */
-export async function allocate(db: Db, row: CostRow, rules: any[], agentsBySlugOrId: Map<string, { agent_id: string; bu_id: string | null }>): Promise<Allocation> {
+export async function allocate(_db: Db, row: CostRow, rules: any[], agentsBySlugOrId: Map<string, { agent_id: string; bu_id: string | null }>): Promise<Allocation> {
   const tagKey = brand.agentTagKey;
   const tagVal = row.tags[tagKey] ?? row.tags[`user:${tagKey}`] ?? row.tags[`tag:${tagKey}`];
   if (tagVal) {
@@ -62,20 +77,27 @@ export async function allocate(db: Db, row: CostRow, rules: any[], agentsBySlugO
   for (const rule of rules) {
     const m = rule.match ?? {};
     let ok = true;
+    let dynamicAgent: { agent_id: string; bu_id: string | null } | undefined;
     if (m.tag_key) {
       const v = row.tags[m.tag_key];
       if (!v) ok = false;
       else if (m.tag_value && m.tag_value !== v) ok = false;
       else if (!rule.agent_id && !rule.bu_id) {
-        const a = agentsBySlugOrId.get(v);
-        if (!a) ok = false; else return { agent_id: a.agent_id, bu_id: a.bu_id, method: 'rule', rule_id: rule.rule_id };
+        dynamicAgent = agentsBySlugOrId.get(v);
+        if (!dynamicAgent) ok = false;
       }
     }
-    if (m.resource_prefix && !(row.resource_id ?? '').toLowerCase().startsWith(String(m.resource_prefix).toLowerCase())) ok = false;
-    if (m.service && (row.service ?? '').toLowerCase() !== String(m.service).toLowerCase()) ok = false;
-    if (m.account && row.account !== m.account) ok = false;
-    if (m.model && row.model !== m.model) ok = false;
-    if (ok && (rule.agent_id || rule.bu_id)) return { agent_id: rule.agent_id, bu_id: rule.bu_id ?? agentsBySlugOrId.get(rule.agent_id)?.bu_id ?? null, method: 'rule', rule_id: rule.rule_id };
+    if (ok && m.resource_prefix && !(row.resource_id ?? '').toLowerCase().startsWith(String(m.resource_prefix).toLowerCase())) ok = false;
+    if (ok && m.service && (row.service ?? '').toLowerCase() !== String(m.service).toLowerCase()) ok = false;
+    if (ok && m.account && row.account !== m.account) ok = false;
+    if (ok && m.model && row.model !== m.model) ok = false;
+    if (!ok) continue;
+    if (dynamicAgent) {
+      return { agent_id: dynamicAgent.agent_id, bu_id: dynamicAgent.bu_id, method: 'rule', rule_id: rule.rule_id, component: rule.component ?? null };
+    }
+    if (rule.agent_id || rule.bu_id) {
+      return { agent_id: rule.agent_id ?? null, bu_id: rule.bu_id ?? agentsBySlugOrId.get(rule.agent_id)?.bu_id ?? null, method: 'rule', rule_id: rule.rule_id, component: rule.component ?? null };
+    }
   }
   return { agent_id: null, bu_id: null, method: 'unallocated', rule_id: null };
 }
@@ -95,13 +117,14 @@ export async function importCostRows(db: Db, tenantId: string, rows: CostRow[], 
   const ctx = await loadAllocationContext(db);
   let loaded = 0, unallocated = 0;
   for (const row of rows) {
-    const hash = sha256(JSON.stringify([row.source, row.account, row.resource_id, row.service, row.usage_type, row.charge_period_start, row.charge_period_end, row.billed_cost, row.effective_cost, row.quantity, row.tags]));
+    const hash = sha256(canonicalJson([row.source, row.account ?? null, row.resource_id ?? null, row.service ?? null, row.usage_type ?? null, row.charge_period_start, row.charge_period_end, row.billed_cost, row.effective_cost, row.quantity ?? null, row.tags]));
     const al = await allocate(db, row, ctx.rules, ctx.map);
+    const component = al.component ?? row.component;
     const r = await db.query(`INSERT INTO cost_line (tenant_id, import_id, source, account, resource_id, service, usage_type, model, quantity, billed_cost, effective_cost, currency,
         charge_period_start, charge_period_end, tags, component, allocated_agent_id, allocated_bu_id, allocation_method, allocation_rule_id, is_invoice, line_hash)
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22) ON CONFLICT (tenant_id, line_hash) DO NOTHING`, [
       tenantId, imp.import_id, row.source, row.account ?? null, row.resource_id ?? null, row.service ?? null, row.usage_type ?? null, row.model ?? null, row.quantity ?? null,
-      row.billed_cost, row.effective_cost, row.currency, row.charge_period_start, row.charge_period_end, row.tags, row.component, al.agent_id, al.bu_id, al.method, al.rule_id, row.is_invoice ?? false, hash]);
+      row.billed_cost, row.effective_cost, row.currency.toUpperCase(), row.charge_period_start, row.charge_period_end, row.tags, component, al.agent_id, al.bu_id, al.method, al.rule_id, row.is_invoice ?? false, hash]);
     if (r.rowCount) { loaded++; if (!al.agent_id) unallocated++; }
   }
   await db.query(`UPDATE cost_import SET rows_loaded = $2, rows_unallocated = $3, status = 'completed' WHERE import_id = $1`, [imp.import_id, loaded, unallocated]);
@@ -115,8 +138,9 @@ export async function reallocate(db: Db, sinceDays = 90) {
   let changed = 0;
   for (const l of lines) {
     const al = await allocate(db, { ...l, tags: l.tags ?? {} }, ctx.rules, ctx.map);
-    if (al.agent_id !== l.allocated_agent_id || al.rule_id !== l.allocation_rule_id) {
-      await db.query(`UPDATE cost_line SET allocated_agent_id = $2, allocated_bu_id = $3, allocation_method = $4, allocation_rule_id = $5 WHERE cost_line_id = $1`, [l.cost_line_id, al.agent_id, al.bu_id, al.method, al.rule_id]);
+    const nextComp = al.component ?? l.component;
+    if (al.agent_id !== l.allocated_agent_id || al.bu_id !== l.allocated_bu_id || al.rule_id !== l.allocation_rule_id || al.method !== l.allocation_method || nextComp !== l.component) {
+      await db.query(`UPDATE cost_line SET allocated_agent_id = $2, allocated_bu_id = $3, allocation_method = $4, allocation_rule_id = $5, component = $6 WHERE cost_line_id = $1`, [l.cost_line_id, al.agent_id, al.bu_id, al.method, al.rule_id, nextComp]);
       changed++;
     }
   }

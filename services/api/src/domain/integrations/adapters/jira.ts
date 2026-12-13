@@ -14,18 +14,23 @@ export const jira: Adapter = {
   async test(ctx) { const me = await ctx.http.json(`${base(ctx)}/rest/api/3/myself`, { headers: await auth(ctx) }); return { ok: true, detail: `Authenticated as ${me.displayName ?? 'service user'}` }; },
   async evidence(ctx, object) {
     const since = String(ctx.highWaterMark[object] ?? new Date(Date.now() - 7 * 86400_000).toISOString());
-    const jql = `${ctx.config.jql?.[object] ?? `project = ${ctx.config.project_key} AND statusCategory = Done`} AND updated >= "${since.slice(0, 16).replace('T', ' ')}" ORDER BY updated ASC`;
+    const baseJql = String(ctx.config.jql?.[object] ?? `project = ${ctx.config.project_key} AND statusCategory = Done`).replace(/\s+ORDER\s+BY\b[\s\S]*$/i, '');
+    const jql = `(${baseJql}) AND updated >= "${since.slice(0, 16).replace('T', ' ')}" ORDER BY updated ASC`;
     const records = [];
     let hwm = since;
     let token: string | undefined;
-    do {
+    for (let page = 0; page < 500; page++) {
       const j: any = await ctx.http.json(`${base(ctx)}/rest/api/3/search/jql`, { method: 'POST', headers: await auth(ctx), body: JSON.stringify({ jql, maxResults: 100, fields: ['resolutiondate', 'updated', 'issuetype', 'priority', 'labels'], nextPageToken: token }) });
       for (const i of j.issues ?? []) {
-        records.push({ system: 'jira', object, record_id: i.key, event_type: 'resolved', ts: new Date(i.fields.resolutiondate ?? i.fields.updated).toISOString(), fields: { issue_type: i.fields.issuetype?.name, priority: i.fields.priority?.name, labels: i.fields.labels } });
-        const u = new Date(i.fields.updated).toISOString(); if (u > hwm) hwm = u;
+        const tsDate = new Date(i.fields?.resolutiondate ?? i.fields?.updated);
+        if (Number.isNaN(tsDate.getTime())) continue;
+        records.push({ system: 'jira', object, record_id: i.key, event_type: 'resolved', ts: tsDate.toISOString(), fields: { issue_type: i.fields?.issuetype?.name, priority: i.fields?.priority?.name, labels: i.fields?.labels } });
+        const updDate = new Date(i.fields?.updated);
+        if (!Number.isNaN(updDate.getTime())) { const u = updDate.toISOString(); if (u > hwm) hwm = u; }
       }
       token = j.nextPageToken;
-    } while (token);
+      if (!token) break;
+    }
     return { records, highWaterMark: { ...ctx.highWaterMark, [object]: hwm } };
   },
   async act(ctx, req) {

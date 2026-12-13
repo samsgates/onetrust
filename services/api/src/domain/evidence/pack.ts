@@ -7,31 +7,33 @@ import { objectStore } from '../../services/storage.js';
 import { signer } from '../../services/signing.js';
 import { telemetry } from '../../services/clickhouse.js';
 import { agentCompliance } from '../governance/compliance.js';
+import { policyAppliesTo } from '../registry/service.js';
+import { notFound } from '../../lib/errors.js';
 import { brand } from '../../brand.js';
 import { notify } from '../../services/notifications.js';
 
 /** Collect the evidence for one agent and period (section 8.4, acceptance test "Evidence pack"). */
 export async function collectEvidence(db: Db, tenantId: string, agentId: string, from: string, to: string) {
   const agent = await one(db, `SELECT a.*, o.display_name AS owner_name, bu.name AS business_unit FROM agent a LEFT JOIN person o ON o.person_id = a.owner_id LEFT JOIN business_unit bu ON bu.bu_id = a.bu_id WHERE a.agent_id = $1`, [agentId]);
+  if (!agent) throw notFound('Agent');
   const range = [agentId, from, to];
-  const [transitions, versions, assessments, contracts, approvals, actions, incidents, findings, audit] = await Promise.all([
-    many(db, `SELECT from_state, to_state, event, actor, reason, at FROM agent_state_transition WHERE agent_id = $1 AND at::date BETWEEN $2 AND $3 ORDER BY at`, range),
-    many(db, `SELECT version_no AS version, change_reason AS reason, created_by, valid_from AS created_at, prompt_hash, model_refs AS models, tools FROM agent_version WHERE agent_id = $1 ORDER BY version_no`, [agentId]),
-    many(db, `SELECT coalesce(override_tier, computed_tier) AS risk_tier, score AS risk_score, eu_ai_act_class, override_reason, signals, created_by, created_at FROM risk_assessment WHERE agent_id = $1 ORDER BY created_at`, [agentId]),
-    many(db, `SELECT version, status, outcome_statement, target_net_value_monthly, cost_cap_monthly, attribution_method, approved_at FROM intent_contract WHERE agent_id = $1 ORDER BY version`, [agentId]),
-    many(db, `SELECT r.title, r.subject_type, r.status, r.created_at, r.decided_at, (SELECT jsonb_agg(jsonb_build_object('role', s.approver_role, 'decision', s.decision, 'by', s.decided_by, 'at', s.decided_at, 'comment', s.comment)) FROM approval_step s WHERE s.request_id = r.request_id) AS steps
-      FROM approval_request r WHERE r.agent_id = $1 AND r.created_at::date BETWEEN $2 AND $3 ORDER BY r.created_at`, range),
-    many(db, `SELECT title, action_type, state, requested_by, approver_id, executed_at, external_ref FROM change_action WHERE agent_id = $1 AND created_at::date BETWEEN $2 AND $3 ORDER BY created_at`, range),
-    many(db, `SELECT kind, severity, summary, opened_at, contained_at, closed_at, root_cause FROM incident WHERE agent_id = $1 AND opened_at::date BETWEEN $2 AND $3`, range),
-    many(db, `SELECT type, severity, title, status, detected_at, resolved_at FROM finding WHERE agent_id = $1 AND detected_at::date BETWEEN $2 AND $3 ORDER BY detected_at`, range),
-    many(db, `SELECT seq, at, actor_name, action, hash FROM audit_event WHERE subject_id = $1 AND at::date BETWEEN $2 AND $3 ORDER BY seq`, [agentId, from, to])
-  ]);
+  const transitions = await many(db, `SELECT from_state, to_state, event, actor, reason, at FROM agent_state_transition WHERE agent_id = $1 AND at::date BETWEEN $2 AND $3 ORDER BY at`, range);
+  const versions = await many(db, `SELECT version_no AS version, change_reason AS reason, created_by, valid_from AS created_at, prompt_hash, model_refs AS models, tools FROM agent_version WHERE agent_id = $1 ORDER BY version_no`, [agentId]);
+  const assessments = await many(db, `SELECT coalesce(override_tier, computed_tier) AS risk_tier, score AS risk_score, eu_ai_act_class, override_reason, signals, created_by, created_at FROM risk_assessment WHERE agent_id = $1 ORDER BY created_at`, [agentId]);
+  const contracts = await many(db, `SELECT version, status, outcome_statement, target_net_value_monthly, cost_cap_monthly, currency, attribution_method, approved_at FROM intent_contract WHERE agent_id = $1 ORDER BY version`, [agentId]);
+  const approvals = await many(db, `SELECT r.title, r.subject_type, r.status, r.created_at, r.decided_at, (SELECT jsonb_agg(jsonb_build_object('role', s.approver_role, 'decision', s.decision, 'by', s.decided_by, 'at', s.decided_at, 'comment', s.comment)) FROM approval_step s WHERE s.request_id = r.request_id) AS steps
+    FROM approval_request r WHERE r.agent_id = $1 AND r.created_at::date BETWEEN $2 AND $3 ORDER BY r.created_at`, range);
+  const actions = await many(db, `SELECT title, action_type, state, requested_by, approver_id, executed_at, external_ref FROM change_action WHERE agent_id = $1 AND created_at::date BETWEEN $2 AND $3 ORDER BY created_at`, range);
+  const incidents = await many(db, `SELECT kind, severity, summary, opened_at, contained_at, closed_at, root_cause FROM incident WHERE agent_id = $1 AND opened_at::date BETWEEN $2 AND $3`, range);
+  const findings = await many(db, `SELECT type, severity, title, status, detected_at, resolved_at FROM finding WHERE agent_id = $1 AND detected_at::date BETWEEN $2 AND $3 ORDER BY detected_at`, range);
+  const audit = await many(db, `SELECT seq, at, actor_name, action, hash FROM audit_event WHERE subject_type = 'agent' AND subject_id = $1 AND at::date BETWEEN $2 AND $3 ORDER BY seq`, [agentId, from, to]);
   const value = await one(db, `SELECT round(sum(benefit), 2) AS benefit, round(sum(cost_total), 2) AS cost, round(sum(net_value), 2) AS net_value, count(*)::int AS days FROM value_snapshot WHERE agent_id = $1 AND period_date BETWEEN $2 AND $3`, range);
   const guard = telemetry().available() ? await telemetry().query<any>(`SELECT decision, policy, uniqExact(decision_id) AS n FROM guardrail_events WHERE tenant_id = {tenant_id:UUID} AND agent_id = {agent_id:UUID}
       AND toDate(ts) BETWEEN toDate({from:String}) AND toDate({to:String}) GROUP BY decision, policy ORDER BY n DESC LIMIT 100`, { tenant_id: tenantId, agent_id: agentId, from, to }) : [];
   const runs = telemetry().available() ? (await telemetry().query<any>(`SELECT sum(runs) AS runs, sum(errors) AS errors FROM agent_hourly WHERE tenant_id = {tenant_id:UUID} AND agent_id = {agent_id:UUID} AND toDate(hour) BETWEEN toDate({from:String}) AND toDate({to:String})`, { tenant_id: tenantId, agent_id: agentId, from, to }))[0] : null;
   const compliance = await agentCompliance(db, agent);
-  const policies = await many(db, `SELECT p.key, p.name, p.mode, pv.version, pv.status, pv.activated_at FROM policy p LEFT JOIN policy_version pv ON pv.policy_id = p.policy_id AND pv.version = p.active_version ORDER BY p.key`);
+  const allPolicies = await many(db, `SELECT p.key, p.name, p.mode, p.scope, pv.version, pv.status, pv.activated_at FROM policy p LEFT JOIN policy_version pv ON pv.policy_id = p.policy_id AND pv.version = p.active_version WHERE p.status = 'active' AND p.mode <> 'off' ORDER BY p.key`);
+  const policies = allPolicies.filter((p) => (agent.policy_keys ?? []).includes(p.key) || policyAppliesTo(p.scope, agent)).map(({ scope: _s, ...rest }) => rest);
   return {
     generated_at: new Date().toISOString(), period: { from, to },
     agent: { id: agent.agent_id, name: agent.name, platform: agent.platform, category: agent.category, owner: agent.owner_name, business_unit: agent.business_unit, risk_tier: agent.risk_tier,
@@ -91,7 +93,9 @@ export async function generatePack(db: Db, tenantId: string, packId: string) {
     const manifestBytes = canonicalJson(manifest);
     const sig = signer().sign(manifestBytes);
     const prefix = `tenants/${tenantId}/evidence/${packId}`;
-    const retainDays = 365 * 7;
+    const t = await one(db, `SELECT settings->>'audit_retention_years' AS yrs FROM tenant WHERE tenant_id = $1`, [tenantId]);
+    const retainYears = Math.max(7, Math.min(30, Number(t?.yrs ?? 7) || 7));
+    const retainDays = 365 * retainYears;
     const refs = {
       json: await objectStore().put(`${prefix}/evidence.json`, json, 'application/json', { retainDays }),
       pdf: await objectStore().put(`${prefix}/evidence.pdf`, pdf, 'application/pdf', { retainDays }),

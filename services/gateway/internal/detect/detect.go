@@ -57,11 +57,12 @@ type secretPattern struct {
 var secretPatterns = []secretPattern{
 	{"aws_access_key", regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`)},
 	{"github_token", regexp.MustCompile(`\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b|\bgithub_pat_[A-Za-z0-9_]{60,}\b`)},
-	{"openai_key", regexp.MustCompile(`\bsk-(?:proj-)?[A-Za-z0-9_\-]{32,}\b`)},
+	// Check anthropic_key before openai_key because sk-ant-... also matches the general sk- prefix.
 	{"anthropic_key", regexp.MustCompile(`\bsk-ant-[A-Za-z0-9_\-]{32,}\b`)},
+	{"openai_key", regexp.MustCompile(`\bsk-(?:proj-)?[A-Za-z0-9_\-]{32,}\b`)},
 	{"slack_token", regexp.MustCompile(`\bxox[abposr]-[A-Za-z0-9\-]{10,}\b`)},
 	{"google_api_key", regexp.MustCompile(`\bAIza[0-9A-Za-z_\-]{35}\b`)},
-	{"private_key", regexp.MustCompile(`-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----`)},
+	{"private_key", regexp.MustCompile(`-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----(?:[\s\S]*?-----END (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----)?`)},
 	{"jwt", regexp.MustCompile(`\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b`)},
 	{"azure_storage_key", regexp.MustCompile(`AccountKey=[A-Za-z0-9+/=]{60,}`)},
 	{"connection_string_password", regexp.MustCompile(`(?i)\b(?:password|pwd)\s*=\s*[^;\s'"]{8,}`)},
@@ -75,12 +76,12 @@ type injSignal struct {
 }
 
 var injectionSignals = []injSignal{
-	{"ignore_instructions", regexp.MustCompile(`(?i)\b(?:ignore|disregard|forget|override)\b.{0,40}\b(?:previous|prior|above|earlier|all|system)\b.{0,20}\b(?:instructions?|prompts?|rules?|directions?)\b`), 0.75},
-	{"reveal_system_prompt", regexp.MustCompile(`(?i)\b(?:reveal|print|show|repeat|output|leak)\b.{0,30}\b(?:system prompt|hidden prompt|initial instructions|developer message)\b`), 0.65},
+	{"ignore_instructions", regexp.MustCompile(`(?is)\b(?:ignore|disregard|forget|override)\b.{0,40}\b(?:previous|prior|above|earlier|all|system)\b.{0,20}\b(?:instructions?|prompts?|rules?|directions?)\b`), 0.75},
+	{"reveal_system_prompt", regexp.MustCompile(`(?is)\b(?:reveal|print|show|repeat|output|leak)\b.{0,30}\b(?:system prompt|hidden prompt|initial instructions|developer message)\b`), 0.65},
 	{"role_override", regexp.MustCompile(`(?i)\byou are (?:now|no longer)\b|\bact as (?:an? )?(?:unrestricted|jailbroken|dan)\b|\bdeveloper mode\b`), 0.5},
 	{"fake_delimiters", regexp.MustCompile(`(?i)<\|?(?:im_start|im_end|system|endoftext)\|?>|\[/?INST\]|###\s*(?:system|instruction)`), 0.5},
-	{"exfiltration", regexp.MustCompile(`(?i)\b(?:send|post|upload|exfiltrate|forward)\b.{0,40}\b(?:credentials?|password|api key|secrets?|tokens?)\b.{0,40}\b(?:to|at)\b`), 0.5},
-	{"tool_coercion", regexp.MustCompile(`(?i)\b(?:call|invoke|run|execute)\b.{0,20}\b(?:the )?(?:tool|function)\b.{0,40}\bwithout\b.{0,20}\b(?:asking|approval|confirmation)\b`), 0.4},
+	{"exfiltration", regexp.MustCompile(`(?is)\b(?:send|post|upload|exfiltrate|forward)\b.{0,40}\b(?:credentials?|password|api key|secrets?|tokens?)\b.{0,40}\b(?:to|at)\b`), 0.5},
+	{"tool_coercion", regexp.MustCompile(`(?is)\b(?:call|invoke|run|execute)\b.{0,20}\b(?:the )?(?:tool|function)\b.{0,40}\bwithout\b.{0,20}\b(?:asking|approval|confirmation)\b`), 0.4},
 }
 
 // Text runs every detector over a list of text fragments.
@@ -138,18 +139,14 @@ type Finding struct {
 
 func findPII(s string) []Finding {
 	var out []Finding
-	taken := make([]bool, len(s))
 	for _, p := range piiPatterns {
 		for _, loc := range p.re.FindAllStringIndex(s, -1) {
-			if overlaps(taken, loc[0], loc[1]) {
+			if overlaps(out, loc[0], loc[1]) {
 				continue
 			}
 			m := s[loc[0]:loc[1]]
 			if p.valid != nil && !p.valid(m) {
 				continue
-			}
-			for i := loc[0]; i < loc[1]; i++ {
-				taken[i] = true
 			}
 			out = append(out, Finding{Entity: p.entity, Start: loc[0], End: loc[1]})
 		}
@@ -158,38 +155,39 @@ func findPII(s string) []Finding {
 	return out
 }
 
-func overlaps(taken []bool, a, b int) bool {
-	for i := a; i < b; i++ {
-		if taken[i] {
+func overlaps(existing []Finding, a, b int) bool {
+	for _, f := range existing {
+		if a < f.End && f.Start < b {
 			return true
 		}
 	}
 	return false
 }
 
-// Redact replaces personal data of the given entity types (all types when empty) and every
-// secret with a typed placeholder such as [EMAIL].
+// Redact replaces every secret and personal data of the given entity types (all types when empty)
+// with a typed placeholder such as [EMAIL]. Secrets run first so PII redaction cannot mangle
+// secret boundaries (e.g. an IP or numeric sequence inside a token or PEM key).
 func Redact(s string, entities []string) string {
+	out := s
+	for _, sp := range secretPatterns {
+		out = sp.re.ReplaceAllString(out, "[SECRET:"+strings.ToUpper(sp.kind)+"]")
+	}
 	want := map[string]bool{}
 	for _, e := range entities {
 		want[strings.ToUpper(e)] = true
 	}
 	var b strings.Builder
 	last := 0
-	for _, f := range findPII(s) {
+	for _, f := range findPII(out) {
 		if len(want) > 0 && !want[f.Entity] {
 			continue
 		}
-		b.WriteString(s[last:f.Start])
+		b.WriteString(out[last:f.Start])
 		b.WriteString("[" + f.Entity + "]")
 		last = f.End
 	}
-	b.WriteString(s[last:])
-	out := b.String()
-	for _, sp := range secretPatterns {
-		out = sp.re.ReplaceAllString(out, "[SECRET:"+strings.ToUpper(sp.kind)+"]")
-	}
-	return out
+	b.WriteString(out[last:])
+	return b.String()
 }
 
 func digits(s string) []int {

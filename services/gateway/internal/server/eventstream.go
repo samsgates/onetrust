@@ -76,11 +76,18 @@ func encodeEventStream(headers, payload []byte) []byte {
 func esStringHeaders(kv ...string) []byte {
 	var b bytes.Buffer
 	for i := 0; i+1 < len(kv); i += 2 {
-		b.WriteByte(byte(len(kv[i])))
-		b.WriteString(kv[i])
+		k, v := kv[i], kv[i+1]
+		if len(k) > 255 {
+			k = k[:255]
+		}
+		if len(v) > 65535 {
+			v = v[:65535]
+		}
+		b.WriteByte(byte(len(k)))
+		b.WriteString(k)
 		b.WriteByte(7)
-		_ = binary.Write(&b, binary.BigEndian, uint16(len(kv[i+1])))
-		b.WriteString(kv[i+1])
+		_ = binary.Write(&b, binary.BigEndian, uint16(len(v)))
+		b.WriteString(v)
 	}
 	return b.Bytes()
 }

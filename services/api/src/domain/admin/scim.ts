@@ -4,6 +4,7 @@ import type { Db } from '../../db/pool.js';
 import { many, one } from '../../db/pool.js';
 import { ROLES } from '../../auth/rbac.js';
 import { Problem } from '../../lib/errors.js';
+import { config } from '../../config.js';
 
 /**
  * SCIM 2.0 provisioning (RFC 7643/7644, FR-ADM-01). Users map to console users and directory
@@ -52,15 +53,26 @@ function parseFilter(filter?: string): { attr: string; value: string } | null {
 }
 
 export function scimRoutes(r: Router) {
-  const base = (ctx: any) => `${ctx.req.protocol}://${ctx.req.hostname}/scim/v2`;
+  const base = (ctx: any) => {
+    const pub = config().PUBLIC_BASE_URL?.replace(/\/$/, '');
+    return pub ? `${pub}/scim/v2` : `${ctx.req.protocol}://${ctx.req.hostname}/scim/v2`;
+  };
+  const scimRes = <T>(ctx: any, body: T): T => {
+    ctx.reply.header('content-type', 'application/scim+json');
+    return body;
+  };
+  async function assertActiveAdminRemains(db: Db) {
+    const admins = await one(db, `SELECT count(*)::int AS n FROM user_role ur JOIN app_user u ON u.user_id = ur.user_id WHERE ur.role = 'tenant_admin' AND u.status = 'active'`);
+    if (!admins?.n) throw scimError(409, 'At least one active tenant admin is required');
+  }
   r.app.addContentTypeParser('application/scim+json', { parseAs: 'string' }, (_req, body, done) => { try { done(null, JSON.parse(String(body))); } catch (e) { done(e as Error); } });
 
-  r.route('GET', '/scim/v2/ServiceProviderConfig', 'scim:provision', async () => ({
+  r.route('GET', '/scim/v2/ServiceProviderConfig', 'scim:provision', async (ctx) => scimRes(ctx, {
     schemas: ['urn:ietf:params:scim:schemas:core:2.0:ServiceProviderConfig'], patch: { supported: true }, bulk: { supported: false, maxOperations: 0, maxPayloadSize: 0 },
     filter: { supported: true, maxResults: 200 }, changePassword: { supported: false }, sort: { supported: false }, etag: { supported: false },
     authenticationSchemes: [{ type: 'oauthbearertoken', name: 'Bearer token', description: 'API key with the scim scope' }]
   }));
-  r.route('GET', '/scim/v2/ResourceTypes', 'scim:provision', async () => ({ schemas: [LIST], totalResults: 2, Resources: [
+  r.route('GET', '/scim/v2/ResourceTypes', 'scim:provision', async (ctx) => scimRes(ctx, { schemas: [LIST], totalResults: 2, Resources: [
     { schemas: ['urn:ietf:params:scim:schemas:core:2.0:ResourceType'], id: 'User', name: 'User', endpoint: '/Users', schema: USER },
     { schemas: ['urn:ietf:params:scim:schemas:core:2.0:ResourceType'], id: 'Group', name: 'Group', endpoint: '/Groups', schema: GROUP }] }));
 
@@ -73,13 +85,13 @@ export function scimRoutes(r: Router) {
       const where = col ? `${col} = $${params.push(col.startsWith('lower') ? f!.value.toLowerCase() : f!.value)}` : 'true';
       const total = await one(db, `SELECT count(*)::int AS n FROM app_user WHERE ${where}`, params);
       const rows = await many(db, `SELECT * FROM app_user WHERE ${where} ORDER BY created_at OFFSET ${q.startIndex - 1} LIMIT ${q.count}`, params);
-      return { schemas: [LIST], totalResults: total.n, startIndex: q.startIndex, itemsPerPage: rows.length, Resources: rows.map((u) => toScimUser(u, base(ctx))) };
+      return scimRes(ctx, { schemas: [LIST], totalResults: total.n, startIndex: q.startIndex, itemsPerPage: rows.length, Resources: rows.map((u) => toScimUser(u, base(ctx))) });
     });
   });
   r.route('GET', '/scim/v2/Users/:id', 'scim:provision', async (ctx) => ctx.tx(async (db) => {
     const u = await one(db, `SELECT * FROM app_user WHERE user_id::text = $1`, [ctx.params.id]);
     if (!u) throw scimError(404, 'User not found');
-    return toScimUser(u, base(ctx));
+    return scimRes(ctx, toScimUser(u, base(ctx)));
   }));
   r.route('POST', '/scim/v2/Users', 'scim:provision', async (ctx) => {
     const b = ctx.body(userSchema);
@@ -93,14 +105,14 @@ export function scimRoutes(r: Router) {
       const def = (await one(db, `SELECT settings->>'oidc_default_role' AS r FROM tenant WHERE tenant_id = $1`, [ctx.tenantId]))?.r ?? 'viewer';
       await db.query(`INSERT INTO user_role (tenant_id, user_id, role) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`, [ctx.tenantId, u.user_id, def]);
       await ctx.audit(db, { action: 'scim.user_created', subjectType: 'user', subjectId: u.user_id, payload: { email } });
-      ctx.reply.header('content-type', 'application/scim+json');
-      return toScimUser(u, base(ctx));
+      return scimRes(ctx, toScimUser(u, base(ctx)));
     });
   }, { status: 201 });
 
-  async function applyActive(db: Db, tenantId: string, userId: string, active: boolean) {
+  async function applyActive(db: Db, _tenantId: string, userId: string, active: boolean) {
     const u = await one(db, `UPDATE app_user SET status = $2 WHERE user_id = $1 RETURNING *`, [userId, active ? 'active' : 'disabled']);
     if (!u) throw scimError(404, 'User not found');
+    if (!active) await assertActiveAdminRemains(db);
     if (u.person_id) await db.query(`UPDATE person SET status = $2, left_at = CASE WHEN $2 = 'active' THEN NULL ELSE coalesce(left_at, now()) END WHERE person_id = $1`, [u.person_id, active ? 'active' : 'inactive']);
     if (!active) await db.query(`UPDATE refresh_token SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL`, [userId]);
     return u;
@@ -114,7 +126,7 @@ export function scimRoutes(r: Router) {
       if (!u0) throw scimError(404, 'User not found');
       if (u0.person_id) await db.query(`UPDATE person SET display_name = $2 WHERE person_id = $1`, [u0.person_id, name]);
       const u = await applyActive(db, ctx.tenantId, u0.user_id, b.active);
-      return toScimUser(u, base(ctx));
+      return scimRes(ctx, toScimUser(u, base(ctx)));
     });
   });
   r.route('PATCH', '/scim/v2/Users/:id', 'scim:provision', async (ctx) => {
@@ -125,14 +137,17 @@ export function scimRoutes(r: Router) {
       for (const op of b.Operations) {
         const kind = op.op.toLowerCase();
         if (kind !== 'replace' && kind !== 'add') continue;
-        const values: Record<string, unknown> = op.path ? { [op.path]: op.value } : (op.value as Record<string, unknown>) ?? {};
+        const values: Record<string, unknown> = op.path ? { [op.path]: op.value } : (op.value && typeof op.value === 'object' ? (op.value as Record<string, unknown>) : {});
         for (const [k, v] of Object.entries(values)) {
           if (k === 'active') u = await applyActive(db, ctx.tenantId, u.user_id, v === true || v === 'true' || v === 'True');
-          else if (k === 'displayName' || k === 'name.formatted') { u = await one(db, `UPDATE app_user SET display_name = $2 WHERE user_id = $1 RETURNING *`, [u.user_id, String(v)]); }
+          else if (k === 'displayName' || k === 'name.formatted') {
+            u = await one(db, `UPDATE app_user SET display_name = $2 WHERE user_id = $1 RETURNING *`, [u.user_id, String(v)]);
+            if (u.person_id) await db.query(`UPDATE person SET display_name = $2 WHERE person_id = $1`, [u.person_id, String(v)]);
+          }
           else if (k === 'externalId') { u = await one(db, `UPDATE app_user SET external_id = $2 WHERE user_id = $1 RETURNING *`, [u.user_id, String(v)]); }
         }
       }
-      return toScimUser(u, base(ctx));
+      return scimRes(ctx, toScimUser(u, base(ctx)));
     });
   });
   r.route('DELETE', '/scim/v2/Users/:id', 'scim:provision', async (ctx) => ctx.tx(async (db) => {
@@ -141,6 +156,7 @@ export function scimRoutes(r: Router) {
     if (!u) throw scimError(404, 'User not found');
     await applyActive(db, ctx.tenantId, u.user_id, false);
     await db.query(`DELETE FROM user_role WHERE user_id = $1`, [u.user_id]);
+    await assertActiveAdminRemains(db);
   }));
 
   async function groupOf(db: Db, role: string, ctx: any) {
@@ -150,16 +166,27 @@ export function scimRoutes(r: Router) {
   r.route('GET', '/scim/v2/Groups', 'scim:provision', async (ctx) => {
     const q = ctx.query(z.object({ filter: z.string().optional(), excludedAttributes: z.string().optional() }));
     const f = parseFilter(q.filter);
-    const roles = f ? ROLES.filter((x) => x === f.value) : ROLES;
+    const roles = f ? ROLES.filter((x) => x === f.value) : [...ROLES];
     return ctx.tx(async (db) => {
-      const groups = await Promise.all(roles.map((x) => groupOf(db, x, ctx)));
       const strip = q.excludedAttributes?.includes('members');
-      return { schemas: [LIST], totalResults: groups.length, startIndex: 1, itemsPerPage: groups.length, Resources: groups.map((g) => (strip ? { ...g, members: undefined } : g)) };
+      const rows = strip || !roles.length ? [] : await many(db, `SELECT r.role, u.user_id, u.display_name FROM user_role r JOIN app_user u ON u.user_id = r.user_id WHERE r.role = ANY($1::text[])`, [roles]);
+      const byRole = new Map<string, { value: string; display: string }[]>();
+      for (const row of rows) {
+        const list = byRole.get(row.role) ?? [];
+        list.push({ value: row.user_id, display: row.display_name });
+        byRole.set(row.role, list);
+      }
+      const groups = roles.map((role) => ({
+        schemas: [GROUP], id: role, displayName: role,
+        ...(strip ? {} : { members: byRole.get(role) ?? [] }),
+        meta: { resourceType: 'Group', location: `${base(ctx)}/Groups/${role}` }
+      }));
+      return scimRes(ctx, { schemas: [LIST], totalResults: groups.length, startIndex: 1, itemsPerPage: groups.length, Resources: groups });
     });
   });
   r.route('GET', '/scim/v2/Groups/:id', 'scim:provision', async (ctx) => {
     if (!ROLES.includes(ctx.params.id as any)) throw scimError(404, 'Group not found');
-    return ctx.tx((db) => groupOf(db, ctx.params.id, ctx));
+    return ctx.tx(async (db) => scimRes(ctx, await groupOf(db, ctx.params.id, ctx)));
   });
   r.route('PATCH', '/scim/v2/Groups/:id', 'scim:provision', async (ctx) => {
     const role = ctx.params.id;
@@ -168,7 +195,9 @@ export function scimRoutes(r: Router) {
     return ctx.tx(async (db) => {
       for (const op of b.Operations) {
         const kind = op.op.toLowerCase();
-        const ids = Array.isArray(op.value) ? (op.value as any[]).map((v) => v.value) : [];
+        const ids = Array.isArray(op.value)
+          ? (op.value as any[]).filter((v) => v && typeof v === 'object' && typeof v.value === 'string').map((v) => v.value as string)
+          : [];
         const pathId = /members\[value eq "([^"]+)"\]/.exec(op.path ?? '')?.[1];
         if (kind === 'add') for (const id of ids) await db.query(`INSERT INTO user_role (tenant_id, user_id, role) SELECT $1, user_id, $3 FROM app_user WHERE user_id::text = $2 ON CONFLICT DO NOTHING`, [ctx.tenantId, id, role]);
         if (kind === 'remove') for (const id of pathId ? [pathId] : ids) await db.query(`DELETE FROM user_role WHERE user_id::text = $1 AND role = $2`, [id, role]);
@@ -177,8 +206,9 @@ export function scimRoutes(r: Router) {
           for (const id of ids) await db.query(`INSERT INTO user_role (tenant_id, user_id, role) SELECT $1, user_id, $3 FROM app_user WHERE user_id::text = $2 ON CONFLICT DO NOTHING`, [ctx.tenantId, id, role]);
         }
       }
+      if (role === 'tenant_admin') await assertActiveAdminRemains(db);
       await ctx.audit(db, { action: 'scim.group_patched', subjectType: 'role', subjectId: role, payload: { operations: b.Operations.length } });
-      return groupOf(db, role, ctx);
+      return scimRes(ctx, await groupOf(db, role, ctx));
     });
   });
 }

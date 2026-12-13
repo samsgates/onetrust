@@ -15,6 +15,8 @@ import { enforcementMode } from '../mcp/lifecycle.js';
  * with a public key configured on the gateway itself before loading.
  */
 export async function buildBundle(db: Db, tenantId: string): Promise<{ revision: number; sha256: string; changed: boolean }> {
+  // Serialize bundle builds per tenant so concurrent builds never collide on (tenant_id, revision).
+  await db.query(`SELECT pg_advisory_xact_lock(727202, hashtext($1))`, [tenantId]);
   const policies = await many(db, `SELECT p.key, p.mode, p.fail_mode, p.phases, p.scope, pv.version, pv.rego
     FROM policy p JOIN policy_version pv ON pv.policy_id = p.policy_id AND pv.version = p.active_version
     WHERE p.status = 'active' AND p.mode <> 'off' ORDER BY p.key`);
@@ -24,8 +26,8 @@ export async function buildBundle(db: Db, tenantId: string): Promise<{ revision:
       coalesce((SELECT array_agg(m.member_agent_id::text ORDER BY m.member_agent_id) FROM agent_member m WHERE m.parent_agent_id = a.agent_id), '{}') AS members,
       coalesce((SELECT array_agg(m.parent_agent_id::text ORDER BY m.parent_agent_id) FROM agent_member m WHERE m.member_agent_id = a.agent_id), '{}') AS orchestrators,
       c.cost_cap_monthly, c.currency,
-      coalesce((SELECT sum((s.cost_by_component->>'model')::numeric + coalesce((s.cost_by_component->>'cloud')::numeric, 0))
-                FROM value_snapshot s WHERE s.agent_id = a.agent_id AND s.period_date >= date_trunc('month', now())::date), 0) AS cost_mtd
+      coalesce((SELECT sum(coalesce((s.cost_by_component->>'model')::numeric, 0) + coalesce((s.cost_by_component->>'cloud')::numeric, 0))
+                FROM value_snapshot s WHERE s.agent_id = a.agent_id AND s.period_date >= date_trunc('month', now() AT TIME ZONE 'UTC')::date), 0) AS cost_mtd
     FROM agent a LEFT JOIN intent_contract c ON c.agent_id = a.agent_id AND c.status = 'approved'
     WHERE a.lifecycle_state <> 'Retired' ORDER BY a.agent_id`);
   const keys = await many(db, `SELECT agent_id, prefix, key_hash, expires_at FROM agent_key WHERE revoked_at IS NULL AND expires_at > now() ORDER BY prefix`);
@@ -38,6 +40,7 @@ export async function buildBundle(db: Db, tenantId: string): Promise<{ revision:
   const keysBy = new Map<string, any[]>();
   for (const k of keys) keysBy.set(k.agent_id, [...(keysBy.get(k.agent_id) ?? []), { prefix: k.prefix, sha256: k.key_hash, expires_at: k.expires_at }]);
   const tenant = await one(db, `SELECT slug, settings FROM tenant WHERE tenant_id = $1`, [tenantId]);
+  if (!tenant) throw new Error(`Tenant ${tenantId} not found`);
   const manifest = {
     tenant_id: tenantId,
     tenant_slug: tenant.slug,
@@ -74,8 +77,8 @@ export async function buildBundle(db: Db, tenantId: string): Promise<{ revision:
   if (last && last.sha256 === digest) return { revision: Number(last.revision), sha256: digest, changed: false };
   const s = signer();
   const revision = Number(last?.revision ?? 0) + 1;
-  await db.query(`INSERT INTO policy_bundle (tenant_id, revision, manifest, sha256, signature, key_id) VALUES ($1,$2,$3,$4,$5,$6)`,
-    [tenantId, revision, manifest, digest, s.sign(body), s.keyId]);
+  await db.query(`INSERT INTO policy_bundle (tenant_id, revision, manifest, payload_text, sha256, signature, key_id) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+    [tenantId, revision, manifest, body, digest, s.sign(body), s.keyId]);
   // Keep the last 50 revisions for rollback and audit.
   await db.query(`DELETE FROM policy_bundle WHERE tenant_id = $1 AND revision < $2`, [tenantId, revision - 50]);
   return { revision, sha256: digest, changed: true };

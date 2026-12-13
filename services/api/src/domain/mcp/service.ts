@@ -2,6 +2,7 @@ import { z } from 'zod';
 import type { Db } from '../../db/pool.js';
 import { one, many } from '../../db/pool.js';
 import { badRequest, conflict, forbidden, guardFailed, notFound } from '../../lib/errors.js';
+import { assertSafeOutboundUrlSync } from '../../lib/outbound.js';
 import { audit, type Actor } from '../../services/audit.js';
 import { emit } from '../../services/outbox.js';
 import { enqueue } from '../../services/jobs.js';
@@ -75,6 +76,7 @@ async function recordTransition(db: Db, tenantId: string, serverId: string, from
 export const rebuildBundle = (db: Db, tenantId: string) => enqueue(db, tenantId, 'policy.bundle_build', {}, { dedupeKey: `bundle:${tenantId}` });
 
 export async function createServer(db: Db, tenantId: string, input: ServerInput, actor: Actor, status: McpState = 'Discovered'): Promise<any> {
+  if (input.endpoint_url) assertSafeOutboundUrlSync(input.endpoint_url, { requireHttps: false, allowInternalDomains: true });
   const slug = input.slug ?? await uniqueSlug(db, tenantId, slugFromKey(input.name));
   if (input.slug && await one(db, `SELECT 1 FROM mcp_server WHERE slug = $1`, [input.slug])) throw conflict(`An MCP server with slug ${input.slug} is already registered`);
   const s = await one(db, `INSERT INTO mcp_server (tenant_id, slug, name, description, endpoint_url, transport, source, vendor, owner_id, tech_owner_id, bu_id, risk_tier,
@@ -98,10 +100,11 @@ export async function createServer(db: Db, tenantId: string, input: ServerInput,
 export async function updateServer(db: Db, tenantId: string, ref: string, patch: Partial<ServerInput>, actor: Actor, canApprove = false): Promise<any> {
   const before = await getServer(db, ref);
   if (before.status === 'Retired') throw badRequest('Retired MCP servers cannot be changed');
-  // On a live server, where the gateway sends calls and how much it trusts unlisted tools are
+  if (patch.endpoint_url) assertSafeOutboundUrlSync(patch.endpoint_url, { requireHttps: false, allowInternalDomains: true });
+  // On a live server, where the gateway sends calls and how much it trusts unlisted tools or auth are
   // approval decisions: an approver must make them.
-  const sensitive = (['endpoint_url', 'unlisted_tools', 'pin_definitions', 'risk_tier'] as const)
-    .filter((k) => patch[k] !== undefined && String(patch[k]) !== String(before[k]));
+  const sensitive = (['endpoint_url', 'unlisted_tools', 'pin_definitions', 'risk_tier', 'auth_mode', 'transport', 'source', 'data_classes'] as const)
+    .filter((k) => patch[k] !== undefined && JSON.stringify(patch[k]) !== JSON.stringify(before[k]));
   if (CALLABLE_STATES.includes(before.status) && sensitive.length && !canApprove) {
     throw forbidden(`Changing ${sensitive.join(', ')} of an approved MCP server needs an approver (mcp:approve)`);
   }
@@ -126,6 +129,14 @@ export async function updateServer(db: Db, tenantId: string, ref: string, patch:
 export async function upsertTools(db: Db, tenantId: string, server: any, tools: ToolInput[], source: string, actor: Actor, canApprove: boolean): Promise<any[]> {
   const out: any[] = [];
   for (const t of tools) {
+    const existing = await one(db, `SELECT status FROM mcp_tool WHERE server_id = $1 AND name = $2`, [server.server_id, t.name]);
+    if (existing?.status === 'Approved' && !canApprove) {
+      const touchesGovernance = t.status !== undefined || t.operation !== undefined || t.risk !== undefined
+        || t.requires_approval !== undefined || t.input_schema !== undefined || t.annotations !== undefined || t.description !== undefined;
+      if (touchesGovernance) {
+        throw forbidden(`Modifying approved MCP tool "${t.name}" requires an approver (mcp:approve)`);
+      }
+    }
     const annotations = t.annotations ?? {};
     const operation = t.operation ?? inferOperation(t.name, annotations);
     const status = t.status === 'Approved' && !canApprove ? 'Pending' : t.status;
@@ -219,7 +230,7 @@ export async function transitionServer(db: Db, tenantId: string, ref: string, op
   });
   if (!res.ok) throw guardFailed(res.message, res.missing);
   await db.query(`UPDATE mcp_server SET status = $2 ${res.to === 'Retired' ? ', retired_at = now()' : ''} WHERE server_id = $1`, [s.server_id, res.to]);
-  if (res.to === 'Retired' || res.to === 'Suspended') await db.query(`DELETE FROM tool WHERE kind = 'mcp' AND name LIKE $1`, [`${s.slug}.%`]);
+  if (res.to === 'Retired' || res.to === 'Suspended') await db.query(`DELETE FROM tool WHERE kind = 'mcp' AND left(name, length($1)) = $1`, [`${s.slug}.`]);
   else await syncToolCatalogue(db, tenantId, s);
   await recordTransition(db, tenantId, s.server_id, s.status, res.to, event, opts.actor, opts.reason);
   await audit(db, tenantId, opts.actor, { action: `mcp_server.transition.${event}`, subjectType: 'mcp_server', subjectId: s.server_id, payload: { from: s.status, to: res.to, reason: opts.reason } });
@@ -278,8 +289,11 @@ export async function recordToolsSeen(db: Db, tenantId: string, slug: string, to
         description = CASE WHEN $3 THEN description ELSE coalesce($4, description) END, input_schema = CASE WHEN $3 THEN input_schema ELSE coalesce($5, input_schema) END,
         annotations = CASE WHEN $3 THEN annotations ELSE coalesce($6, annotations) END,
         status = CASE WHEN $7 THEN 'Pending' ELSE status END,
-        change_note = CASE WHEN $8 THEN 'Definition changed since approval. Approved description: ' || left(description, 1500) ELSE change_note END
+        change_note = CASE WHEN $8 AND change_note IS NULL THEN 'Definition changed since approval. Approved description: ' || left(description, 1500) ELSE change_note END
       WHERE tool_id = $1`, [cur.tool_id, t.sha256, cur.status === 'Approved' && !drift, t.description ?? null, t.input_schema ?? null, t.annotations ?? null, toPending, drift]);
+    if (toPending) {
+      await db.query(`DELETE FROM tool WHERE kind = 'mcp' AND name = $1`, [`${s.slug}.${t.name}`]);
+    }
     if (drift && cur.observed_sha256 !== t.sha256) {
       changed++;
       await raiseFinding(db, tenantId, {
@@ -321,7 +335,8 @@ export async function recordSightings(db: Db, tenantId: string, items: Sighting[
     const source = it.source ?? 'gateway';
     const r = await one(db, `INSERT INTO mcp_sighting (tenant_id, server_key, endpoint, source, agent_ids, tools, calls)
       VALUES ($1,$2,$3,$4,$5::uuid[],$6::text[],$7)
-      ON CONFLICT (tenant_id, server_key, source) DO UPDATE SET last_seen_at = now(), calls = mcp_sighting.calls + EXCLUDED.calls,
+      ON CONFLICT (tenant_id, server_key, source) DO UPDATE SET last_seen_at = now(),
+        calls = CASE WHEN EXCLUDED.source = 'telemetry' THEN GREATEST(mcp_sighting.calls, EXCLUDED.calls) ELSE mcp_sighting.calls + EXCLUDED.calls END,
         endpoint = coalesce(EXCLUDED.endpoint, mcp_sighting.endpoint),
         agent_ids = (SELECT coalesce(array_agg(DISTINCT x), '{}') FROM unnest(mcp_sighting.agent_ids || EXCLUDED.agent_ids) x),
         tools = (SELECT coalesce(array_agg(DISTINCT x), '{}') FROM unnest(mcp_sighting.tools || EXCLUDED.tools) x),

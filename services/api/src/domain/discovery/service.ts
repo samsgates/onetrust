@@ -40,8 +40,12 @@ export async function findMatch(db: Db, d: DiscoveredAgent): Promise<MatchResult
 
 async function link(db: Db, tenantId: string, agentId: string, d: DiscoveredAgent, method: string, confidence: number, connectorId: string | null) {
   await db.query(`INSERT INTO platform_link (tenant_id, agent_id, platform, platform_agent_id, identity_id, endpoint_fingerprint, match_method, match_confidence, connector_id)
-    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (tenant_id, platform, platform_agent_id) DO UPDATE SET identity_id = coalesce(EXCLUDED.identity_id, platform_link.identity_id),
-    endpoint_fingerprint = coalesce(EXCLUDED.endpoint_fingerprint, platform_link.endpoint_fingerprint)`,
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (tenant_id, platform, platform_agent_id) DO UPDATE SET
+      agent_id = EXCLUDED.agent_id,
+      match_method = EXCLUDED.match_method,
+      match_confidence = EXCLUDED.match_confidence,
+      identity_id = coalesce(EXCLUDED.identity_id, platform_link.identity_id),
+      endpoint_fingerprint = coalesce(EXCLUDED.endpoint_fingerprint, platform_link.endpoint_fingerprint)`,
     [tenantId, agentId, d.platform, d.platform_agent_id, d.identity_id ?? null, d.endpoint ?? null, method, confidence, connectorId]);
 }
 
@@ -80,11 +84,12 @@ export async function matchDiscovered(db: Db, tenantId: string, runId: string | 
     if (m.agent_id && (m.method === 'platform_id')) { status = 'unchanged'; stats.unchanged++; }
     else if (m.agent_id && m.confidence >= AUTO_LINK_THRESHOLD) { await link(db, tenantId, m.agent_id, d, m.method!, m.confidence, connector.connector_id); status = 'auto_linked'; stats.linked++; }
     else if (m.agent_id) {
-      const pending = await one(db, `SELECT 1 FROM discovery_match WHERE platform = $1 AND platform_agent_id = $2 AND status = 'review'`, [d.platform, d.platform_agent_id]);
-      status = 'review'; if (!pending) stats.review++; else continue;
+      const prior = await one(db, `SELECT status FROM discovery_match WHERE platform = $1 AND platform_agent_id = $2 AND status IN ('review','rejected') LIMIT 1`, [d.platform, d.platform_agent_id]);
+      if (prior) continue;
+      status = 'review'; stats.review++;
     } else {
-      const pending = await one(db, `SELECT 1 FROM discovery_match WHERE platform = $1 AND platform_agent_id = $2 AND status = 'review'`, [d.platform, d.platform_agent_id]);
-      if (pending) continue;
+      const prior = await one(db, `SELECT status FROM discovery_match WHERE platform = $1 AND platform_agent_id = $2 AND status IN ('review','rejected') LIMIT 1`, [d.platform, d.platform_agent_id]);
+      if (prior) continue;
       const a = await createDiscovered(db, tenantId, d, connector.connector_id);
       m.agent_id = a.agent_id; status = 'new'; stats.created++;
     }
@@ -93,10 +98,13 @@ export async function matchDiscovered(db: Db, tenantId: string, runId: string | 
       m.agent_id, m.method, m.confidence || null, status]);
   }
   if (!runId) await db.query(`UPDATE discovery_run SET status = 'succeeded', finished_at = now(), stats = $2 WHERE run_id = $1`, [run, stats]);
-  // Orphan detection: agents linked to this connector no longer reported (platform deleted them).
+  // Orphan detection: mark agents no longer reported as orphaned, and clear orphaned_at for seen agents.
   if (agents.length) {
+    const seenArr = [...seen];
+    await db.query(`UPDATE agent a SET orphaned_at = NULL FROM platform_link pl
+      WHERE pl.agent_id = a.agent_id AND pl.connector_id = $1 AND (pl.platform || ':' || pl.platform_agent_id = ANY($2::text[])) AND a.orphaned_at IS NOT NULL`, [connector.connector_id, seenArr]);
     await db.query(`UPDATE agent a SET orphaned_at = coalesce(a.orphaned_at, now()) FROM platform_link pl
-      WHERE pl.agent_id = a.agent_id AND pl.connector_id = $1 AND NOT (pl.platform || ':' || pl.platform_agent_id = ANY($2::text[])) AND a.lifecycle_state <> 'Retired'`, [connector.connector_id, [...seen]]);
+      WHERE pl.agent_id = a.agent_id AND pl.connector_id = $1 AND NOT (pl.platform || ':' || pl.platform_agent_id = ANY($2::text[])) AND a.lifecycle_state <> 'Retired'`, [connector.connector_id, seenArr]);
   }
   return { run_id: run, ...stats };
 }
@@ -106,10 +114,15 @@ export async function resolveMatch(db: Db, tenantId: string, matchId: string, de
   if (!m) return null;
   const d: DiscoveredAgent = { platform: m.platform, platform_agent_id: m.platform_agent_id, name: m.payload.name, description: m.payload.description, creator: m.payload.creator, identity_id: m.payload.identity_id };
   let agentId = targetAgentId ?? m.candidate_agent_id;
-  if (decision === 'accept') await link(db, tenantId, agentId, d, 'manual', 1, m.connector_id);
+  if (decision === 'accept') {
+    if (!agentId) return null;
+    const exists = await one(db, `SELECT agent_id FROM agent WHERE agent_id = $1`, [agentId]);
+    if (!exists) return null;
+    await link(db, tenantId, agentId, d, 'manual', 1, m.connector_id);
+  }
   if (decision === 'new') agentId = (await createDiscovered(db, tenantId, d, m.connector_id)).agent_id;
   await db.query(`UPDATE discovery_match SET status = $2, resolved_by = $3, resolved_at = now(), candidate_agent_id = $4 WHERE match_id = $1`,
-    [matchId, decision === 'accept' ? 'linked' : decision === 'new' ? 'accepted' : 'rejected', actorId, agentId]);
+    [matchId, decision === 'accept' ? 'linked' : decision === 'new' ? 'accepted' : 'rejected', actorId, decision === 'reject' ? null : agentId]);
   return { match_id: matchId, status: decision, agent_id: decision === 'reject' ? null : agentId };
 }
 

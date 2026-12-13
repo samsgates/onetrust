@@ -78,8 +78,8 @@ CREATE TABLE IF NOT EXISTS telemetry.spans
     output_tokens   UInt64,
     cost            Float64,
     attributes      Map(String, String),
-    content_in      String,                            -- only when content capture is enabled for the agent
-    content_out     String,
+    content_in      String TTL content_expires,        -- only when content capture is enabled for the agent
+    content_out     String TTL content_expires,
     content_expires DateTime('UTC') DEFAULT toDateTime(0)
 )
 ENGINE = MergeTree
@@ -129,21 +129,22 @@ CREATE TABLE IF NOT EXISTS telemetry.agent_hourly
     tenant_id     UUID,
     agent_id      UUID,
     hour          DateTime('UTC'),
-    runs          UInt64,
-    errors        UInt64,
-    tokens_in     UInt64,
-    tokens_out    UInt64,
-    cost          Float64,
-    duration_sum  UInt64,
-    outcomes      UInt64,
-    hitl_runs     UInt64,
-    quality_sum   Float64,
-    quality_n     UInt64,
+    runs          SimpleAggregateFunction(sum, UInt64),
+    errors        SimpleAggregateFunction(sum, UInt64),
+    tokens_in     SimpleAggregateFunction(sum, UInt64),
+    tokens_out    SimpleAggregateFunction(sum, UInt64),
+    cost          SimpleAggregateFunction(sum, Float64),
+    duration_sum  SimpleAggregateFunction(sum, UInt64),
+    outcomes      SimpleAggregateFunction(sum, UInt64),
+    hitl_runs     SimpleAggregateFunction(sum, UInt64),
+    quality_sum   SimpleAggregateFunction(sum, Float64),
+    quality_n     SimpleAggregateFunction(sum, UInt64),
     duration_q    AggregateFunction(quantiles(0.5, 0.95, 0.99), UInt32)
 )
 ENGINE = AggregatingMergeTree
 PARTITION BY toYYYYMM(hour)
-ORDER BY (tenant_id, agent_id, hour);
+ORDER BY (tenant_id, agent_id, hour)
+TTL hour + INTERVAL 400 DAY;
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS telemetry.agent_hourly_mv TO telemetry.agent_hourly AS
 SELECT tenant_id, agent_id, toStartOfHour(start_ts) AS hour,

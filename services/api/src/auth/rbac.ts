@@ -102,13 +102,13 @@ export const hasRole = (p: Principal, ...roles: Role[]) => p.roles.some((g) => r
  * A grant without bu_ids gives tenant-wide scope; otherwise scopes are unioned.
  */
 export function buScope(p: Principal, perm: Permission): string[] | null {
-  let scope: Set<string> | null = new Set();
+  const scope = new Set<string>();
   for (const g of p.roles) {
     if (!(ROLE_PERMISSIONS[g.role] ?? []).includes(perm)) continue;
-    if (!g.bu_ids || g.bu_ids.length === 0) return null;
+    if (g.bu_ids == null) return null;
     for (const b of g.bu_ids) scope.add(b);
   }
-  return scope ? [...scope] : null;
+  return [...scope];
 }
 
 export function assertBuAccess(p: Principal, perm: Permission, buId: string | null | undefined): void {

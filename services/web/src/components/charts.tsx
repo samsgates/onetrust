@@ -1,5 +1,6 @@
 // Small SVG charts drawn with the design tokens, so they follow light and dark themes.
 import { useId, useState } from 'react';
+import { Link } from 'react-router-dom';
 
 export interface Series { name: string; values: (number | null)[]; color?: string; dashed?: boolean; area?: boolean }
 
@@ -25,7 +26,7 @@ export function LineChart({ labels, series, height = 220, format = (v: number) =
   return (
     <div>
       <svg viewBox={`0 0 ${W} ${H}`} width="100%" height={H} role="img" aria-label={ariaLabel} onMouseLeave={() => setHover(null)}
-        onMouseMove={(e) => { const r = (e.currentTarget as SVGSVGElement).getBoundingClientRect(); const px = ((e.clientX - r.left) / r.width) * W; setHover(Math.max(0, Math.min(n - 1, Math.round(((px - padL) / (W - padL - padR)) * (n - 1))))); }}>
+        onMouseMove={(e) => { const r = (e.currentTarget as SVGSVGElement).getBoundingClientRect(); if (!r.width) return; const px = ((e.clientX - r.left) / r.width) * W; setHover(Math.max(0, Math.min(n - 1, Math.round(((px - padL) / (W - padL - padR)) * (n - 1))))); }}>
         {ticks.map((t, i) => <g key={i}><line x1={padL} x2={W - padR} y1={y(t)} y2={y(t)} stroke="var(--bd)" /><text x={padL - 8} y={y(t) + 4} fontSize="11" textAnchor="end" fill="var(--t2)">{format(t)}</text></g>)}
         {labels.map((l, i) => (i % step === 0 ? <text key={i} x={x(i)} y={H - 8} fontSize="11" textAnchor="middle" fill="var(--t2)">{l}</text> : null))}
         {series.map((s, si) => {
@@ -62,7 +63,7 @@ export function BarList({ items, format, max }: { items: { label: string; value:
     <div className="stack" style={{ gap: 12 }}>
       {items.map((i) => (
         <div key={i.label} className="stack" style={{ gap: 6 }}>
-          <div className="row between"><span>{i.href ? <a href={i.href}>{i.label}</a> : i.label}</span><strong className={`num ${i.value < 0 ? 'neg' : ''}`}>{format(i.value)}</strong></div>
+          <div className="row between"><span>{i.href ? <Link to={i.href}>{i.label}</Link> : i.label}</span><strong className={`num ${i.value < 0 ? 'neg' : ''}`}>{format(i.value)}</strong></div>
           <div className={`bar${i.value < 0 ? ' neg' : i.tone ? ' ' + i.tone : ''}`}><span style={{ width: `${(Math.abs(i.value) / m) * 100}%` }} /></div>
         </div>
       ))}
@@ -94,24 +95,35 @@ export function StackedBar({ parts, format }: { parts: { label: string; value: n
 }
 
 export function Quadrant({ points, onPick }: { points: { id: string; label: string; x: number; y: number; quadrant: string }[]; onPick?: (id: string) => void }) {
-  const W = 800, H = 360, pad = 40;
+  const [active, setActive] = useState<{ id: string; label: string; x: number; y: number; quadrant: string } | null>(null);
+  const W = 800, H = 360, pad = 44;
   const xs = points.map((p) => p.x), ys = points.map((p) => p.y);
   const xMax = Math.max(1, ...xs), yMin = Math.min(0, ...ys), yMax = Math.max(1, ...ys);
   const X = (v: number) => pad + (v / xMax) * (W - pad * 2);
   const Y = (v: number) => H - pad - ((v - yMin) / (yMax - yMin || 1)) * (H - pad * 2);
   const colors: Record<string, string> = { Scale: 'var(--pos)', 'Govern closely': 'var(--info)', 'Fix or retire': 'var(--warn)', 'Retire candidates': 'var(--neg)' };
   return (
-    <svg viewBox={`0 0 ${W} ${H}`} width="100%" role="img" aria-label="Value against risk">
-      <line x1={pad} x2={W - pad} y1={Y(0)} y2={Y(0)} stroke="var(--bd)" />
-      <line x1={W / 2} x2={W / 2} y1={pad} y2={H - pad} stroke="var(--bd)" strokeDasharray="4 4" />
-      <text x={pad} y={H - 10} fontSize="11" fill="var(--t2)">Lower risk</text>
-      <text x={W - pad} y={H - 10} fontSize="11" fill="var(--t2)" textAnchor="end">Higher risk</text>
-      <text x={pad} y={pad - 14} fontSize="11" fill="var(--t2)">Net value a month</text>
-      {points.map((p) => (
-        <g key={p.id} style={{ cursor: onPick ? 'pointer' : 'default' }} onClick={() => onPick?.(p.id)}>
-          <circle cx={X(p.x)} cy={Y(p.y)} r={6} fill={colors[p.quadrant] ?? 'var(--tx)'} opacity={0.85}><title>{`${p.label}: ${p.quadrant}`}</title></circle>
-        </g>
-      ))}
-    </svg>
+    <div className="stack" style={{ gap: 8 }}>
+      <svg viewBox={`0 0 ${W} ${H}`} width="100%" role="img" aria-label="Value against risk">
+        <line x1={pad} x2={W - pad} y1={Y(0)} y2={Y(0)} stroke="var(--bd)" />
+        <line x1={W / 2} x2={W / 2} y1={pad} y2={H - pad} stroke="var(--bd)" strokeDasharray="4 4" />
+        <text x={pad + 8} y={pad + 14} fontSize="11" fontWeight="600" fill="var(--pos)" opacity="0.8">Scale</text>
+        <text x={W - pad - 8} y={pad + 14} fontSize="11" fontWeight="600" fill="var(--info)" textAnchor="end" opacity="0.8">Govern closely</text>
+        <text x={pad + 8} y={H - pad - 8} fontSize="11" fontWeight="600" fill="var(--warn)" opacity="0.8">Fix or retire</text>
+        <text x={W - pad - 8} y={H - pad - 8} fontSize="11" fontWeight="600" fill="var(--neg)" textAnchor="end" opacity="0.8">Retire candidates</text>
+        <text x={pad} y={H - 12} fontSize="11" fill="var(--t2)">Lower risk</text>
+        <text x={W - pad} y={H - 12} fontSize="11" fill="var(--t2)" textAnchor="end">Higher risk</text>
+        <text x={pad} y={pad - 16} fontSize="11" fill="var(--t2)">Net value a month</text>
+        {points.map((p) => (
+          <g key={p.id} style={{ cursor: onPick ? 'pointer' : 'default' }} onClick={() => onPick?.(p.id)} onMouseEnter={() => setActive(p)} onMouseLeave={() => setActive(null)}>
+            <circle cx={X(p.x)} cy={Y(p.y)} r={active?.id === p.id ? 8 : 6} fill={colors[p.quadrant] ?? 'var(--tx)'} opacity={0.88}><title>{`${p.label}: ${p.quadrant}`}</title></circle>
+          </g>
+        ))}
+      </svg>
+      <div className="row between small muted" style={{ minHeight: 20 }}>
+        <span>{active ? <><strong>{active.label}</strong> · {active.quadrant} · Net {Math.round(active.y).toLocaleString()}</> : 'Hover a dot to inspect, click to open agent.'}</span>
+        <span>{points.length} agents plotted</span>
+      </div>
+    </div>
   );
 }

@@ -25,9 +25,10 @@ public final class Delegation {
     public final List<String> chain;
 
     public Delegation(String parentAgent, String rootAgent, int depth, List<String> chain) {
-        this.parentAgent = parentAgent;
-        this.rootAgent = rootAgent;
-        this.depth = depth;
+        if (parentAgent == null || parentAgent.isBlank()) throw new IllegalArgumentException("parentAgent is required");
+        this.parentAgent = parentAgent.trim();
+        this.rootAgent = rootAgent == null || rootAgent.isBlank() ? null : rootAgent.trim();
+        this.depth = depth > 0 && depth < 256 ? depth : 1;
         this.chain = chain == null ? List.of() : List.copyOf(chain);
     }
 
@@ -50,14 +51,16 @@ public final class Delegation {
         if (parent == null || parent.isBlank()) parent = chain.isEmpty() ? "" : chain.get(chain.size() - 1);
         if (parent.isBlank()) return null;
         int depth;
-        try { depth = Integer.parseInt(String.valueOf(get.apply(DEPTH)).trim()); } catch (NumberFormatException e) { depth = 0; }
-        if (depth <= 0) depth = Math.max(chain.size(), 1);
+        String rawDepth = get.apply(DEPTH);
+        try { depth = rawDepth == null ? 0 : Integer.parseInt(rawDepth.trim()); } catch (NumberFormatException e) { depth = 0; }
+        if (depth <= 0 || depth >= 256) depth = Math.max(chain.size(), 1);
         String root = get.apply(ROOT);
-        return new Delegation(parent.trim(), root == null || root.isBlank() ? null : root, depth, chain);
+        return new Delegation(parent.trim(), root == null || root.isBlank() ? null : root.trim(), depth, chain);
     }
 
     /** Reads the delegation headers from a map (case-insensitive names). */
     public static Delegation fromHeaders(Map<String, String> headers) {
-        return fromHeaders(k -> headers.entrySet().stream().filter(e -> e.getKey().equalsIgnoreCase(k)).map(Map.Entry::getValue).findFirst().orElse(null));
+        if (headers == null) return null;
+        return fromHeaders(k -> headers.entrySet().stream().filter(e -> e.getKey() != null && e.getKey().equalsIgnoreCase(k)).map(Map.Entry::getValue).findFirst().orElse(null));
     }
 }

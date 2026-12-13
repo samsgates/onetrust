@@ -7,6 +7,7 @@ import './domain/governance/routes.js';
 import './domain/change/actions.js';
 import './domain/admin/routes.js';
 import './domain/intake/routes.js';
+import './domain/mcp/service.js';
 
 config();
 const ac = new AbortController();

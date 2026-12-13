@@ -37,7 +37,8 @@ export async function finishSso(cfg: SsoConfig): Promise<{ idToken: string; tena
   const p = new URLSearchParams(location.search);
   const code = p.get('code');
   if (!code) return null;
-  const saved = JSON.parse(sessionStorage.getItem('oidc') ?? 'null');
+  let saved: any = null;
+  try { saved = JSON.parse(sessionStorage.getItem('oidc') ?? 'null'); } catch { saved = null; }
   sessionStorage.removeItem('oidc');
   if (!saved || saved.state !== p.get('state')) throw new Error('Sign-in response did not match the request; try again');
   const d = await discovery(cfg.issuer);
@@ -47,7 +48,11 @@ export async function finishSso(cfg: SsoConfig): Promise<{ idToken: string; tena
   });
   const tok = await r.json();
   if (!r.ok || !tok.id_token) throw new Error(tok.error_description ?? 'The identity provider refused the sign-in');
-  const payload = JSON.parse(atob(tok.id_token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')));
+  const parts = String(tok.id_token).split('.');
+  if (parts.length < 2) throw new Error('Invalid identity token received');
+  const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+  const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+  const payload = JSON.parse(atob(padded));
   if (payload.nonce !== saved.nonce) throw new Error('Sign-in response did not match the request; try again');
   return { idToken: tok.id_token, tenant: saved.tenant, next: saved.next };
 }

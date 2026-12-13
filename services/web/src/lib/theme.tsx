@@ -6,9 +6,15 @@ const Ctx = createContext<Theme | null>(null);
 
 const media = () => (typeof window !== 'undefined' && window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null);
 
-export function ThemeProvider({ children, onChange }: { children: ReactNode; onChange?: (p: ThemePref) => void }) {
+export function ThemeProvider({ children, serverPref, onChange }: { children: ReactNode; serverPref?: ThemePref | null; onChange?: (p: ThemePref) => void }) {
   const [pref, setPrefState] = useState<ThemePref>(() => (localStorage.getItem('theme') as ThemePref) || 'system');
   const [systemDark, setSystemDark] = useState<boolean>(() => !!media()?.matches);
+  useEffect(() => {
+    if (serverPref && ['light', 'dark', 'system'].includes(serverPref)) {
+      localStorage.setItem('theme', serverPref);
+      setPrefState(serverPref);
+    }
+  }, [serverPref]);
   useEffect(() => {
     const m = media();
     if (!m) return;

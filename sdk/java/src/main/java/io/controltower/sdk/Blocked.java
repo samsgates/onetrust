@@ -5,7 +5,7 @@ public class Blocked extends RuntimeException {
     private final transient Decision decision;
 
     public Blocked(Decision decision) {
-        super(decision.decision + ": " + (decision.reasons.isEmpty() ? "blocked by policy" : String.join("; ", decision.reasons)));
+        super(decision.decision + ": " + (decision.reasons == null || decision.reasons.isEmpty() ? "blocked by policy" : String.join("; ", decision.reasons)));
         this.decision = decision;
     }
 

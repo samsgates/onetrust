@@ -1,7 +1,9 @@
 import { z } from 'zod';
 import type { Router } from '../../http/app.js';
 import { many, one } from '../../db/pool.js';
-import { buScope } from '../../auth/rbac.js';
+import { buScope, can } from '../../auth/rbac.js';
+import { escapeLike } from '../../lib/csv.js';
+import { canDecideStep } from '../../services/approvals.js';
 import { scopeClause, valueStatus } from '../registry/routes.js';
 import { isoDate, monthRange, daysInMonth } from '../../lib/time.js';
 
@@ -57,44 +59,77 @@ export function dashboardRoutes(r: Router) {
 
   // Inbox (S16): notifications addressed to me or my roles, plus pending approvals I can decide.
   r.route('GET', '/v1/inbox', 'notifications:read', async (ctx) => {
-    const q = ctx.query(z.object({ kind: z.string().optional(), unread: z.coerce.boolean().optional(), limit: z.coerce.number().int().min(1).max(200).default(50) }));
+    const q = ctx.query(z.object({ kind: z.string().optional(), unread: z.enum(['true', 'false', '1', '0']).optional(), limit: z.coerce.number().int().min(1).max(200).default(50) }));
     const roles = ctx.p.roles.map((r) => r.role);
     const params: unknown[] = [ctx.p.id, roles];
-    const where = [`(n.user_id::text = $1 OR (n.user_id IS NULL AND n.role = ANY($2::text[])) OR (n.user_id IS NULL AND n.role IS NULL))`];
+    const vis = `(n.user_id::text = $1 OR (n.user_id IS NULL AND n.role = ANY($2::text[])) OR (n.user_id IS NULL AND n.role IS NULL))`;
+    const where = [vis];
     if (q.kind) where.push(`n.kind = ANY($${params.push(q.kind.split(','))}::text[])`);
-    if (q.unread) where.push('n.read_at IS NULL');
+    if (q.unread === 'true' || q.unread === '1') where.push('n.read_at IS NULL');
+    else if (q.unread === 'false' || q.unread === '0') where.push('n.read_at IS NOT NULL');
     return ctx.tx(async (db) => {
       const items = await many(db, `SELECT n.* FROM notification n WHERE ${where.join(' AND ')} ORDER BY n.created_at DESC LIMIT ${q.limit}`, params);
-      const counts = await many(db, `SELECT kind, count(*) FILTER (WHERE read_at IS NULL)::int AS unread FROM notification n WHERE ${where[0]} GROUP BY kind`, [ctx.p.id, roles]);
-      const approvals = await many(db, `SELECT r.request_id, r.title, r.subject_type, r.subject_id, r.agent_id, r.context, r.created_at, r.due_at, s.step_id, s.due_at AS step_due_at
-        FROM approval_request r JOIN approval_step s ON s.request_id = r.request_id AND s.decision = 'pending'
-        WHERE r.status = 'pending' AND (s.delegated_to::text = $1 OR (s.delegated_to IS NULL AND (s.approver_user_id::text = $1 OR s.approver_role = ANY($2::text[]) OR 'tenant_admin' = ANY($2::text[]))))
+      const counts = await many(db, `SELECT kind, count(*) FILTER (WHERE read_at IS NULL)::int AS unread FROM notification n WHERE ${vis} GROUP BY kind`, [ctx.p.id, roles]);
+      const rawApprovals = await many(db, `SELECT r.request_id, r.title, r.subject_type, r.subject_id, r.agent_id, r.context, r.created_at, r.due_at, r.requested_by,
+          s.step_id, s.due_at AS step_due_at, s.approver_role, s.approver_user_id, s.delegated_to,
+          coalesce(a.bu_id, i.bu_id, m.bu_id) AS subject_bu_id
+        FROM approval_request r
+        JOIN approval_step s ON s.request_id = r.request_id AND s.decision = 'pending'
+        LEFT JOIN agent a ON a.agent_id = r.agent_id
+        LEFT JOIN intake_item i ON r.subject_type = 'intake' AND i.item_id::text = r.subject_id
+        LEFT JOIN mcp_server m ON r.subject_type = 'mcp_server' AND m.server_id::text = r.subject_id
+        WHERE r.status = 'pending'
+          AND (r.requested_by IS NULL OR r.requested_by::text <> $1)
+          AND (s.delegated_to::text = $1 OR (s.delegated_to IS NULL AND (s.approver_user_id::text = $1 OR s.approver_role = ANY($2::text[]) OR 'tenant_admin' = ANY($2::text[]))))
           AND s.step_order = (SELECT min(step_order) FROM approval_step x WHERE x.request_id = r.request_id AND x.decision = 'pending')
-        ORDER BY coalesce(s.due_at, r.due_at) NULLS LAST LIMIT 100`, [ctx.p.id, roles]);
+        ORDER BY coalesce(s.due_at, r.due_at) NULLS LAST LIMIT 200`, [ctx.p.id, roles]);
+      const approvals = rawApprovals
+        .filter((row) => canDecideStep(ctx.p, row, row.subject_bu_id ?? null))
+        .slice(0, 100)
+        .map(({ approver_role: _r, approver_user_id: _u, delegated_to: _d, requested_by: _rb, subject_bu_id: _bu, ...rest }) => rest);
       return { items, counts, approvals };
     });
   });
   r.route('POST', '/v1/inbox/read', 'notifications:read', async (ctx) => {
     const b = ctx.body(z.object({ ids: z.array(z.string().uuid()).max(500).optional(), all: z.boolean().default(false) }));
+    const roles = ctx.p.roles.map((x) => x.role);
+    const vis = `(user_id::text = $1 OR (user_id IS NULL AND role = ANY($2::text[])) OR (user_id IS NULL AND role IS NULL))`;
     return ctx.tx(async (db) => {
       const r = b.all
-        ? await db.query(`UPDATE notification SET read_at = now() WHERE read_at IS NULL AND (user_id::text = $1 OR (user_id IS NULL AND role = ANY($2::text[])))`, [ctx.p.id, ctx.p.roles.map((x) => x.role)])
-        : await db.query(`UPDATE notification SET read_at = now() WHERE notification_id = ANY($1::uuid[]) AND read_at IS NULL`, [b.ids ?? []]);
+        ? await db.query(`UPDATE notification SET read_at = now() WHERE read_at IS NULL AND ${vis}`, [ctx.p.id, roles])
+        : await db.query(`UPDATE notification SET read_at = now() WHERE notification_id = ANY($3::uuid[]) AND read_at IS NULL AND ${vis}`, [ctx.p.id, roles, b.ids ?? []]);
       return { updated: r.rowCount };
     });
   });
 
-  // Global search (Ctrl K): agents, policies, intake items, connectors.
+  // Global search (Ctrl K): agents, policies, intake items, MCP servers, connectors.
   r.route('GET', '/v1/search', 'agents:read', async (ctx) => {
     const q = ctx.query(z.object({ q: z.string().min(1).max(200) }));
-    const params: unknown[] = [q.q];
-    const scope = scopeClause(buScope(ctx.p, 'agents:read'), params);
+    const like = `%${escapeLike(q.q)}%`;
+    const agentParams: unknown[] = [like, q.q];
+    const agentScope = scopeClause(buScope(ctx.p, 'agents:read'), agentParams);
+    const intakeParams: unknown[] = [like];
+    const intakeScope = scopeClause(buScope(ctx.p, 'intake:read'), intakeParams, 'i.bu_id');
+    const mcpParams: unknown[] = [like];
+    const mcpScope = scopeClause(buScope(ctx.p, 'mcp:read'), mcpParams, 's.bu_id');
     return ctx.tx(async (db) => ({
-      agents: await many(db, `SELECT a.agent_id AS id, a.name, a.platform, a.lifecycle_state FROM agent a WHERE (a.name ILIKE '%' || $1 || '%' OR a.slug ILIKE '%' || $1 || '%' OR a.search @@ websearch_to_tsquery('english', $1)) AND ${scope}
-        ORDER BY similarity(a.name, $1) DESC LIMIT 8`, params),
-      policies: await many(db, `SELECT policy_id AS id, key, name FROM policy WHERE key ILIKE '%' || $1 || '%' OR name ILIKE '%' || $1 || '%' LIMIT 5`, [q.q]),
-      intake: await many(db, `SELECT item_id AS id, 'INT-' || ref_no AS ref, title, stage FROM intake_item WHERE title ILIKE '%' || $1 || '%' OR ('INT-' || ref_no) ILIKE '%' || $1 || '%' LIMIT 5`, [q.q]),
-      connectors: await many(db, `SELECT connector_id AS id, name, kind FROM connector WHERE name ILIKE '%' || $1 || '%' LIMIT 5`, [q.q])
+      agents: await many(db, `SELECT a.agent_id AS id, a.name, a.platform, a.lifecycle_state FROM agent a
+        WHERE (a.name ILIKE $1 ESCAPE '\\' OR a.slug ILIKE $1 ESCAPE '\\' OR a.search @@ websearch_to_tsquery('english', $2)) AND ${agentScope}
+        ORDER BY similarity(a.name, $2) DESC LIMIT 8`, agentParams),
+      policies: can(ctx.p, 'policies:read')
+        ? await many(db, `SELECT policy_id AS id, key, name FROM policy WHERE key ILIKE $1 ESCAPE '\\' OR name ILIKE $1 ESCAPE '\\' LIMIT 5`, [like])
+        : [],
+      intake: can(ctx.p, 'intake:read')
+        ? await many(db, `SELECT i.item_id AS id, 'INT-' || i.ref_no AS ref, i.title, i.stage FROM intake_item i
+            WHERE (i.title ILIKE $1 ESCAPE '\\' OR ('INT-' || i.ref_no) ILIKE $1 ESCAPE '\\') AND ${intakeScope} LIMIT 5`, intakeParams)
+        : [],
+      mcp_servers: can(ctx.p, 'mcp:read')
+        ? await many(db, `SELECT s.server_id AS id, s.slug, s.name, s.status FROM mcp_server s
+            WHERE (s.name ILIKE $1 ESCAPE '\\' OR s.slug ILIKE $1 ESCAPE '\\') AND ${mcpScope} LIMIT 5`, mcpParams)
+        : [],
+      connectors: can(ctx.p, 'connectors:read')
+        ? await many(db, `SELECT connector_id AS id, name, kind FROM connector WHERE name ILIKE $1 ESCAPE '\\' LIMIT 5`, [like])
+        : []
     }));
   });
 }

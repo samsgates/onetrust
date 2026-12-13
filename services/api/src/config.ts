@@ -17,7 +17,7 @@ const schema = z.object({
   CONSOLE_ORIGIN: z.string().default('http://localhost:5173'),
 
   DATABASE_URL: z.string().min(1),
-  DATABASE_POOL_MAX: z.coerce.number().int().default(20),
+  DATABASE_POOL_MAX: z.coerce.number().int().positive().max(200).default(20),
   DATABASE_SSL: bool,
   REDIS_URL: z.string().optional(),
 
@@ -28,19 +28,23 @@ const schema = z.object({
 
   // Auth
   AUTH_TOKEN_SECRET: z.string().min(32, 'AUTH_TOKEN_SECRET must be at least 32 characters'),
-  AUTH_ACCESS_TTL_SECONDS: z.coerce.number().int().default(900),
-  AUTH_REFRESH_TTL_SECONDS: z.coerce.number().int().default(60 * 60 * 12),
+  AUTH_ACCESS_TTL_SECONDS: z.coerce.number().int().positive().default(900),
+  AUTH_REFRESH_TTL_SECONDS: z.coerce.number().int().positive().default(60 * 60 * 12),
   LOCAL_AUTH_ENABLED: bool,
   OIDC_ISSUER: z.string().optional(),
   OIDC_AUDIENCE: z.string().optional(),
   OIDC_CLIENT_ID: z.string().optional(),
   OIDC_JWKS_URI: z.string().optional(),
-  OIDC_DEFAULT_ROLE: z.string().default('viewer'),
+  OIDC_DEFAULT_ROLE: z.enum([
+    'tenant_admin', 'governance_lead', 'security_analyst', 'business_owner',
+    'agent_owner', 'finops_analyst', 'platform_engineer', 'auditor', 'viewer'
+  ]).default('viewer'),
   DEFAULT_TENANT_SLUG: z.string().optional(),
   COOKIE_SECURE: z.string().optional(),
 
   // Keys (base64 or PEM). Never committed; supplied through the secret store.
-  DATA_ENCRYPTION_KEY: z.string().min(32, 'DATA_ENCRYPTION_KEY must be a base64 32-byte key'),
+  DATA_ENCRYPTION_KEY: z.string().min(32, 'DATA_ENCRYPTION_KEY must be a base64 32-byte key')
+    .refine((v) => Buffer.from(v, 'base64').length === 32, 'DATA_ENCRYPTION_KEY must decode to 32 bytes'),
   SIGNING_PRIVATE_KEY_PEM: z.string().optional(),
   SIGNING_KEY_ID: z.string().default('platform-ed25519-1'),
   INTERNAL_SERVICE_TOKEN: z.string().min(32, 'INTERNAL_SERVICE_TOKEN must be at least 32 characters'),
@@ -68,8 +72,8 @@ const schema = z.object({
   VAULT_ADDR: z.string().optional(),
   VAULT_TOKEN: z.string().optional(),
 
-  RATE_LIMIT_PER_MINUTE: z.coerce.number().int().default(1000),
-  WORKER_CONCURRENCY: z.coerce.number().int().default(4),
+  RATE_LIMIT_PER_MINUTE: z.coerce.number().int().positive().default(1000),
+  WORKER_CONCURRENCY: z.coerce.number().int().positive().max(64).default(4),
   WORKER_ID: z.string().default(`worker-${process.pid}`),
   OTEL_EXPORTER_OTLP_ENDPOINT: z.string().optional()
 });
@@ -97,6 +101,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     throw new Error(`Invalid configuration: ${issues}`);
   }
   const cfg = parsed.data;
+  if (cfg.OIDC_ISSUER && !cfg.OIDC_AUDIENCE && !cfg.OIDC_CLIENT_ID) {
+    throw new Error('Invalid configuration: set OIDC_AUDIENCE or OIDC_CLIENT_ID when OIDC_ISSUER is set');
+  }
   if (cfg.NODE_ENV === 'production') {
     if (!cfg.OIDC_ISSUER && !cfg.LOCAL_AUTH_ENABLED) {
       throw new Error('Invalid configuration: set OIDC_ISSUER or LOCAL_AUTH_ENABLED=true (break-glass only)');

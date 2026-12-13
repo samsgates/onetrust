@@ -1,11 +1,12 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { LineChart } from '../components/charts';
 import { Page } from '../components/Layout';
 import { TraceView } from '../components/TraceView';
-import { Bar, Card, Confirm, Empty, ErrorBox, Field, Loading, Modal, Pill, StatusPill, Tabs } from '../components/ui';
+import { Bar, Card, Combobox, Confirm, CopyButton, Empty, ErrorBox, Field, Loading, Modal, MultiSelect, Pill, StatusPill, Tabs, type SelectOption } from '../components/ui';
 import { del, get, patch, post, qs } from '../lib/api';
 import { categoryLabel, compact, currentPeriod, date, dateTime, money, monthLabel, ms, num, pct, platformLabel, signedMoney, time } from '../lib/format';
+import { CATEGORY_OPTIONS, DATA_CLASS_OPTIONS, PLATFORM_OPTIONS, PRESET_MODEL_OPTIONS, TIMEZONE_OPTIONS, mergeOptions } from '../lib/options';
 import { useSession } from '../lib/session';
 import { useToast } from '../lib/toast';
 import { useApi } from '../lib/useApi';
@@ -25,12 +26,14 @@ const NEXT_STATES: Record<string, string[]> = {
 export default function AgentDetail() {
   const { id } = useParams();
   const [params, setParams] = useSearchParams();
-  const tab = (params.get('tab') as TabKey) || 'overview';
+  const rawTab = params.get('tab');
+  const tab: TabKey = TABS.some((t) => t.key === rawTab) ? (rawTab as TabKey) : 'overview';
   const a = useApi<any>(`/v1/agents/${id}`);
   const { can } = useSession();
   const toast = useToast();
   const [kill, setKill] = useState(false);
   const [transition, setTransition] = useState(false);
+  const [editing, setEditing] = useState(false);
   const ag = a.data;
   if (a.error) return <Page title="Agent"><ErrorBox error={a.error} onRetry={a.reload} /></Page>;
   if (!ag) return <Page title="Agent"><Loading rows={8} /></Page>;
@@ -38,6 +41,7 @@ export default function AgentDetail() {
   return (
     <Page title={ag.name} sub={`${platformLabel(ag.platform)} · v${ag.current_version?.version_no ?? 1} · ${categoryLabel(ag.category)}`}
       actions={<>
+        {can('agents:write') && <button className="btn" onClick={() => setEditing(true)}>Edit profile</button>}
         {ag.contract ? <Link className="btn" to={`/agents/${ag.agent_id}/ledger`}>Open ledger</Link> : can('contracts:write') && <Link className="btn" to={`/contracts/new?agent_id=${ag.agent_id}`}>Create contract</Link>}
         {can('agents:transition') && NEXT_STATES[ag.lifecycle_state] && <button className="btn" onClick={() => setTransition(true)}>Change state</button>}
         {can('killswitch:execute') && ag.lifecycle_state !== 'Paused' && ag.lifecycle_state !== 'Retired' && <button className="btn danger" onClick={() => setKill(true)}>Pause agent</button>}
@@ -71,7 +75,126 @@ export default function AgentDetail() {
           catch (e) { toast((e as Error).message, true); }
         }} />}
       {transition && <TransitionDialog ag={ag} onClose={() => setTransition(false)} onDone={() => { setTransition(false); a.reload(); }} />}
+      {editing && <EditAgentDialog ag={ag} onClose={() => setEditing(false)} onDone={() => { setEditing(false); a.reload(); }} />}
     </Page>
+  );
+}
+
+function EditAgentDialog({ ag, onClose, onDone }: { ag: any; onClose: () => void; onDone: () => void }) {
+  const bus = useApi<any>('/v1/business-units');
+  const people = useApi<any>('/v1/people?limit=200');
+  const modelsApi = useApi<any>('/v1/models');
+  const mcpApi = useApi<any>('/v1/mcp-servers?limit=200');
+  const channelsApi = useApi<any>('/v1/admin/channels');
+  const { can } = useSession();
+  const toast = useToast();
+  const canEditRisk = ['Discovered', 'Intake'].includes(ag.lifecycle_state) || can('risk:override');
+  const [busy, setBusy] = useState(false);
+  const [f, setF] = useState({
+    name: ag.name ?? '',
+    purpose: ag.purpose ?? '',
+    platform: ag.platform ?? 'custom',
+    category: ag.category ?? 'TASK',
+    bu_id: ag.bu_id ?? '',
+    owner_id: ag.owner_id ?? '',
+    tech_owner_id: ag.tech_owner_id ?? '',
+    user_population: ag.user_population ?? 'employees',
+    risk_tier: String(ag.risk_tier ?? 3),
+    autonomy_level: String(ag.autonomy_level ?? 1),
+    integration_depth: ag.integration_depth ?? 'D1',
+    models: (ag.models ?? []) as string[],
+    fallback_model: ag.fallback_model ?? '',
+    tools: (ag.tools ?? []) as string[],
+    data_classes: (ag.data_classes ?? []) as string[],
+    approval_channel: ag.approval_channel ?? '',
+    timezone: ag.timezone ?? 'UTC',
+    external_actions: !!ag.external_actions,
+    regulated_use: !!ag.regulated_use,
+  });
+
+  const buOptions = useMemo<SelectOption[]>(() => (bus.data?.items ?? []).map((b: any) => ({ value: b.bu_id, label: b.name, hint: b.cost_centre || undefined })), [bus.data]);
+  const personOptions = useMemo<SelectOption[]>(() => (people.data?.items ?? []).map((p: any) => ({ value: p.person_id, label: p.display_name, hint: p.email || undefined })), [people.data]);
+  const modelOptions = useMemo<SelectOption[]>(() => mergeOptions((modelsApi.data?.items ?? []).map((m: any) => ({ value: m.name, label: m.name, hint: m.provider || undefined })), PRESET_MODEL_OPTIONS), [modelsApi.data]);
+  const toolOptions = useMemo<SelectOption[]>(() => mergeOptions(
+    (mcpApi.data?.items ?? []).map((s: any) => ({ value: `${s.slug}.*`, label: `${s.slug}.*`, hint: `MCP · ${s.name}` })),
+    (ag.tools ?? []).map((t: string) => ({ value: t, label: t })),
+  ), [mcpApi.data, ag.tools]);
+  const channelOptions = useMemo<SelectOption[]>(() => (channelsApi.data?.items ?? []).map((c: any) => ({ value: c.name, label: c.name, hint: c.type })), [channelsApi.data]);
+
+  const save = async () => {
+    setBusy(true);
+    try {
+      const payload: Record<string, unknown> = {
+        name: f.name.trim(),
+        purpose: f.purpose.trim(),
+        platform: f.platform,
+        category: f.category,
+        bu_id: f.bu_id || null,
+        owner_id: f.owner_id || null,
+        tech_owner_id: f.tech_owner_id || null,
+        user_population: f.user_population,
+        autonomy_level: Number(f.autonomy_level),
+        integration_depth: f.integration_depth,
+        models: f.models,
+        fallback_model: f.fallback_model || null,
+        tools: f.tools,
+        data_classes: f.data_classes,
+        approval_channel: f.approval_channel || null,
+        timezone: f.timezone || 'UTC',
+        external_actions: f.external_actions,
+        regulated_use: f.regulated_use,
+      };
+      if (canEditRisk && Number(f.risk_tier) !== ag.risk_tier) payload.risk_tier = Number(f.risk_tier);
+      await patch(`/v1/agents/${ag.agent_id}`, payload);
+      toast('Agent profile updated');
+      onDone();
+    } catch (e) { toast((e as Error).message, true); } finally { setBusy(false); }
+  };
+
+  return (
+    <Modal wide title={`Edit profile: ${ag.name}`} onClose={onClose} footer={<><button className="btn" onClick={onClose}>Cancel</button><button className="btn primary" disabled={busy || f.name.trim().length < 2} onClick={save}>{busy ? 'Saving…' : 'Save changes'}</button></>}>
+      <div className="grid g2">
+        <Field label="Name"><input className="input" value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} /></Field>
+        <Field label="Platform"><Combobox value={f.platform} onChange={(v) => setF({ ...f, platform: v || ag.platform })} options={PLATFORM_OPTIONS} allowCustom clearable={false} ariaLabel="Platform" /></Field>
+        <Field label="Category"><Combobox value={f.category} onChange={(v) => setF({ ...f, category: v || ag.category })} options={CATEGORY_OPTIONS} clearable={false} ariaLabel="Category" /></Field>
+        <Field label="Business unit"><Combobox value={f.bu_id} onChange={(v) => setF({ ...f, bu_id: v })} options={buOptions} placeholder="Select business unit…" ariaLabel="Business unit" /></Field>
+        <Field label="Business owner"><Combobox value={f.owner_id} onChange={(v) => setF({ ...f, owner_id: v })} options={personOptions} placeholder="Search people…" ariaLabel="Business owner" /></Field>
+        <Field label="Technical owner"><Combobox value={f.tech_owner_id} onChange={(v) => setF({ ...f, tech_owner_id: v })} options={personOptions} placeholder="Search people…" ariaLabel="Technical owner" /></Field>
+        <Field label="Risk tier" hint={canEditRisk ? undefined : 'Requires risk override permission after intake'}>
+          <select className="input" value={f.risk_tier} disabled={!canEditRisk} onChange={(e) => setF({ ...f, risk_tier: e.target.value })}>
+            <option value="1">Tier 1 · critical</option><option value="2">Tier 2 · high</option><option value="3">Tier 3 · standard</option><option value="4">Tier 4 · low</option>
+          </select>
+        </Field>
+        <Field label="Autonomy">
+          <select className="input" value={f.autonomy_level} onChange={(e) => setF({ ...f, autonomy_level: e.target.value })}>
+            <option value="0">0 · suggests only</option><option value="1">1 · acts with approval</option><option value="2">2 · acts within bounds</option><option value="3">3 · acts freely</option>
+          </select>
+        </Field>
+        <Field label="Who uses it">
+          <select className="input" value={f.user_population} onChange={(e) => setF({ ...f, user_population: e.target.value })}>
+            <option value="employees">Employees</option><option value="customers">Customers</option><option value="public">Public</option><option value="none">No direct users</option>
+          </select>
+        </Field>
+        <Field label="Integration depth">
+          <select className="input" value={f.integration_depth} onChange={(e) => setF({ ...f, integration_depth: e.target.value })}>
+            <option value="D0">D0 · Registry only</option><option value="D1">D1 · Telemetry</option><option value="D2">D2 · Gateway mediated</option><option value="D3">D3 · Policy &amp; approvals</option><option value="D4">D4 · Full closed loop</option>
+          </select>
+        </Field>
+        <Field label="Models"><MultiSelect values={f.models} onChange={(v) => setF({ ...f, models: v })} options={modelOptions} allowCustom placeholder="Select models…" ariaLabel="Models" /></Field>
+        <Field label="Fallback model"><Combobox value={f.fallback_model} onChange={(v) => setF({ ...f, fallback_model: v })} options={modelOptions} allowCustom placeholder="Optional fallback model…" ariaLabel="Fallback model" /></Field>
+        <Field label="Data classes"><MultiSelect values={f.data_classes} onChange={(v) => setF({ ...f, data_classes: v })} options={DATA_CLASS_OPTIONS} allowCustom placeholder="Select data classes…" ariaLabel="Data classes" /></Field>
+        <Field label="Timezone"><Combobox value={f.timezone} onChange={(v) => setF({ ...f, timezone: v || 'UTC' })} options={TIMEZONE_OPTIONS} allowCustom clearable={false} ariaLabel="Timezone" /></Field>
+      </div>
+      <Field label="Tools"><MultiSelect values={f.tools} onChange={(v) => setF({ ...f, tools: v })} options={toolOptions} allowCustom placeholder="Select or type tools…" ariaLabel="Tools" /></Field>
+      <Field label="Approval channel" hint="Default channel for inline approval holds">
+        <Combobox value={f.approval_channel} onChange={(v) => setF({ ...f, approval_channel: v })} options={channelOptions} allowCustom placeholder="Select channel or enter custom…" ariaLabel="Approval channel" />
+      </Field>
+      <div className="row" style={{ gap: 20 }}>
+        <label className="check small"><input type="checkbox" checked={f.external_actions} onChange={(e) => setF({ ...f, external_actions: e.target.checked })} /> Performs external actions</label>
+        <label className="check small"><input type="checkbox" checked={f.regulated_use} onChange={(e) => setF({ ...f, regulated_use: e.target.checked })} /> Regulated use case</label>
+      </div>
+      <Field label="Purpose"><textarea className="input" value={f.purpose} onChange={(e) => setF({ ...f, purpose: e.target.value })} /></Field>
+    </Modal>
   );
 }
 
@@ -200,6 +323,10 @@ function TeamTab({ ag, reload }: { ag: any; reload: () => void }) {
   const orchestrators: any[] = ag.orchestrators ?? [];
   const lim = ag.delegation_effective ?? { max_depth: 3, max_fan_out: 10, allow_unlisted: false };
   const [form, setForm] = useState({ max_depth: String(lim.max_depth), max_fan_out: String(lim.max_fan_out), allow_unlisted: !!lim.allow_unlisted });
+  useEffect(() => {
+    setForm({ max_depth: String(lim.max_depth), max_fan_out: String(lim.max_fan_out), allow_unlisted: !!lim.allow_unlisted });
+  }, [lim.max_depth, lim.max_fan_out, lim.allow_unlisted]);
+  const fanOutPresets = Array.from(new Set([1, 2, 3, 5, 10, 15, 25, 50, 100, 200, Number(form.max_fan_out) || 10])).sort((a, b) => a - b);
   const write = can('agents:write');
   const saveLimits = async () => {
     try {
@@ -235,8 +362,16 @@ function TeamTab({ ag, reload }: { ag: any; reload: () => void }) {
           <Card title="Delegation limits" actions={write && <button className="btn sm primary" onClick={saveLimits}>Save</button>}>
             <p className="muted small">Enforced at the gateway on every delegated call that starts at this agent.</p>
             <div className="grid g2">
-              <Field label="Maximum depth" hint="Hops from this agent to the deepest sub-agent"><input className="input" type="number" min={1} max={10} value={form.max_depth} disabled={!write} onChange={(e) => setForm({ ...form, max_depth: e.target.value })} /></Field>
-              <Field label="Maximum fan-out" hint="Distinct sub-agents one parent may call per trace"><input className="input" type="number" min={1} max={200} value={form.max_fan_out} disabled={!write} onChange={(e) => setForm({ ...form, max_fan_out: e.target.value })} /></Field>
+              <Field label="Maximum depth" hint="Hops from this agent to the deepest sub-agent">
+                <select className="input" value={form.max_depth} disabled={!write} onChange={(e) => setForm({ ...form, max_depth: e.target.value })}>
+                  {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((d) => <option key={d} value={d}>{d} {d === 1 ? 'hop' : 'hops'}</option>)}
+                </select>
+              </Field>
+              <Field label="Maximum fan-out" hint="Distinct sub-agents one parent may call per trace">
+                <select className="input" value={form.max_fan_out} disabled={!write} onChange={(e) => setForm({ ...form, max_fan_out: e.target.value })}>
+                  {fanOutPresets.map((n) => <option key={n} value={n}>{n} sub-agent{n === 1 ? '' : 's'}</option>)}
+                </select>
+              </Field>
             </div>
             <label className="row small"><input type="checkbox" checked={form.allow_unlisted} disabled={!write} onChange={(e) => setForm({ ...form, allow_unlisted: e.target.checked })} /> Allow calls to agents that are not listed members (they are still recorded and flagged)</label>
           </Card>
@@ -298,8 +433,13 @@ function AddMemberDialog({ ag, onClose, onDone }: { ag: any; onClose: () => void
     <Modal title="Add member agent" onClose={onClose} footer={<><button className="btn" onClick={onClose}>Cancel</button><button className="btn primary" disabled={!member || busy} onClick={submit}>Add</button></>}>
       <div className="stack">
         <Field label="Agent">{opts === null ? <Loading /> : (
-          <select className="input" value={member} onChange={(e) => setMember(e.target.value)}><option value="">Choose…</option>
-            {opts.filter((o) => !taken.has(o.agent_id) && o.lifecycle_state !== 'Retired').map((o) => <option key={o.agent_id} value={o.agent_id}>{o.name} ({platformLabel(o.platform)})</option>)}</select>
+          <Combobox
+            value={member}
+            onChange={setMember}
+            options={opts.filter((o) => !taken.has(o.agent_id) && o.lifecycle_state !== 'Retired').map((o) => ({ value: o.agent_id, label: o.name, hint: `${platformLabel(o.platform)} · Tier ${o.risk_tier}` }))}
+            placeholder="Search agents…"
+            ariaLabel="Member agent"
+          />
         )}</Field>
         <Field label="Role"><select className="input" value={role} onChange={(e) => setRole(e.target.value)}>{ROLES.map((r) => <option key={r}>{r}</option>)}</select></Field>
         <Field label="Note"><input className="input" value={note} maxLength={500} onChange={(e) => setNote(e.target.value)} placeholder="What this member does for the orchestrator" /></Field>
@@ -327,14 +467,14 @@ function CallGraphView({ root, nodes, edges }: { root: string; nodes: any[]; edg
           const a = pos.get(e.from), b = pos.get(e.to);
           if (!a || !b) return null;
           const x1 = a.x + W, y1 = a.y + H / 2, x2 = b.x, y2 = b.y + H / 2;
-          const color = !e.declared ? 'var(--neg)' : e.observed ? 'var(--accent, #4f6bed)' : 'var(--muted, #999)';
+          const color = !e.declared ? 'var(--neg)' : e.observed ? 'var(--info)' : 'var(--t2)';
           return <path key={`${e.from}>${e.to}`} d={`M${x1},${y1} C${x1 + GX / 2},${y1} ${x2 - GX / 2},${y2} ${x2},${y2}`} fill="none" stroke={color} strokeWidth={e.observed ? 2 : 1} strokeDasharray={e.observed ? undefined : '4 3'}><title>{`${e.runs} runs, ${money(e.cost)}`}</title></path>;
         })}
         {nodes.map((n) => {
           const p = pos.get(n.agent_id)!;
           return (
             <g key={n.agent_id} transform={`translate(${p.x},${p.y})`}>
-              <rect width={W} height={H} rx={6} fill="var(--panel, #fff)" stroke={n.agent_id === root ? 'var(--accent, #4f6bed)' : n.declared === false ? 'var(--neg)' : 'var(--border, #ccc)'} strokeWidth={n.agent_id === root ? 2 : 1} />
+              <rect width={W} height={H} rx={6} fill="var(--bg)" stroke={n.agent_id === root ? 'var(--info)' : n.declared === false ? 'var(--neg)' : 'var(--bd)'} strokeWidth={n.agent_id === root ? 2 : 1} />
               <text x={10} y={19} fontSize={13} fontWeight={600} fill="currentColor">{String(n.name ?? n.slug ?? n.agent_id).slice(0, 26)}</text>
               <text x={10} y={36} fontSize={11} fill="currentColor" opacity={0.65}>{n.agent_id === root ? 'this agent' : `${categoryLabel(n.category)} · Tier ${n.risk_tier ?? '—'}`}</text>
             </g>
@@ -351,6 +491,7 @@ function GovernanceTab({ ag, reload }: { ag: any; reload: () => void }) {
   const r = useApi<any>(`/v1/agents/${ag.agent_id}/assessments`);
   const toast = useToast();
   const { can } = useSession();
+  const [confirmRecert, setConfirmRecert] = useState(false);
   return (
     <div className="stack lg">
       <div className="grid g2">
@@ -359,10 +500,22 @@ function GovernanceTab({ ag, reload }: { ag: any; reload: () => void }) {
             <div key={x.assessment_id ?? x.created_at} className="list-row"><Pill>Tier {x.override_tier ?? x.computed_tier}</Pill><span style={{ flex: 1 }}>{x.eu_ai_act_class ?? 'unclassified'} · score {x.score}</span><span className="muted small">{date(x.created_at)}</span></div>
           ))}
         </Card>
-        <Card title="Recertification" actions={can('agents:write') && <button className="btn sm" onClick={async () => { try { if (!window.confirm('Confirm that the purpose, access and contract of this agent are still correct.')) return; await post(`/v1/agents/${ag.agent_id}/recertify`, { purpose_confirmed: true, access_confirmed: true, contract_confirmed: !!ag.contract }); toast('Recertified'); reload(); } catch (e) { toast((e as Error).message, true); } }}>Recertify now</button>}>
+        <Card title="Recertification" actions={can('agents:write') && <button className="btn sm" onClick={() => setConfirmRecert(true)}>Recertify now</button>}>
           <p>Due {date(ag.recertify_due)}. Last recertified {date(ag.last_recertified_at)}.</p>
         </Card>
       </div>
+      {confirmRecert && (
+        <Confirm
+          title={`Recertify ${ag.name}`}
+          confirmLabel="Confirm recertification"
+          body={<p>Confirm that the purpose, access permissions, and value contract of <strong>{ag.name}</strong> are still accurate and approved for continued operation.</p>}
+          onClose={() => setConfirmRecert(false)}
+          onConfirm={async () => {
+            try { await post(`/v1/agents/${ag.agent_id}/recertify`, { purpose_confirmed: true, access_confirmed: true, contract_confirmed: !!ag.contract }); toast('Recertified'); reload(); }
+            catch (e) { toast((e as Error).message, true); }
+          }}
+        />
+      )}
       <Card flush title="Compliance controls">
         {!c.data ? <div style={{ padding: 20 }}><Loading /></div> : (
           <div className="table-wrap"><table className="t"><thead><tr><th>Framework</th><th>Clause</th><th>Requirement</th><th>Evidence</th><th>Status</th></tr></thead>
@@ -402,7 +555,15 @@ function GuardrailsTab({ ag }: { ag: any }) {
           </div>
         )}</Card>
         <Card title="Gateway keys" actions={can('agents:keys') && <button className="btn sm" onClick={async () => { try { const k = await post(`/v1/agents/${ag.agent_id}/keys`, {}); setIssued(k.api_key); keys.reload(); } catch (e) { toast((e as Error).message, true); } }}>Issue key</button>}>
-          {issued && <div className="banner warn stack"><strong>Copy this key now. It is not shown again.</strong><code className="mono" style={{ wordBreak: 'break-all' }}>{issued}</code></div>}
+          {issued && (
+            <div className="banner warn stack" style={{ marginBottom: 12 }}>
+              <div className="row between">
+                <strong>Copy this key now. It is not shown again.</strong>
+                <CopyButton text={issued} label="Copy key" onCopied={() => toast('Gateway key copied')} />
+              </div>
+              <code className="mono" style={{ wordBreak: 'break-all' }}>{issued}</code>
+            </div>
+          )}
           {(keys.data?.items ?? []).map((k: any) => (
             <div key={k.key_id} className="list-row"><span className="mono" style={{ flex: 1 }}>{k.prefix}…</span><span className="small muted">expires {date(k.expires_at)}</span>
               {k.revoked_at ? <Pill>Revoked</Pill> : can('agents:keys') && <button className="btn sm" onClick={async () => { try { await del(`/v1/agents/${ag.agent_id}/keys/${k.key_id}`); toast('Key revoked'); keys.reload(); } catch (e) { toast((e as Error).message, true); } }}>Revoke</button>}

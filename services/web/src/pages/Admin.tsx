@@ -1,15 +1,29 @@
-import { useState } from 'react';
-import { Card, Empty, ErrorBox, Field, Loading, Modal, Pill, StatusPill, Tabs } from '../components/ui';
+import { useMemo, useState } from 'react';
+import { Card, Combobox, Confirm, CopyButton, Empty, ErrorBox, Field, Loading, Modal, MultiSelect, Pill, SecretRefInput, StatusPill, Tabs, type SelectOption } from '../components/ui';
 import { Page } from '../components/Layout';
 import { del, download, patch, post, put } from '../lib/api';
 import { ago, dateTime, money, num, titleCase } from '../lib/format';
+import { NOTIFICATION_EVENT_OPTIONS, WEBHOOK_EVENT_OPTIONS } from '../lib/options';
 import { useSession } from '../lib/session';
 import { useToast } from '../lib/toast';
-import { useApi } from '../lib/useApi';
+import { useApi, useDebouncedValue } from '../lib/useApi';
 
 const ROLES = ['tenant_admin', 'governance_lead', 'security_analyst', 'business_owner', 'agent_owner', 'finops_analyst', 'platform_engineer', 'auditor', 'viewer'];
-const EVENT_TYPES = ['agent.discovered', 'agent.registered', 'agent.updated', 'agent.state_changed', 'agent.version_created', 'agent.members_changed', 'policy.activated', 'policy.violation', 'guardrail.blocked', 'approval.requested', 'approval.decided',
-  'contract.approved', 'contract.breached', 'ledger.updated', 'ledger.period_closed', 'finding.created', 'recommendation.created', 'action.executed', 'action.verified', 'connector.degraded'];
+const AUDIT_ACTIONS: SelectOption[] = [
+  { value: 'agent.', label: 'agent.* (Registry & lifecycle)' },
+  { value: 'policy.', label: 'policy.* (Policies & activations)' },
+  { value: 'contract.', label: 'contract.* (Intent contracts)' },
+  { value: 'approval.', label: 'approval.* (Approvals & holds)' },
+  { value: 'mcp.', label: 'mcp.* (MCP servers & tools)' },
+  { value: 'connector.', label: 'connector.* (Integrations)' },
+  { value: 'experiment.', label: 'experiment.* (Experiments)' },
+  { value: 'ledger.', label: 'ledger.* (Outcome ledger)' },
+  { value: 'business_unit.', label: 'business_unit.* (Org units)' },
+  { value: 'user.', label: 'user.* (Users & roles)' },
+  { value: 'tenant.', label: 'tenant.* (Tenant settings)' },
+  { value: 'webhook.', label: 'webhook.* (Webhooks)' },
+  { value: 'channel.', label: 'channel.* (Notification channels)' },
+];
 
 type TabKey = 'users' | 'roles' | 'tenant' | 'units' | 'audit' | 'clients' | 'webhooks' | 'channels';
 
@@ -41,7 +55,8 @@ export default function Admin() {
 
 function Users() {
   const [q, setQ] = useState('');
-  const users = useApi<any>(`/v1/admin/users${q ? `?q=${encodeURIComponent(q)}` : ''}`, [q]);
+  const debouncedQ = useDebouncedValue(q, 250);
+  const users = useApi<any>(`/v1/admin/users${debouncedQ ? `?q=${encodeURIComponent(debouncedQ)}` : ''}`, [debouncedQ]);
   const [edit, setEdit] = useState<any>(null);
   const [adding, setAdding] = useState(false);
   const toast = useToast();
@@ -68,28 +83,40 @@ function RolePicker({ value, onChange }: { value: string[]; onChange: (v: string
 }
 
 function EditRoles({ user, onClose, onDone }: { user: any; onClose: () => void; onDone: () => void }) {
+  const bus = useApi<any>('/v1/business-units');
   const [roles, setRoles] = useState<string[]>(user.roles.map((r: any) => r.role));
+  const initialBus = Array.from(new Set((user.roles ?? []).flatMap((r: any) => r.bu_ids ?? []))) as string[];
+  const [buIds, setBuIds] = useState<string[]>(initialBus);
   const toast = useToast();
+  const buOptions = useMemo<SelectOption[]>(() => (bus.data?.items ?? []).map((b: any) => ({ value: b.bu_id, label: b.name, hint: b.cost_centre || undefined })), [bus.data]);
   return (
-    <Modal title={`Roles for ${user.display_name}`} onClose={onClose} footer={<><button className="btn" onClick={onClose}>Cancel</button><button className="btn primary" onClick={async () => {
-      try { await put(`/v1/admin/users/${user.user_id}/roles`, { roles: roles.map((role) => ({ role, bu_ids: user.roles.find((r: any) => r.role === role)?.bu_ids ?? null })) }); toast('Roles saved'); onDone(); } catch (e) { toast((e as Error).message, true); }
+    <Modal title={`Roles for ${user.display_name}`} onClose={onClose} footer={<><button className="btn" onClick={onClose}>Cancel</button><button className="btn primary" disabled={roles.length === 0} onClick={async () => {
+      try { await put(`/v1/admin/users/${user.user_id}/roles`, { roles: roles.map((role) => ({ role, bu_ids: buIds.length ? buIds : null })) }); toast('Roles saved'); onDone(); } catch (e) { toast((e as Error).message, true); }
     }}>Save</button></>}>
-      <RolePicker value={roles} onChange={setRoles} />
-      <p className="muted small">Existing business unit scopes are kept. Role changes take effect at the user's next token refresh, within 15 minutes.</p>
+      <Field label="Roles"><RolePicker value={roles} onChange={setRoles} /></Field>
+      <Field label="Business unit scope" hint="Leave empty for tenant-wide access across all business units">
+        <MultiSelect values={buIds} onChange={setBuIds} options={buOptions} placeholder="All business units" ariaLabel="Business unit scope" />
+      </Field>
+      <p className="muted small">Role changes take effect at the user&apos;s next token refresh, within 15 minutes.</p>
     </Modal>
   );
 }
 
 function AddUser({ onClose, onDone }: { onClose: () => void; onDone: () => void }) {
-  const [f, setF] = useState({ email: '', display_name: '', roles: ['viewer'] as string[] });
+  const bus = useApi<any>('/v1/business-units');
+  const [f, setF] = useState({ email: '', display_name: '', roles: ['viewer'] as string[], bu_ids: [] as string[] });
   const toast = useToast();
+  const buOptions = useMemo<SelectOption[]>(() => (bus.data?.items ?? []).map((b: any) => ({ value: b.bu_id, label: b.name, hint: b.cost_centre || undefined })), [bus.data]);
   return (
-    <Modal title="Add user" onClose={onClose} footer={<><button className="btn" onClick={onClose}>Cancel</button><button className="btn primary" disabled={!/.+@.+\..+/.test(f.email) || !f.display_name || f.roles.length === 0} onClick={async () => {
-      try { await post('/v1/admin/users', { email: f.email, display_name: f.display_name, roles: f.roles.map((role) => ({ role, bu_ids: null })) }); toast('User added. They sign in with single sign-on.'); onDone(); } catch (e) { toast((e as Error).message, true); }
+    <Modal title="Add user" onClose={onClose} footer={<><button className="btn" onClick={onClose}>Cancel</button><button className="btn primary" disabled={!/.+@.+\..+/.test(f.email) || !f.display_name.trim() || f.roles.length === 0} onClick={async () => {
+      try { await post('/v1/admin/users', { email: f.email.trim(), display_name: f.display_name.trim(), roles: f.roles.map((role) => ({ role, bu_ids: f.bu_ids.length ? f.bu_ids : null })) }); toast('User added. They sign in with single sign-on.'); onDone(); } catch (e) { toast((e as Error).message, true); }
     }}>Add</button></>}>
       <Field label="Email"><input className="input" type="email" value={f.email} onChange={(e) => setF({ ...f, email: e.target.value })} /></Field>
       <Field label="Display name"><input className="input" value={f.display_name} onChange={(e) => setF({ ...f, display_name: e.target.value })} /></Field>
       <Field label="Roles"><RolePicker value={f.roles} onChange={(roles) => setF({ ...f, roles })} /></Field>
+      <Field label="Business unit scope" hint="Leave empty for access across all business units">
+        <MultiSelect values={f.bu_ids} onChange={(bu_ids) => setF({ ...f, bu_ids })} options={buOptions} placeholder="All business units" ariaLabel="Business unit scope" />
+      </Field>
     </Modal>
   );
 }
@@ -141,44 +168,105 @@ function Tenant() {
   );
 }
 
+const slugifyBu = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
+
 function Units() {
   const bu = useApi<any>('/v1/business-units');
   const [f, setF] = useState({ key: '', name: '', cost_centre: '', budget_monthly: '' });
+  const [manualKey, setManualKey] = useState(false);
+  const [editing, setEditing] = useState<any>(null);
   const toast = useToast();
+  const items: any[] = bu.data?.items ?? [];
   return (
     <Card flush title="Business units">
       {!bu.data ? <div style={{ padding: 20 }}><Loading /></div> : (
-        <div className="table-wrap"><table className="t"><thead><tr><th>Name</th><th>Key</th><th>Cost centre</th><th className="right">Budget / month</th></tr></thead>
-          <tbody>{bu.data.items.map((b: any) => <tr key={b.bu_id}><td><strong>{b.name}</strong></td><td className="mono small">{b.key}</td><td className="mono small">{b.cost_centre ?? '—'}</td><td className="right num">{money(b.budget_monthly == null ? null : Number(b.budget_monthly))}</td></tr>)}</tbody></table></div>
+        <div className="table-wrap"><table className="t"><thead><tr><th>Name</th><th>Key</th><th>Cost centre</th><th className="right">Budget / month</th><th /></tr></thead>
+          <tbody>{items.map((b: any) => (
+            <tr key={b.bu_id}>
+              <td><strong>{b.name}</strong></td>
+              <td className="mono small">{b.key}</td>
+              <td className="mono small">{b.cost_centre ?? '—'}</td>
+              <td className="right num">{money(b.budget_monthly == null ? null : Number(b.budget_monthly))}</td>
+              <td className="right"><button className="btn sm ghost" onClick={() => setEditing(b)}>Edit</button></td>
+            </tr>
+          ))}</tbody></table></div>
       )}
       <div className="row" style={{ padding: 16, flexWrap: 'wrap' }}>
-        <input className="input mono" style={{ width: 140 }} placeholder="key" value={f.key} onChange={(e) => setF({ ...f, key: e.target.value })} />
-        <input className="input" style={{ width: 200 }} placeholder="Name" value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} />
+        <input className="input" style={{ width: 200 }} placeholder="Name" value={f.name} onChange={(e) => { const name = e.target.value; setF((p) => ({ ...p, name, key: manualKey ? p.key : slugifyBu(name) })); }} />
+        <input className="input mono" style={{ width: 150 }} placeholder="key" value={f.key} onChange={(e) => { setManualKey(true); setF({ ...f, key: e.target.value }); }} />
         <input className="input" style={{ width: 140 }} placeholder="Cost centre" value={f.cost_centre} onChange={(e) => setF({ ...f, cost_centre: e.target.value })} />
-        <input className="input" style={{ width: 140 }} type="number" placeholder="Budget" value={f.budget_monthly} onChange={(e) => setF({ ...f, budget_monthly: e.target.value })} />
-        <button className="btn sm primary" disabled={!/^[a-z0-9-]{2,40}$/.test(f.key) || f.name.length < 2} onClick={async () => {
-          try { await post('/v1/admin/business-units', { key: f.key, name: f.name, cost_centre: f.cost_centre || undefined, budget_monthly: f.budget_monthly ? Number(f.budget_monthly) : undefined }); setF({ key: '', name: '', cost_centre: '', budget_monthly: '' }); bu.reload(); } catch (e) { toast((e as Error).message, true); }
+        <input className="input" style={{ width: 140 }} type="number" min="0" placeholder="Budget / mo" value={f.budget_monthly} onChange={(e) => setF({ ...f, budget_monthly: e.target.value })} />
+        <button className="btn sm primary" disabled={!/^[a-z0-9-]{2,40}$/.test(f.key) || f.name.trim().length < 2} onClick={async () => {
+          try { await post('/v1/admin/business-units', { key: f.key, name: f.name.trim(), cost_centre: f.cost_centre || undefined, budget_monthly: f.budget_monthly ? Number(f.budget_monthly) : undefined }); setF({ key: '', name: '', cost_centre: '', budget_monthly: '' }); setManualKey(false); toast('Business unit added'); bu.reload(); } catch (e) { toast((e as Error).message, true); }
         }}>Add unit</button>
       </div>
+      {editing && <EditUnitModal unit={editing} units={items} onClose={() => setEditing(null)} onDone={() => { setEditing(null); bu.reload(); }} />}
     </Card>
+  );
+}
+
+function EditUnitModal({ unit, units, onClose, onDone }: { unit: any; units: any[]; onClose: () => void; onDone: () => void }) {
+  const toast = useToast();
+  const [f, setF] = useState({
+    name: unit.name ?? '',
+    cost_centre: unit.cost_centre ?? '',
+    parent_bu_id: unit.parent_bu_id ?? '',
+    budget_monthly: unit.budget_monthly != null ? String(unit.budget_monthly) : '',
+  });
+  const [busy, setBusy] = useState(false);
+  const parentOptions = useMemo<SelectOption[]>(() => units.filter((u) => u.bu_id !== unit.bu_id).map((u) => ({ value: u.bu_id, label: u.name, hint: u.key })), [units, unit.bu_id]);
+  return (
+    <Modal title={`Edit business unit: ${unit.name}`} onClose={onClose} footer={<>
+      <button className="btn" onClick={onClose}>Cancel</button>
+      <button className="btn primary" disabled={busy || f.name.trim().length < 2} onClick={async () => {
+        setBusy(true);
+        try {
+          await patch(`/v1/admin/business-units/${unit.bu_id}`, {
+            name: f.name.trim(),
+            cost_centre: f.cost_centre.trim() || null,
+            parent_bu_id: f.parent_bu_id || null,
+            budget_monthly: f.budget_monthly === '' ? null : Number(f.budget_monthly),
+          });
+          toast('Business unit updated');
+          onDone();
+        } catch (e) { toast((e as Error).message, true); } finally { setBusy(false); }
+      }}>{busy ? 'Saving…' : 'Save'}</button>
+    </>}>
+      <Field label="Name"><input className="input" value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} /></Field>
+      <Field label="Cost centre"><input className="input mono" value={f.cost_centre} onChange={(e) => setF({ ...f, cost_centre: e.target.value })} /></Field>
+      <Field label="Parent business unit"><Combobox value={f.parent_bu_id} onChange={(v) => setF({ ...f, parent_bu_id: v })} options={parentOptions} placeholder="None (top-level)" ariaLabel="Parent business unit" /></Field>
+      <Field label="Monthly budget"><input className="input" type="number" min="0" value={f.budget_monthly} onChange={(e) => setF({ ...f, budget_monthly: e.target.value })} /></Field>
+    </Modal>
   );
 }
 
 function Audit() {
   const [filters, setFilters] = useState({ actor: '', action: '' });
   const [before, setBefore] = useState<number | null>(null);
+  const people = useApi<any>('/v1/people?limit=500');
   const qsx = new URLSearchParams({ limit: '100', ...(filters.actor ? { actor: filters.actor } : {}), ...(filters.action ? { action: filters.action } : {}), ...(before ? { before_seq: String(before) } : {}) }).toString();
   const audit = useApi<any>(`/v1/audit?${qsx}`, [qsx]);
   const [verify, setVerify] = useState<any>(null);
   const toast = useToast();
+
+  const actorOptions = useMemo<SelectOption[]>(() => (people.data?.items ?? []).map((p: any) => ({
+    value: p.email || p.person_id,
+    label: p.display_name,
+    hint: p.email || undefined,
+  })), [people.data]);
+
   return (
     <div className="stack lg">
       {verify && <div className={`banner ${verify.ok ? 'pos' : 'neg'}`}><div>{verify.ok ? `Hash chain intact across ${num(verify.checked)} records.` : `Chain broken at record ${verify.broken_at}. Investigate immediately.`}{verify.latest_anchor && <div className="small mono">Latest external anchor: {verify.latest_anchor.head_hash ?? JSON.stringify(verify.latest_anchor)}</div>}</div></div>}
-      <Card flush title="Audit log" actions={<div className="row">
-        <input className="input" style={{ width: 160 }} placeholder="Actor" value={filters.actor} onChange={(e) => { setBefore(null); setFilters({ ...filters, actor: e.target.value }); }} />
-        <input className="input" style={{ width: 180 }} placeholder="Action, e.g. policy." value={filters.action} onChange={(e) => { setBefore(null); setFilters({ ...filters, action: e.target.value }); }} />
+      <Card flush title="Audit log" actions={<div className="row" style={{ gap: 8 }}>
+        <div style={{ width: 190 }}>
+          <Combobox value={filters.actor} onChange={(v) => { setBefore(null); setFilters({ ...filters, actor: v }); }} options={actorOptions} allowCustom placeholder="Actor: All" ariaLabel="Filter by actor" />
+        </div>
+        <div style={{ width: 210 }}>
+          <Combobox value={filters.action} onChange={(v) => { setBefore(null); setFilters({ ...filters, action: v }); }} options={AUDIT_ACTIONS} allowCustom placeholder="Action: All" ariaLabel="Filter by action" />
+        </div>
         <button className="btn sm" onClick={async () => { try { setVerify(await post('/v1/audit/verify', {})); } catch (e) { toast((e as Error).message, true); } }}>Verify chain</button>
-        <button className="btn sm" onClick={() => download('/v1/audit/export?from_seq=1', 'audit.jsonl')}>Export</button>
+        <button className="btn sm" onClick={() => download('/v1/audit/export?from_seq=1', 'audit.jsonl').catch((e) => toast(e.message, true))}>Export</button>
       </div>}>
         <ErrorBox error={audit.error} onRetry={audit.reload} />
         {!audit.data ? <div style={{ padding: 20 }}><Loading /></div> : audit.data.items.length === 0 ? <Empty>No matching records.</Empty> : (
@@ -188,18 +276,21 @@ function Audit() {
                 <td className="mono small">{a.subject_type ? `${a.subject_type}/${String(a.subject_id).slice(0, 8)}` : '—'}</td><td className="mono small muted">{a.hash.slice(0, 12)}</td></tr>
             ))}</tbody></table></div>
         )}
-        {audit.data?.next_before_seq && <div style={{ padding: 12 }}><button className="btn sm" onClick={() => setBefore(audit.data.next_before_seq)}>Older</button>{before && <button className="btn sm ghost" onClick={() => setBefore(null)}>Newest</button>}</div>}
+        {audit.data?.next_before_seq && <div className="row" style={{ padding: 12 }}><button className="btn sm" onClick={() => setBefore(audit.data.next_before_seq)}>Older</button>{before && <button className="btn sm ghost" onClick={() => setBefore(null)}>Newest</button>}</div>}
       </Card>
     </div>
   );
 }
 
 function Secret({ title, value, note, onClose }: { title: string; value: string; note: string; onClose: () => void }) {
+  const toast = useToast();
   return (
     <Modal title={title} onClose={onClose} footer={<button className="btn primary" onClick={onClose}>I have stored it</button>}>
       <div className="banner warn">{note}</div>
       <textarea className="input code" readOnly rows={3} value={value} onFocus={(e) => e.target.select()} />
-      <button className="btn sm" onClick={() => navigator.clipboard?.writeText(value)}>Copy</button>
+      <div className="row">
+        <CopyButton text={value} label="Copy secret" onCopied={() => toast('Copied to clipboard')} />
+      </div>
     </Modal>
   );
 }
@@ -208,6 +299,7 @@ function Clients() {
   const list = useApi<any>('/v1/admin/api-clients');
   const [f, setF] = useState({ name: '', roles: ['viewer'] as string[], scim: false });
   const [secret, setSecret] = useState<any>(null);
+  const [revoking, setRevoking] = useState<any>(null);
   const toast = useToast();
   return (
     <Card flush title="API clients" actions={<span className="muted small">Machine access for CI, SCIM provisioning and integrations</span>}>
@@ -216,18 +308,31 @@ function Clients() {
           <tbody>{list.data.items.map((c: any) => (
             <tr key={c.client_id}><td><strong>{c.name}</strong></td><td className="mono small">{c.client_id}</td><td className="small">{(c.roles ?? []).map(titleCase).join(', ')}</td><td className="small">{(c.scopes ?? []).join(', ')}</td>
               <td className="small">{dateTime(c.expires_at)}</td><td className="small">{c.last_used_at ? ago(c.last_used_at) : 'Never'}</td>
-              <td className="right">{!c.revoked_at ? <button className="btn sm ghost" onClick={async () => { await del(`/v1/admin/api-clients/${c.client_id}`).catch((e) => toast(e.message, true)); list.reload(); }}>Revoke</button> : <Pill>Revoked</Pill>}</td></tr>
+              <td className="right">{!c.revoked_at ? <button className="btn sm ghost" onClick={() => setRevoking(c)}>Revoke</button> : <Pill>Revoked</Pill>}</td></tr>
           ))}</tbody></table></div>
       )}
       <div className="stack" style={{ padding: 16 }}>
         <Field label="New client name"><input className="input" value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} /></Field>
         <Field label="Roles"><RolePicker value={f.roles} onChange={(roles) => setF({ ...f, roles })} /></Field>
         <label className="check small"><input type="checkbox" checked={f.scim} onChange={(e) => setF({ ...f, scim: e.target.checked })} />Allow SCIM user provisioning</label>
-        <button className="btn sm primary" style={{ alignSelf: 'flex-start' }} disabled={f.name.length < 2 || f.roles.length === 0} onClick={async () => {
-          try { const r = await post('/v1/admin/api-clients', { name: f.name, roles: f.roles, scopes: f.scim ? ['api', 'scim'] : ['api'] }); setSecret(r); setF({ name: '', roles: ['viewer'], scim: false }); list.reload(); } catch (e) { toast((e as Error).message, true); }
+        <button className="btn sm primary" style={{ alignSelf: 'flex-start' }} disabled={f.name.trim().length < 2 || f.roles.length === 0} onClick={async () => {
+          try { const r = await post('/v1/admin/api-clients', { name: f.name.trim(), roles: f.roles, scopes: f.scim ? ['api', 'scim'] : ['api'] }); setSecret(r); setF({ name: '', roles: ['viewer'], scim: false }); list.reload(); } catch (e) { toast((e as Error).message, true); }
         }}>Create client</button>
       </div>
       {secret && <Secret title="API key created" value={secret.api_key} note={secret.note} onClose={() => setSecret(null)} />}
+      {revoking && (
+        <Confirm
+          danger
+          title={`Revoke API client ${revoking.name}`}
+          confirmLabel="Revoke client"
+          body={<p>All requests using <strong>{revoking.name}</strong>&apos;s API key will fail immediately.</p>}
+          onClose={() => setRevoking(null)}
+          onConfirm={async () => {
+            try { await del(`/v1/admin/api-clients/${revoking.client_id}`); toast('API client revoked'); list.reload(); }
+            catch (e) { toast((e as Error).message, true); }
+          }}
+        />
+      )}
     </Card>
   );
 }
@@ -236,6 +341,7 @@ function Webhooks() {
   const list = useApi<any>('/v1/admin/webhooks');
   const [f, setF] = useState({ name: '', url: '', event_types: ['guardrail.blocked', 'contract.breached'] as string[] });
   const [secret, setSecret] = useState<any>(null);
+  const [disabling, setDisabling] = useState<any>(null);
   const toast = useToast();
   return (
     <Card flush title="Webhooks">
@@ -244,25 +350,40 @@ function Webhooks() {
           <div key={w.sub_id} className="list-row"><div className="grow"><strong>{w.name}</strong><div className="muted small mono">{w.url}</div><div className="small muted">{(w.event_types ?? []).join(', ')}</div></div>
             <StatusPill status={w.active ? 'active' : 'disabled'} />
             {w.active && <><button className="btn sm" onClick={async () => { try { await post(`/v1/admin/webhooks/${w.sub_id}/test`); toast('Test event queued'); } catch (e) { toast((e as Error).message, true); } }}>Send test</button>
-              <button className="btn sm ghost" onClick={async () => { await del(`/v1/admin/webhooks/${w.sub_id}`).catch((e) => toast(e.message, true)); list.reload(); }}>Disable</button></>}
+              <button className="btn sm ghost" onClick={() => setDisabling(w)}>Disable</button></>}
           </div>
         ))}</div>
       )}
       <div className="stack" style={{ padding: 16 }}>
         <div className="grid g2"><Field label="Name"><input className="input" value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} /></Field><Field label="HTTPS URL"><input className="input mono" value={f.url} onChange={(e) => setF({ ...f, url: e.target.value })} placeholder="https://" /></Field></div>
-        <Field label="Events"><div className="grid g3">{EVENT_TYPES.map((t) => <label key={t} className="check small mono"><input type="checkbox" checked={f.event_types.includes(t)} onChange={(e) => setF({ ...f, event_types: e.target.checked ? [...f.event_types, t] : f.event_types.filter((x) => x !== t) })} />{t}</label>)}</div></Field>
-        <button className="btn sm primary" style={{ alignSelf: 'flex-start' }} disabled={f.name.length < 2 || !f.url.startsWith('https://') || f.event_types.length === 0} onClick={async () => {
-          try { const r = await post('/v1/admin/webhooks', f); setSecret(r); setF({ name: '', url: '', event_types: ['guardrail.blocked', 'contract.breached'] }); list.reload(); } catch (e) { toast((e as Error).message, true); }
+        <Field label="Events">
+          <MultiSelect values={f.event_types} onChange={(event_types) => setF({ ...f, event_types })} options={WEBHOOK_EVENT_OPTIONS} placeholder="Select events to subscribe…" ariaLabel="Webhook events" />
+        </Field>
+        <button className="btn sm primary" style={{ alignSelf: 'flex-start' }} disabled={f.name.trim().length < 2 || !f.url.startsWith('https://') || f.event_types.length === 0} onClick={async () => {
+          try { const r = await post('/v1/admin/webhooks', { ...f, name: f.name.trim() }); setSecret(r); setF({ name: '', url: '', event_types: ['guardrail.blocked', 'contract.breached'] }); list.reload(); } catch (e) { toast((e as Error).message, true); }
         }}>Add webhook</button>
       </div>
       {secret && <Secret title="Webhook signing secret" value={secret.signing_secret} note={secret.note} onClose={() => setSecret(null)} />}
+      {disabling && (
+        <Confirm
+          danger
+          title={`Disable webhook ${disabling.name}`}
+          confirmLabel="Disable webhook"
+          body={<p>Stop delivering events to <code className="mono">{disabling.url}</code>?</p>}
+          onClose={() => setDisabling(null)}
+          onConfirm={async () => {
+            try { await del(`/v1/admin/webhooks/${disabling.sub_id}`); toast('Webhook disabled'); list.reload(); }
+            catch (e) { toast((e as Error).message, true); }
+          }}
+        />
+      )}
     </Card>
   );
 }
 
 function Channels() {
   const list = useApi<any>('/v1/admin/channels');
-  const [f, setF] = useState({ kind: 'teams', name: '', target_ref: '' });
+  const [f, setF] = useState({ kind: 'teams', name: '', target_ref: '', event_kinds: ['approval', 'breach', 'finding'] as string[] });
   const toast = useToast();
   return (
     <Card flush title="Notification channels" actions={<span className="muted small">Where approvals, breaches and findings are sent</span>}>
@@ -272,11 +393,28 @@ function Channels() {
             {c.active && <button className="btn sm ghost" onClick={async () => { await del(`/v1/admin/channels/${c.channel_id}`).catch((e) => toast(e.message, true)); list.reload(); }}>Disable</button>}</div>
         ))}</div>
       )}
-      <div className="row" style={{ padding: 16, flexWrap: 'wrap' }}>
-        <select className="input" style={{ width: 120 }} value={f.kind} onChange={(e) => setF({ ...f, kind: e.target.value })}><option value="teams">Teams</option><option value="slack">Slack</option><option value="email">Email</option></select>
-        <input className="input" style={{ width: 180 }} placeholder="Name" value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} />
-        <input className="input mono" style={{ width: 320 }} placeholder={f.kind === 'email' ? 'team@example.com' : 'Secret reference to the webhook URL, e.g. vault://…'} value={f.target_ref} onChange={(e) => setF({ ...f, target_ref: e.target.value })} />
-        <button className="btn sm primary" disabled={f.name.length < 2 || f.target_ref.length < 3} onClick={async () => { try { await post('/v1/admin/channels', f); setF({ kind: 'teams', name: '', target_ref: '' }); list.reload(); } catch (e) { toast((e as Error).message, true); } }}>Add channel</button>
+      <div className="stack" style={{ padding: 16 }}>
+        <div className="grid g2">
+          <Field label="Channel type">
+            <select className="input" value={f.kind} onChange={(e) => setF({ ...f, kind: e.target.value, target_ref: '' })}>
+              <option value="teams">Microsoft Teams</option>
+              <option value="slack">Slack</option>
+              <option value="email">Email</option>
+            </select>
+          </Field>
+          <Field label="Name"><input className="input" placeholder="e.g. governance-approvals" value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} /></Field>
+        </div>
+        <Field label={f.kind === 'email' ? 'Recipient email address' : 'Webhook secret reference'} hint={f.kind === 'email' ? 'Notifications are delivered to this inbox' : 'Select your secret store and enter the path to the Teams/Slack webhook URL'}>
+          {f.kind === 'email'
+            ? <input className="input" type="email" placeholder="team@example.com" value={f.target_ref} onChange={(e) => setF({ ...f, target_ref: e.target.value })} />
+            : <SecretRefInput value={f.target_ref} onChange={(target_ref) => setF({ ...f, target_ref })} />}
+        </Field>
+        <Field label="Notification types">
+          <MultiSelect values={f.event_kinds} onChange={(event_kinds) => setF({ ...f, event_kinds })} options={NOTIFICATION_EVENT_OPTIONS} placeholder="Select notification types…" ariaLabel="Notification types" />
+        </Field>
+        <button className="btn sm primary" style={{ alignSelf: 'flex-start' }} disabled={f.name.trim().length < 2 || f.target_ref.trim().length < 3 || f.event_kinds.length === 0} onClick={async () => {
+          try { await post('/v1/admin/channels', { kind: f.kind, name: f.name.trim(), target_ref: f.target_ref.trim(), event_kinds: f.event_kinds }); setF({ kind: 'teams', name: '', target_ref: '', event_kinds: ['approval', 'breach', 'finding'] }); toast('Channel added'); list.reload(); } catch (e) { toast((e as Error).message, true); }
+        }}>Add channel</button>
       </div>
     </Card>
   );

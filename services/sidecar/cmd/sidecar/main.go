@@ -26,6 +26,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -40,13 +41,31 @@ func env(k, d string) string {
 }
 
 func secret(k string) func() string {
+	var (
+		mu      sync.Mutex
+		cached  string
+		modTime time.Time
+		size    int64
+	)
 	return func() string {
 		if v := os.Getenv(k); v != "" {
 			return v
 		}
 		if f := os.Getenv(k + "_FILE"); f != "" {
+			mu.Lock()
+			defer mu.Unlock()
+			st, err := os.Stat(f)
+			if err != nil {
+				return cached
+			}
+			if cached != "" && st.ModTime().Equal(modTime) && st.Size() == size {
+				return cached
+			}
 			if b, err := os.ReadFile(f); err == nil {
-				return strings.TrimSpace(string(b))
+				cached = strings.TrimSpace(string(b))
+				modTime = st.ModTime()
+				size = st.Size()
+				return cached
 			}
 		}
 		return ""
@@ -54,6 +73,14 @@ func secret(k string) func() string {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
+		c := &http.Client{Timeout: 3 * time.Second}
+		resp, err := c.Get("http://" + env("SIDECAR_REVERSE_ADDR", "127.0.0.1:15000") + "/__sidecar/healthz")
+		if err != nil || resp.StatusCode != http.StatusOK {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil)).With("service", "sidecar")
 	fail := func(msg string, args ...any) { log.Error(msg, args...); os.Exit(2) }
 	gw, err := url.Parse(strings.TrimRight(os.Getenv("CT_GATEWAY_URL"), "/"))
@@ -71,7 +98,11 @@ func main() {
 		}
 	}
 	var ca *proxy.CA
-	if cf, kf := os.Getenv("SIDECAR_CA_CERT_FILE"), os.Getenv("SIDECAR_CA_KEY_FILE"); cf != "" && kf != "" {
+	cf, kf := os.Getenv("SIDECAR_CA_CERT_FILE"), os.Getenv("SIDECAR_CA_KEY_FILE")
+	if (cf == "") != (kf == "") {
+		fail("SIDECAR_CA_CERT_FILE and SIDECAR_CA_KEY_FILE must both be set or both empty")
+	}
+	if cf != "" && kf != "" {
 		cb, err1 := os.ReadFile(cf)
 		kb, err2 := os.ReadFile(kf)
 		if err := errors.Join(err1, err2); err != nil {

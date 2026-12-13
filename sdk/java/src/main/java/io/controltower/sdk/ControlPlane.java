@@ -1,10 +1,13 @@
 package io.controltower.sdk;
 
+import com.fasterxml.jackson.core.type.TypeReference;
 import java.io.IOException;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -12,10 +15,12 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.UUID;
 
 /**
- * Control-plane API client for systems of record: business outcome events and human-in-the-loop
- * time. Authenticate with an API client key ({@code sk.<client_id>.<secret>}); set CT_API_URL and CT_API_KEY.
+ * Control-plane API client for systems of record: business outcome events, human-in-the-loop
+ * time, agent discovery and MCP server registry. Authenticate with an API client key
+ * ({@code sk.<client_id>.<secret>}); set CT_API_URL and CT_API_KEY.
  */
 public final class ControlPlane {
     private final String url;
@@ -23,18 +28,35 @@ public final class ControlPlane {
     private final HttpClient http;
 
     public ControlPlane(String url, String apiKey, HttpClient http) {
-        this.url = Objects.requireNonNullElse(url, "").replaceAll("/+$", "");
-        this.apiKey = Objects.requireNonNullElse(apiKey, "");
-        if (this.url.isEmpty() || this.apiKey.isEmpty()) throw new IllegalArgumentException("api url and key are required (CT_API_URL, CT_API_KEY)");
-        this.http = http != null ? http : HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
+        this.url = Objects.requireNonNullElse(url, "").trim().replaceAll("/+$", "");
+        this.apiKey = Objects.requireNonNullElse(apiKey, "").trim();
+        if (this.url.isBlank() || this.apiKey.isBlank()) throw new IllegalArgumentException("api url and key are required (CT_API_URL, CT_API_KEY)");
+        this.http = http != null ? http : Gateway.DEFAULT_HTTP;
     }
 
     public static ControlPlane fromEnv() { return new ControlPlane(System.getenv("CT_API_URL"), System.getenv("CT_API_KEY"), null); }
 
+    String get(String path) {
+        try {
+            HttpRequest req = HttpRequest.newBuilder(URI.create(url + path)).timeout(Duration.ofSeconds(30))
+                .header("authorization", "Bearer " + apiKey).GET().build();
+            HttpResponse<String> res = http.send(req, HttpResponse.BodyHandlers.ofString());
+            if (res.statusCode() >= 300) throw new GatewayException("GET " + path + " failed with " + res.statusCode() + ": " + res.body(), res.statusCode(), null);
+            return res.body();
+        } catch (IOException e) {
+            throw new GatewayException("control plane unreachable: " + e.getMessage(), 0, e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new GatewayException("interrupted", 0, e);
+        }
+    }
+
     String post(String path, Object body) {
         try {
             HttpRequest req = HttpRequest.newBuilder(URI.create(url + path)).timeout(Duration.ofSeconds(30))
-                .header("authorization", "Bearer " + apiKey).header("content-type", "application/json")
+                .header("authorization", "Bearer " + apiKey)
+                .header("content-type", "application/json")
+                .header("idempotency-key", UUID.randomUUID().toString())
                 .POST(HttpRequest.BodyPublishers.ofString(Gateway.JSON.writeValueAsString(body))).build();
             HttpResponse<String> res = http.send(req, HttpResponse.BodyHandlers.ofString());
             if (res.statusCode() >= 300) throw new GatewayException("POST " + path + " failed with " + res.statusCode() + ": " + res.body(), res.statusCode(), null);
@@ -47,6 +69,20 @@ public final class ControlPlane {
         }
     }
 
+    private Map<String, Object> parseObject(String json) {
+        try {
+            return Gateway.JSON.readValue(json, new TypeReference<>() {});
+        } catch (IOException e) {
+            throw new GatewayException("control plane response could not be read", 0, e);
+        }
+    }
+
+    private static String normalizeTs(Object v) {
+        if (v == null) return Instant.now().toString();
+        if (v instanceof Instant inst) return inst.toString();
+        return v.toString();
+    }
+
     /** Sends business events (system, object, record_id, event_type, ts, fields). Returns how many were sent. */
     public int sendEvents(List<Map<String, Object>> events) {
         int sent = 0;
@@ -54,8 +90,8 @@ public final class ControlPlane {
             List<Map<String, Object>> chunk = new ArrayList<>();
             for (Map<String, Object> e : events.subList(i, Math.min(events.size(), i + 5000))) {
                 Map<String, Object> c = new LinkedHashMap<>(e);
-                c.putIfAbsent("ts", Instant.now().toString());
-                c.putIfAbsent("fields", Map.of());
+                c.put("ts", normalizeTs(c.get("ts")));
+                if (c.get("fields") == null) c.put("fields", Map.of());
                 chunk.add(c);
             }
             post("/v1/events", Map.of("events", chunk));
@@ -79,6 +115,68 @@ public final class ControlPlane {
         Map<String, Object> r = new LinkedHashMap<>();
         r.put("person_id", personId); r.put("agent_id", agentId); r.put("kind", kind); r.put("minutes", minutes);
         r.put("occurred_at", Instant.now().toString()); r.put("source", "api");
-        post("/v1/hitl-records", Map.of("records", List.of(r)));
+        hitlBatch(List.of(r));
+    }
+
+    /** Sends a batch of human-in-the-loop records in chunks of 5,000. */
+    public void hitlBatch(List<Map<String, Object>> records) {
+        if (records == null || records.isEmpty()) return;
+        for (int i = 0; i < records.size(); i += 5000) {
+            List<Map<String, Object>> chunk = new ArrayList<>();
+            for (Map<String, Object> r : records.subList(i, Math.min(records.size(), i + 5000))) {
+                Map<String, Object> c = new LinkedHashMap<>(r);
+                c.put("occurred_at", normalizeTs(c.get("occurred_at")));
+                c.putIfAbsent("source", "api");
+                chunk.add(c);
+            }
+            post("/v1/hitl-records", Map.of("records", chunk));
+        }
+    }
+
+    /** Lists registered agents (follows pagination automatically). */
+    @SuppressWarnings("unchecked")
+    public List<Map<String, Object>> agents(String query) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        String cursor = null;
+        for (int page = 0; page < 50; page++) {
+            StringBuilder p = new StringBuilder("/v1/agents?limit=500");
+            if (query != null && !query.isBlank()) p.append("&q=").append(URLEncoder.encode(query, StandardCharsets.UTF_8));
+            if (cursor != null) p.append("&cursor=").append(URLEncoder.encode(cursor, StandardCharsets.UTF_8));
+            Map<String, Object> resp = parseObject(get(p.toString()));
+            List<Map<String, Object>> items = (List<Map<String, Object>>) resp.get("items");
+            if (items == null || items.isEmpty()) break;
+            out.addAll(items);
+            Object next = resp.get("next_cursor");
+            if (!(next instanceof String s) || s.isBlank()) break;
+            cursor = s;
+        }
+        return out;
+    }
+
+    /** Registered MCP servers, optionally filtered by status. */
+    @SuppressWarnings("unchecked")
+    public List<Map<String, Object>> mcpServers(String status) {
+        String path = "/v1/mcp-servers" + (status != null && !status.isBlank() ? "?status=" + URLEncoder.encode(status, StandardCharsets.UTF_8) : "");
+        Map<String, Object> resp = parseObject(get(path));
+        List<Map<String, Object>> items = (List<Map<String, Object>>) resp.get("items");
+        return items != null ? items : List.of();
+    }
+
+    /** Registers an MCP server with its tool catalogue. */
+    public Map<String, Object> registerMcpServer(Map<String, Object> server) {
+        return parseObject(post("/v1/mcp-servers", server));
+    }
+
+    /** Submits an MCP server for approval. */
+    public Map<String, Object> submitMcpServer(String idOrSlug, List<String> tools, String note) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        if (tools != null) body.put("tools", tools);
+        if (note != null) body.put("note", note);
+        return parseObject(post("/v1/mcp-servers/" + Gateway.pathEscape(idOrSlug) + "/submit", body));
+    }
+
+    /** Usage metrics (calls, blocks, errors, latency, cost) per tool and agent for one MCP server. */
+    public Map<String, Object> mcpUsage(String idOrSlug, int hours) {
+        return parseObject(get("/v1/mcp-servers/" + Gateway.pathEscape(idOrSlug) + "/usage?hours=" + Math.max(1, hours)));
     }
 }

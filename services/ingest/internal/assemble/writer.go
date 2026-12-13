@@ -38,9 +38,9 @@ func (w *Writer) Add(table string, rows ...any) {
 	}
 	w.mu.Lock()
 	w.buf[table] = append(w.buf[table], rows...)
+	w.pending.Add(int64(len(rows)))
 	n := len(w.buf[table])
 	w.mu.Unlock()
-	w.pending.Add(int64(len(rows)))
 	if n >= 10_000 {
 		select {
 		case w.kick <- struct{}{}:
@@ -49,20 +49,26 @@ func (w *Writer) Add(table string, rows ...any) {
 	}
 }
 
-// Flush writes everything buffered now.
+const maxInsertChunk = 10_000
+
+// Flush writes everything buffered now in bounded chunks.
 func (w *Writer) Flush(ctx context.Context) {
 	w.mu.Lock()
 	batch := w.buf
 	w.buf = map[string][]any{}
 	w.mu.Unlock()
 	for table, rows := range batch {
-		if err := w.sink.Insert(ctx, table, rows); err != nil {
-			w.Failed.Add(int64(len(rows)))
-			w.log.Error("telemetry insert failed", "table", table, "rows", len(rows), "error", err)
-		} else {
-			w.Written.Add(int64(len(rows)))
+		for i := 0; i < len(rows); i += maxInsertChunk {
+			j := min(i+maxInsertChunk, len(rows))
+			chunk := rows[i:j]
+			if err := w.sink.Insert(ctx, table, chunk); err != nil {
+				w.Failed.Add(int64(len(chunk)))
+				w.log.Error("telemetry insert failed", "table", table, "rows", len(chunk), "error", err)
+			} else {
+				w.Written.Add(int64(len(chunk)))
+			}
+			w.pending.Add(-int64(len(chunk)))
 		}
-		w.pending.Add(-int64(len(rows)))
 	}
 }
 
@@ -72,7 +78,9 @@ func (w *Writer) Run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			w.Flush(context.Background())
+			fctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			w.Flush(fctx)
+			cancel()
 			return
 		case <-t.C:
 			w.Flush(ctx)

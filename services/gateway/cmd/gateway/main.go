@@ -88,18 +88,26 @@ func main() {
 		log.Warn("PROVIDER_PASSTHROUGH=true: tenants that opt in may send their own provider keys; agents then hold provider credentials")
 	}
 
+	certFile, keyFile := os.Getenv("TLS_CERT_FILE"), os.Getenv("TLS_KEY_FILE")
+	if (certFile == "") != (keyFile == "") {
+		log.Error("configuration error", "error", "TLS_CERT_FILE and TLS_KEY_FILE must both be set or both empty")
+		os.Exit(2)
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	go store.Run(ctx, cfg.BundleRefresh, cfg.DirectoryRefresh)
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	defer bgCancel()
+	go store.Run(bgCtx, cfg.BundleRefresh, cfg.DirectoryRefresh)
 	sinkDone := make(chan struct{})
 	mcpDone := make(chan struct{})
-	go func() { sink.Run(ctx); close(sinkDone) }()
-	go func() { mcpSink.Run(ctx); close(mcpDone) }()
+	go func() { sink.Run(bgCtx); close(sinkDone) }()
+	go func() { mcpSink.Run(bgCtx); close(mcpDone) }()
 
 	public := &http.Server{Addr: cfg.ListenAddr, Handler: srv.Public(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
 	internal := &http.Server{Addr: cfg.InternalListenAddr, Handler: srv.Internal(), ReadHeaderTimeout: 10 * time.Second}
 	errc := make(chan error, 2)
-	go func() { errc <- serve(public, os.Getenv("TLS_CERT_FILE"), os.Getenv("TLS_KEY_FILE")) }()
+	go func() { errc <- serve(public, certFile, keyFile) }()
 	go func() { errc <- internal.ListenAndServe() }()
 	log.Info("gateway listening", "public", cfg.ListenAddr, "internal", cfg.InternalListenAddr, "events", sink.Enabled(), "fga", f.Configured(), "fga_required", cfg.OpenFGARequired,
 		"vault", cfg.Vault.Addr != "", "provider_passthrough", cfg.ProviderPassthrough, "stream_output_check", cfg.StreamOutputCheck)
@@ -114,7 +122,8 @@ func main() {
 	defer cancel()
 	_ = public.Shutdown(shutdown)
 	_ = internal.Shutdown(shutdown)
-	stop()
+	// Cancel background loops only after HTTP servers finish draining in-flight requests.
+	bgCancel()
 	<-sinkDone
 	<-mcpDone
 	log.Info("gateway stopped")

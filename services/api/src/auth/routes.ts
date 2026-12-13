@@ -4,7 +4,7 @@ import { config } from '../config.js';
 import { withTenant, withTx, one, many, type Db } from '../db/pool.js';
 import { hashPassword, randomToken, sha256, verifyPassword, safeEqual } from '../lib/crypto.js';
 import { badRequest, forbidden, unauthorized, notFound } from '../lib/errors.js';
-import { uuidv7 } from '../lib/uuid.js';
+import { isUuid, uuidv7 } from '../lib/uuid.js';
 import { parse } from '../http/context.js';
 import { audit } from '../services/audit.js';
 import { issueAccessToken, verifyIdpToken } from './tokens.js';
@@ -13,6 +13,10 @@ import { brand } from '../brand.js';
 
 const REFRESH_COOKIE = 'platform_refresh';
 const MAX_FAILED = 5;
+// Constant-time dummy hash used when a login email does not exist so timing does not leak account existence.
+let dummyHashPromise: Promise<string> | undefined;
+const dummyHash = () => (dummyHashPromise ??= hashPassword('dummy-timing-equalisation-password'));
+const cookieSecure = () => config().COOKIE_SECURE === 'true' || (config().COOKIE_SECURE !== 'false' && config().NODE_ENV === 'production');
 
 async function tenantBySlug(slug: string | undefined) {
   const s = slug ?? config().DEFAULT_TENANT_SLUG;
@@ -42,7 +46,7 @@ async function issueSession(db: Db, tenantId: string, user: any, reply: any, fam
   );
   reply.setCookie(REFRESH_COOKIE, `${tenantId}.${refresh}`, {
     httpOnly: true, sameSite: 'strict', path: '/v1/auth', maxAge: ttl,
-    secure: config().COOKIE_SECURE !== 'false' && config().NODE_ENV === 'production'
+    secure: cookieSecure()
   });
   return { access_token: access, token_type: 'Bearer', expires_in: config().AUTH_ACCESS_TTL_SECONDS, user: publicUser(user, roles) };
 }
@@ -70,35 +74,53 @@ export function authRoutes(r: Router) {
     if (!config().LOCAL_AUTH_ENABLED) throw forbidden('Local sign-in is disabled; use single sign-on');
     const b = parse(z.object({ tenant: z.string().optional(), email: z.string().email(), password: z.string().min(1).max(512) }), ctx.req.body, 'body');
     const t = await tenantBySlug(b.tenant);
-    return withTenant(t.tenant_id, async (db) => {
+    // Return a result object instead of throwing inside withTenant so failed-login counters
+    // and audit events actually commit rather than getting rolled back.
+    const outcome = await withTenant(t.tenant_id, async (db) => {
       const u = await one(db, `SELECT * FROM app_user WHERE tenant_id = $1 AND lower(email) = lower($2) AND auth_provider = 'local'`, [t.tenant_id, b.email]);
-      const fail = async () => {
+      const recordFail = async () => {
         if (u) await db.query(`UPDATE app_user SET failed_logins = failed_logins + 1,
           locked_until = CASE WHEN failed_logins + 1 >= $2 THEN now() + interval '15 minutes' ELSE locked_until END WHERE user_id = $1`, [u.user_id, MAX_FAILED]);
         await audit(db, t.tenant_id, { type: 'user', id: u?.user_id ?? 'unknown' }, { action: 'auth.login_failed', payload: { email_hash: sha256(b.email.toLowerCase()) }, ip: ctx.req.ip });
-        return unauthorized('Email or password is incorrect');
+        return { ok: false as const, err: unauthorized('Email or password is incorrect') };
       };
-      if (!u || u.status !== 'active' || !u.password_hash) throw await fail();
-      if (u.locked_until && new Date(u.locked_until) > new Date()) throw unauthorized('Account is temporarily locked after failed attempts');
-      if (!(await verifyPassword(b.password, u.password_hash))) throw await fail();
+      if (!u || u.status !== 'active' || !u.password_hash) {
+        await verifyPassword(b.password, await dummyHash()).catch(() => false);
+        return recordFail();
+      }
+      if (u.locked_until && new Date(u.locked_until) > new Date()) {
+        await verifyPassword(b.password, await dummyHash()).catch(() => false);
+        await audit(db, t.tenant_id, { type: 'user', id: u.user_id }, { action: 'auth.login_locked', payload: { email_hash: sha256(b.email.toLowerCase()) }, ip: ctx.req.ip });
+        return { ok: false as const, err: unauthorized('Email or password is incorrect') };
+      }
+      if (!(await verifyPassword(b.password, u.password_hash))) return recordFail();
       await db.query(`UPDATE app_user SET failed_logins = 0, locked_until = NULL, last_login_at = now() WHERE user_id = $1`, [u.user_id]);
       await audit(db, t.tenant_id, { type: 'user', id: u.user_id, name: u.display_name }, { action: u.is_break_glass ? 'auth.break_glass_login' : 'auth.login', ip: ctx.req.ip });
-      return issueSession(db, t.tenant_id, u, ctx.reply);
+      return { ok: true as const, session: await issueSession(db, t.tenant_id, u, ctx.reply) };
     });
+    if (!outcome.ok) throw outcome.err;
+    return outcome.session;
   }, { public: true });
 
   // Exchange an IdP token (OIDC authorization code + PKCE done in the console) for a session.
   r.route('POST', '/v1/auth/oidc/exchange', null, async (ctx) => {
     const b = parse(z.object({ tenant: z.string().optional(), id_token: z.string().min(20) }), ctx.req.body, 'body');
-    const claims = await verifyIdpToken(b.id_token);
     const t = await tenantBySlug(b.tenant);
-    const email = String(claims.email ?? claims.preferred_username ?? claims.upn ?? '');
+    const tenantMeta = await withTx((db) => one(db, `SELECT oidc_issuer, oidc_tenant_claim FROM tenant WHERE tenant_id = $1`, [t.tenant_id]));
+    const claims = await verifyIdpToken(b.id_token, tenantMeta?.oidc_issuer || undefined);
+    const email = String(claims.email ?? claims.preferred_username ?? claims.upn ?? '').trim().toLowerCase();
     if (!email) throw unauthorized('Identity token has no email claim');
-    const sub = String(claims.oid ?? claims.sub);
+    const rawSub = claims.oid ?? claims.sub;
+    if (typeof rawSub !== 'string' || !rawSub.trim()) throw unauthorized('Identity token has no subject claim');
+    const sub = rawSub.trim();
     return withTenant(t.tenant_id, async (db) => {
-      const tenant = await one(db, `SELECT oidc_tenant_claim FROM tenant WHERE tenant_id = $1`, [t.tenant_id]);
-      if (tenant?.oidc_tenant_claim && claims.tid !== tenant.oidc_tenant_claim) throw unauthorized('Identity belongs to another directory');
-      let u = await one(db, `SELECT * FROM app_user WHERE tenant_id = $1 AND (external_id = $2 OR lower(email) = lower($3)) ORDER BY external_id = $2 DESC LIMIT 1`, [t.tenant_id, sub, email]);
+      if (tenantMeta?.oidc_tenant_claim && claims.tid !== tenantMeta.oidc_tenant_claim) throw unauthorized('Identity belongs to another directory');
+      // First look up by immutable external_id; only fall back to email matching for verified
+      // non-local, non-break-glass accounts so SSO cannot hijack local break-glass admins.
+      let u = await one(db, `SELECT * FROM app_user WHERE tenant_id = $1 AND external_id = $2`, [t.tenant_id, sub]);
+      if (!u && claims.email_verified !== false) {
+        u = await one(db, `SELECT * FROM app_user WHERE tenant_id = $1 AND lower(email) = lower($2) AND auth_provider <> 'local' AND is_break_glass = false`, [t.tenant_id, email]);
+      }
       if (!u) {
         // Just-in-time provisioning with the default role (SCIM is the managed path).
         u = await one(db, `INSERT INTO app_user (tenant_id, email, display_name, auth_provider, external_id) VALUES ($1,$2,$3,'oidc',$4) RETURNING *`,
@@ -122,44 +144,63 @@ export function authRoutes(r: Router) {
     const raw = ctx.req.cookies[REFRESH_COOKIE];
     if (!raw || !raw.includes('.')) throw unauthorized('No session');
     const [tenantId, token] = [raw.slice(0, raw.indexOf('.')), raw.slice(raw.indexOf('.') + 1)];
-    return withTenant(tenantId, async (db) => {
-      const rt = await one(db, `SELECT * FROM refresh_token WHERE token_hash = $1`, [sha256(token)]);
-      if (!rt) throw unauthorized('Session expired');
+    if (!isUuid(tenantId) || !token) throw unauthorized('No session');
+    const activeTenant = await withTx((db) => one(db, `SELECT 1 FROM tenant WHERE tenant_id = $1 AND status = 'active'`, [tenantId]));
+    if (!activeTenant) throw unauthorized('Unknown or suspended tenant');
+    // Return error sentinel from withTenant so family revocation commits on reuse detection.
+    const outcome = await withTenant(tenantId, async (db) => {
+      const rt = await one(db, `SELECT * FROM refresh_token WHERE token_hash = $1 FOR UPDATE`, [sha256(token)]);
+      if (!rt) return { ok: false as const, err: unauthorized('Session expired') };
       if (rt.revoked_at) {
         await db.query(`UPDATE refresh_token SET revoked_at = now() WHERE family_id = $1 AND revoked_at IS NULL`, [rt.family_id]);
-        throw unauthorized('Session was revoked');
+        await audit(db, tenantId, { type: 'user', id: rt.user_id }, { action: 'auth.refresh_reuse_detected', payload: { family_id: rt.family_id }, ip: ctx.req.ip });
+        return { ok: false as const, err: unauthorized('Session was revoked') };
       }
-      if (new Date(rt.expires_at) < new Date()) throw unauthorized('Session expired');
-      await db.query(`UPDATE refresh_token SET revoked_at = now() WHERE token_id = $1`, [rt.token_id]);
+      if (new Date(rt.expires_at) < new Date()) return { ok: false as const, err: unauthorized('Session expired') };
+      await db.query(`UPDATE refresh_token SET revoked_at = now() WHERE token_id = $1 AND revoked_at IS NULL`, [rt.token_id]);
       const u = await one(db, `SELECT * FROM app_user WHERE user_id = $1 AND status = 'active'`, [rt.user_id]);
-      if (!u) throw unauthorized('Account disabled');
-      return issueSession(db, tenantId, u, ctx.reply, rt.family_id);
+      if (!u) return { ok: false as const, err: unauthorized('Account disabled') };
+      return { ok: true as const, session: await issueSession(db, tenantId, u, ctx.reply, rt.family_id) };
     });
+    if (!outcome.ok) throw outcome.err;
+    return outcome.session;
   }, { public: true });
 
   r.route('POST', '/v1/auth/logout', null, async (ctx) => {
     const raw = ctx.req.cookies[REFRESH_COOKIE];
     if (raw?.includes('.')) {
       const tenantId = raw.slice(0, raw.indexOf('.'));
-      await withTenant(tenantId, (db) => db.query(`UPDATE refresh_token SET revoked_at = now() WHERE token_hash = $1`, [sha256(raw.slice(raw.indexOf('.') + 1))])).catch(() => undefined);
+      const token = raw.slice(raw.indexOf('.') + 1);
+      if (isUuid(tenantId) && token) {
+        await withTenant(tenantId, async (db) => {
+          const rt = await one(db, `SELECT family_id FROM refresh_token WHERE token_hash = $1`, [sha256(token)]);
+          if (rt) await db.query(`UPDATE refresh_token SET revoked_at = now() WHERE family_id = $1 AND revoked_at IS NULL`, [rt.family_id]);
+        }).catch(() => undefined);
+      }
     }
-    ctx.reply.clearCookie(REFRESH_COOKIE, { path: '/v1/auth' });
+    ctx.reply.clearCookie(REFRESH_COOKIE, { path: '/v1/auth', httpOnly: true, sameSite: 'strict', secure: cookieSecure() });
     return undefined;
   }, { public: true });
 
   // OAuth 2.0 client credentials (section 9.1) for automation, SCIM and CI.
   r.route('POST', '/v1/oauth/token', null, async (ctx) => {
     const b = parse(z.object({ grant_type: z.literal('client_credentials'), client_id: z.string(), client_secret: z.string() }), ctx.req.body, 'body');
+    const tenantId = b.client_id.split('.')[0];
+    if (!isUuid(tenantId)) throw unauthorized('Invalid client credentials');
+    const secretDigest = sha256(b.client_secret);
     const c = await withTx(async (db) => {
-      // client_id embeds the tenant id: <tenant uuid>.<random>
-      const tenantId = b.client_id.split('.')[0];
       await db.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
-      return one(db, `SELECT * FROM api_client WHERE client_id = $1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())`, [b.client_id]);
+      return one(db, `SELECT c.* FROM api_client c
+        JOIN tenant t ON t.tenant_id = c.tenant_id
+        WHERE c.client_id = $1 AND t.status = 'active' AND c.revoked_at IS NULL AND (c.expires_at IS NULL OR c.expires_at > now())`, [b.client_id]);
     }).catch(() => undefined);
-    if (!c || !safeEqual(c.secret_hash, sha256(b.client_secret))) throw unauthorized('Invalid client credentials');
+    if (!c || !safeEqual(c.secret_hash, secretDigest)) throw unauthorized('Invalid client credentials');
+    const scopes: string[] = Array.isArray(c.scopes) ? c.scopes : [];
+    // Prevent SCIM-scoped clients (which may hold tenant_admin for provisioning) from minting general API JWTs.
+    if (scopes.includes('scim')) throw forbidden('SCIM clients must authenticate directly to /scim/v2 with their API key');
     await withTenant(c.tenant_id, (db) => db.query(`UPDATE api_client SET last_used_at = now() WHERE client_id = $1`, [c.client_id]));
     const roles: RoleGrant[] = c.roles.map((role: Role) => ({ role, bu_ids: c.bu_ids }));
-    const token = await issueAccessToken(c.client_id, { tid: c.tenant_id, kind: 'client', name: c.name, roles }, 3600);
+    const token = await issueAccessToken(c.client_id, { tid: c.tenant_id, kind: 'client', name: c.name, roles, scopes }, 3600);
     return { access_token: token, token_type: 'Bearer', expires_in: 3600 };
   }, { public: true });
 
@@ -185,7 +226,7 @@ export function authRoutes(r: Router) {
 export async function createLocalUser(db: Db, tenantId: string, email: string, name: string, password: string, roles: Role[], breakGlass = false) {
   if (password.length < 14) throw badRequest('Password must be at least 14 characters');
   const u = await one(db, `INSERT INTO app_user (tenant_id, email, display_name, auth_provider, password_hash, is_break_glass)
-                           VALUES ($1,$2,$3,'local',$4,$5) RETURNING *`, [tenantId, email, name, await hashPassword(password), breakGlass]);
+                           VALUES ($1,$2,$3,'local',$4,$5) RETURNING *`, [tenantId, email.trim().toLowerCase(), name, await hashPassword(password), breakGlass]);
   for (const role of roles) {
     if (!ROLES.includes(role)) throw badRequest(`Unknown role ${role}`);
     await db.query(`INSERT INTO user_role (tenant_id, user_id, role) VALUES ($1,$2,$3)`, [tenantId, u.user_id, role]);

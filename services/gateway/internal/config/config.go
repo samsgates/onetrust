@@ -78,6 +78,9 @@ type Config struct {
 	// MCPRegistryEndpoints lets the gateway call a registered server at the endpoint URL in the
 	// signed bundle when MCP_SERVERS does not name it. On by default; MCP_SERVERS always wins.
 	MCPRegistryEndpoints bool
+	// MCPRegistryPublicOnly blocks private/loopback registry MCP endpoints (enabled by Load unless
+	// ALLOW_PRIVATE_MCP_ENDPOINTS=true).
+	MCPRegistryPublicOnly bool
 }
 
 // VaultSettings configure per-tenant provider keys from HashiCorp Vault (KV v2).
@@ -107,7 +110,7 @@ func env(k, d string) string {
 
 func dur(k string, def time.Duration) time.Duration {
 	if v := os.Getenv(k); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
 			return d
 		}
 	}
@@ -150,8 +153,9 @@ func Load() (*Config, error) {
 		MCPAuthEnv:           map[string]string{},
 		ProviderPassthrough:  env("PROVIDER_PASSTHROUGH", "false") == "true",
 		OpenFGARequired:      env("OPENFGA_REQUIRED", "false") == "true",
-		StreamOutputCheck:    env("STREAM_OUTPUT_CHECK", "window"),
-		MCPRegistryEndpoints: env("MCP_REGISTRY_ENDPOINTS", "true") == "true",
+		StreamOutputCheck:     env("STREAM_OUTPUT_CHECK", "window"),
+		MCPRegistryEndpoints:  env("MCP_REGISTRY_ENDPOINTS", "true") == "true",
+		MCPRegistryPublicOnly: env("ALLOW_PRIVATE_MCP_ENDPOINTS", "false") != "true",
 		Vault: VaultSettings{
 			Addr: strings.TrimRight(env("VAULT_ADDR", ""), "/"), Token: env("VAULT_TOKEN", ""), Namespace: env("VAULT_NAMESPACE", ""),
 			Mount: env("VAULT_KV_MOUNT", "secret"), Path: env("VAULT_PROVIDER_PATH", "agent-gateway/providers"),
@@ -176,8 +180,8 @@ func Load() (*Config, error) {
 		c.BundlePublicKeyPEM = string(b)
 	}
 	mb, err := strconv.ParseInt(env("MAX_BODY_BYTES", "10485760"), 10, 64)
-	if err != nil {
-		return nil, fmt.Errorf("MAX_BODY_BYTES: %w", err)
+	if err != nil || mb <= 0 {
+		return nil, fmt.Errorf("MAX_BODY_BYTES must be a positive integer")
 	}
 	c.MaxBodyBytes = mb
 	if raw := os.Getenv("GATEWAY_UPSTREAMS_JSON"); raw != "" {

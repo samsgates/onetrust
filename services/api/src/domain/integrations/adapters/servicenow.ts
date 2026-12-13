@@ -7,6 +7,11 @@ async function auth(ctx: AdapterContext): Promise<Record<string, string>> {
   if (c.username && c.password) return { authorization: `Basic ${Buffer.from(`${c.username}:${c.password}`).toString('base64')}` };
   return { authorization: `Bearer ${c.token ?? c.access_token}` };
 }
+const safeTable = (name: unknown): string => {
+  const s = String(name ?? '').trim();
+  if (!/^[a-zA-Z0-9_]{1,128}$/.test(s)) throw new Error(`Invalid ServiceNow table name '${s}'`);
+  return s;
+};
 const base = (ctx: AdapterContext) => String(ctx.config.instance_url).replace(/\/+$/, '');
 const snTime = (d: Date) => d.toISOString().replace('T', ' ').slice(0, 19);
 
@@ -29,9 +34,9 @@ export const servicenow: Adapter = {
     return { ok: true, detail: 'Authenticated to the Table API' };
   },
   async discover(ctx) {
-    const table = ctx.config.agent_table ?? 'sn_aia_agent';
+    const table = safeTable(ctx.config.agent_table ?? 'sn_aia_agent');
     const out = [];
-    for (let offset = 0; ; offset += 500) {
+    for (let offset = 0; offset < 250_000; offset += 500) {
       const j = await ctx.http.json(`${base(ctx)}/api/now/table/${table}?sysparm_limit=500&sysparm_offset=${offset}&sysparm_display_value=false&sysparm_fields=sys_id,name,description,active,sys_created_by,sys_updated_on,role,proficiency`, { headers: await auth(ctx) });
       for (const r of j.result ?? []) out.push({ platform: 'servicenow', platform_agent_id: r.sys_id, name: r.name, description: r.description || r.role || '', creator: r.sys_created_by, status: r.active === 'true' ? 'active' : 'inactive', raw: r });
       if ((j.result ?? []).length < 500) break;
@@ -39,6 +44,7 @@ export const servicenow: Adapter = {
     return out;
   },
   async evidence(ctx, object) {
+    const table = safeTable(object);
     const mapping = ctx.mappings[object] ?? DEFAULT_MAPPINGS[object];
     if (!mapping) throw new Error(`No field mapping for ${object}; configure one in Integrations`);
     const since = new Date(String(ctx.highWaterMark[object] ?? ctx.since?.toISOString() ?? new Date(Date.now() - 7 * 86400_000).toISOString()));
@@ -46,7 +52,7 @@ export const servicenow: Adapter = {
     const records: EvidenceRecord[] = [];
     let hwm = since.toISOString();
     for (let offset = 0; offset < 200_000; offset += 1000) {
-      const j = await ctx.http.json(`${base(ctx)}/api/now/table/${object}?sysparm_query=${encodeURIComponent(q)}&sysparm_limit=1000&sysparm_offset=${offset}&sysparm_display_value=false&sysparm_exclude_reference_link=true`, { headers: await auth(ctx) });
+      const j = await ctx.http.json(`${base(ctx)}/api/now/table/${table}?sysparm_query=${encodeURIComponent(q)}&sysparm_limit=1000&sysparm_offset=${offset}&sysparm_display_value=false&sysparm_exclude_reference_link=true`, { headers: await auth(ctx) });
       const rows = j.result ?? [];
       for (const r of rows) {
         const rec = applyMapping(r, mapping, { system: 'servicenow', object });
@@ -54,8 +60,11 @@ export const servicenow: Adapter = {
         // Agent hint: work notes or a custom field may carry the agent's platform id.
         rec.agent_hint = r.u_ai_agent || r.sys_updated_by;
         records.push(rec);
-        const upd = new Date(String(r.sys_updated_on).replace(' ', 'T') + 'Z').toISOString();
-        if (upd > hwm) hwm = upd;
+        const updDate = new Date(String(r.sys_updated_on ?? '').replace(' ', 'T') + 'Z');
+        if (!Number.isNaN(updDate.getTime())) {
+          const upd = updDate.toISOString();
+          if (upd > hwm) hwm = upd;
+        }
       }
       if (rows.length < 1000) break;
     }
@@ -64,8 +73,8 @@ export const servicenow: Adapter = {
   async act(ctx, req) {
     const h = { ...(await auth(ctx)), 'content-type': 'application/json' };
     if (['pause', 'resume', 'kill', 'retire'].includes(req.action_type) && req.agent.platform_agent_id) {
-      const table = ctx.config.agent_table ?? 'sn_aia_agent';
-      await ctx.http.json(`${base(ctx)}/api/now/table/${table}/${req.agent.platform_agent_id}`, { method: 'PATCH', headers: h, body: JSON.stringify({ active: req.action_type === 'resume' }) });
+      const table = safeTable(ctx.config.agent_table ?? 'sn_aia_agent');
+      await ctx.http.json(`${base(ctx)}/api/now/table/${table}/${encodeURIComponent(req.agent.platform_agent_id)}`, { method: 'PATCH', headers: h, body: JSON.stringify({ active: req.action_type === 'resume' }) });
       return { external_ref: req.agent.platform_agent_id, external_status: req.action_type === 'resume' ? 'active' : 'inactive' };
     }
     const table = req.params.ticket_type === 'incident' ? 'incident' : 'change_request';

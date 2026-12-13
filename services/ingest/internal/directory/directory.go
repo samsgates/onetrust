@@ -62,27 +62,42 @@ func (f *flexNum) UnmarshalJSON(b []byte) error {
 	return err
 }
 
+// flexPrice accepts numeric or string-encoded prices from Postgres, defaulting NULL/empty to 0.
+type flexPrice float64
+
+func (f *flexPrice) UnmarshalJSON(b []byte) error {
+	s := strings.Trim(string(b), `"`)
+	if s == "null" || s == "" {
+		*f = 0
+		return nil
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	*f = flexPrice(v)
+	return err
+}
+
 type Model struct {
-	Provider    string  `json:"provider"`
-	Name        string  `json:"name"`
-	InputPer1K  flexNum `json:"input_price_per_1k"`
-	OutputPer1K flexNum `json:"output_price_per_1k"`
+	Provider    string    `json:"provider"`
+	Name        string    `json:"name"`
+	InputPer1K  flexPrice `json:"input_price_per_1k"`
+	OutputPer1K flexPrice `json:"output_price_per_1k"`
 }
 
 type Tenant struct {
-	TenantID string
-	Agents   map[string]*Agent // by id
-	bySlug   map[string]*Agent
-	byPlat   map[string]*Agent // platform agent id
-	byIdent  map[string]*Agent
-	byFP     map[string]*Agent
-	byPrefix map[string]*Agent
-	models   map[string]Model
+	TenantID   string
+	Agents     map[string]*Agent // by id
+	bySlug     map[string]*Agent
+	byPlat     map[string]*Agent // platform agent id
+	byIdent    map[string]*Agent
+	byFP       map[string]*Agent
+	byPrefix   map[string][]*Agent
+	models     map[string]Model
+	byProvMod  map[string]Model
 }
 
 func build(tenantID string, agents []Agent, models []Model) *Tenant {
 	t := &Tenant{TenantID: tenantID, Agents: map[string]*Agent{}, bySlug: map[string]*Agent{}, byPlat: map[string]*Agent{}, byIdent: map[string]*Agent{},
-		byFP: map[string]*Agent{}, byPrefix: map[string]*Agent{}, models: map[string]Model{}}
+		byFP: map[string]*Agent{}, byPrefix: map[string][]*Agent{}, models: map[string]Model{}, byProvMod: map[string]Model{}}
 	for i := range agents {
 		a := &agents[i]
 		t.Agents[a.AgentID] = a
@@ -99,11 +114,14 @@ func build(tenantID string, agents []Agent, models []Model) *Tenant {
 			}
 		}
 		for _, k := range a.Keys {
-			t.byPrefix[k.Prefix] = a
+			t.byPrefix[k.Prefix] = append(t.byPrefix[k.Prefix], a)
 		}
 	}
 	for _, m := range models {
 		t.models[m.Name] = m
+		if m.Provider != "" {
+			t.byProvMod[strings.ToLower(m.Provider)+"|"+m.Name] = m
+		}
 	}
 	return t
 }
@@ -176,14 +194,30 @@ func (t *Tenant) Delegates(parent, agent *Agent) bool {
 	return false
 }
 
+func isModelBoundary(b byte) bool {
+	return b == '-' || b == ':' || b == '@' || b == '.' || b == '/'
+}
+
+// CostFor prices tokens with the tenant's model table, preferring an exact (provider, model)
+// match before falling back to model name and delimiter-bounded dated prefixes.
+func (t *Tenant) CostFor(provider, model string, in, out uint64) float64 {
+	if provider != "" {
+		if m, ok := t.byProvMod[strings.ToLower(provider)+"|"+model]; ok {
+			return float64(in)/1000*float64(m.InputPer1K) + float64(out)/1000*float64(m.OutputPer1K)
+		}
+	}
+	return t.Cost(model, in, out)
+}
+
 // Cost prices tokens with the tenant's model table (USD per 1,000 tokens).
 func (t *Tenant) Cost(model string, in, out uint64) float64 {
 	m, ok := t.models[model]
 	if !ok {
-		// Providers often return dated model names (gpt-4.1-2025-04-14): try the longest known prefix.
+		// Providers often return dated model names (gpt-4.1-2025-04-14): try the longest
+		// delimiter-bounded prefix so "gpt-4" never matches "gpt-4o".
 		best := ""
 		for name := range t.models {
-			if strings.HasPrefix(model, name) && len(name) > len(best) {
+			if len(model) > len(name) && strings.HasPrefix(model, name) && isModelBoundary(model[len(name)]) && len(name) > len(best) {
 				best = name
 			}
 		}
@@ -205,7 +239,15 @@ type Directory struct {
 }
 
 func New(api, token string, log *slog.Logger) *Directory {
-	d := &Directory{api: api, token: token, http: &http.Client{Timeout: 20 * time.Second}, log: log}
+	d := &Directory{
+		api:   api,
+		token: token,
+		http: &http.Client{
+			Timeout:       20 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+		log: log,
+	}
 	empty := map[string]*Tenant{}
 	d.tenants.Store(&empty)
 	return d
@@ -233,16 +275,17 @@ func (d *Directory) AuthenticateKey(key string) (*Tenant, *Agent) {
 	sum := sha256.Sum256([]byte(secret))
 	dig := hex.EncodeToString(sum[:])
 	for _, t := range *d.tenants.Load() {
-		a := t.byPrefix[prefix]
-		if a == nil {
+		candidates := t.byPrefix[prefix]
+		if len(candidates) == 0 {
 			continue
 		}
-		for _, k := range a.Keys {
-			if k.Prefix == prefix && subtle.ConstantTimeCompare([]byte(k.SHA256), []byte(dig)) == 1 {
-				return t, a
+		for _, a := range candidates {
+			for _, k := range a.Keys {
+				if k.Prefix == prefix && subtle.ConstantTimeCompare([]byte(k.SHA256), []byte(dig)) == 1 {
+					return t, a
+				}
 			}
 		}
-		return nil, nil
 	}
 	return nil, nil
 }

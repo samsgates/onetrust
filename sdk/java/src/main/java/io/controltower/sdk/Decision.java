@@ -27,9 +27,13 @@ public final class Decision {
     public boolean allowed() { return PROCEEDS.contains(decision); }
 
     Decision copyWith(String newDecision, List<String> newReasons) {
+        return copyWith(newDecision, newReasons, approval);
+    }
+
+    Decision copyWith(String newDecision, List<String> newReasons, Approval newApproval) {
         Decision d = new Decision();
-        d.decisionId = decisionId; d.decision = newDecision; d.reasons = newReasons; d.targetModel = targetModel;
-        d.redactedContent = redactedContent; d.redactEntities = redactEntities; d.approval = approval; d.retryAfterS = retryAfterS;
+        d.decisionId = decisionId; d.decision = newDecision; d.reasons = newReasons == null ? List.of() : newReasons; d.targetModel = targetModel;
+        d.redactedContent = redactedContent; d.redactEntities = redactEntities; d.approval = newApproval; d.retryAfterS = retryAfterS;
         d.bundleRevision = bundleRevision; d.delegation = delegation;
         return d;
     }
@@ -41,7 +45,9 @@ public final class Decision {
         return d;
     }
 
-    @Override public String toString() { return decision + (reasons.isEmpty() ? "" : ": " + String.join("; ", reasons)); }
+    @Override public String toString() {
+        return decision + (reasons == null || reasons.isEmpty() ? "" : ": " + String.join("; ", reasons));
+    }
 
     /** An approval hold: the call waits for a person. */
     @JsonIgnoreProperties(ignoreUnknown = true)
@@ -52,7 +58,13 @@ public final class Decision {
         @JsonProperty("route") public String route;
         @JsonProperty("timeout_s") public Integer timeoutS;
         @JsonProperty("on_timeout") public String onTimeout;
-        @JsonProperty("extra") public Map<String, Object> extra;
+
+        Approval withStatus(String newStatus) {
+            Approval a = new Approval();
+            a.required = required; a.requestId = requestId; a.status = newStatus;
+            a.route = route; a.timeoutS = timeoutS; a.onTimeout = onTimeout;
+            return a;
+        }
     }
 
     /** The delegation the gateway checked. */

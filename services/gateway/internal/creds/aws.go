@@ -103,14 +103,19 @@ func SignV4(req *http.Request, body []byte, c AWSCredentials, region, service st
 		ch.WriteString(n + ":" + hdrs[n] + "\n")
 	}
 	signed := strings.Join(names, ";")
-	// Canonical URI: the path as sent, with each segment encoded again (non-S3 services).
-	path := req.URL.EscapedPath()
+	// Canonical URI: decode each path segment and encode once for S3, twice for all other
+	// AWS services (e.g. Bedrock model IDs containing ':').
+	path := req.URL.Path
 	if path == "" {
 		path = "/"
 	}
 	segs := strings.Split(path, "/")
 	for i, s := range segs {
-		segs[i] = uriEncode(s, false)
+		enc := uriEncode(s, false)
+		if service != "s3" {
+			enc = uriEncode(enc, false)
+		}
+		segs[i] = enc
 	}
 	canonURI := strings.Join(segs, "/")
 	// Canonical query string: sorted, encoded.

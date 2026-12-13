@@ -1,4 +1,5 @@
 import { badRequest } from './errors.js';
+import { isUuid } from './uuid.js';
 
 /**
  * Small filter expression language (section 9.1), compiled to parameterised SQL.
@@ -69,58 +70,73 @@ export function compileFilter(
   };
   const bind = (v: unknown, spec: FieldSpec) => {
     if (v === null) throw badRequest('Use eq null / ne null only');
-    if (spec.type === 'number' && typeof v !== 'number') throw badRequest(`Field expects a number`);
+    if (spec.type === 'number' && (typeof v !== 'number' || !Number.isFinite(v))) throw badRequest('Field expects a number');
+    if (spec.type === 'bool' && typeof v !== 'boolean') throw badRequest('Field expects a boolean');
+    if (spec.type === 'uuid' && (typeof v !== 'string' || !isUuid(v))) throw badRequest('Field expects a UUID');
+    if (spec.type === 'date' && (typeof v !== 'string' || Number.isNaN(Date.parse(v)))) throw badRequest('Field expects a valid date');
     params.push(v);
     const cast = spec.type === 'uuid' ? '::uuid' : spec.type === 'date' ? '::timestamptz' : '';
     return `$${params.length}${cast}`;
   };
 
+  const MAX_DEPTH = 16;
+  const MAX_IN = 100;
+  let depth = 0;
+
   const term = (): string => {
-    if (kw('not')) { next(); return `NOT (${term()})`; }
-    if (peek()?.k === 'lp') {
-      next();
-      const e = expr();
-      if (next()?.k !== 'rp') throw badRequest('Missing ) in filter');
-      return `(${e})`;
-    }
-    const f = next();
-    if (!f || f.k !== 'id') throw badRequest('Expected a field name in filter');
-    const spec = fields[f.v];
-    if (!spec) throw badRequest(`Unknown filter field '${f.v}'. Allowed: ${Object.keys(fields).join(', ')}`);
-    const op = next();
-    if (!op || op.k !== 'id') throw badRequest(`Expected an operator after ${f.v}`);
-    const o = op.v.toLowerCase();
-    if (o in OPS) {
-      const v = value(spec);
-      if (v === null) {
-        if (o === 'eq') return `${spec.column} IS NULL`;
-        if (o === 'ne') return `${spec.column} IS NOT NULL`;
+    if (++depth > MAX_DEPTH) throw badRequest('Filter expression is nested too deeply');
+    try {
+      if (kw('not')) { next(); return `NOT (${term()})`; }
+      if (peek()?.k === 'lp') {
+        next();
+        const e = expr();
+        if (next()?.k !== 'rp') throw badRequest('Missing ) in filter');
+        return `(${e})`;
       }
-      if (spec.type === 'text[]') {
-        if (o !== 'eq') throw badRequest(`Only eq, contains and in apply to ${f.v}`);
-        return `${bind(v, { ...spec, type: 'text' })} = ANY(${spec.column})`;
+      const f = next();
+      if (!f || f.k !== 'id') throw badRequest('Expected a field name in filter');
+      const spec = Object.hasOwn(fields, f.v) ? fields[f.v] : undefined;
+      if (!spec) throw badRequest(`Unknown filter field '${f.v}'. Allowed: ${Object.keys(fields).join(', ')}`);
+      const op = next();
+      if (!op || op.k !== 'id') throw badRequest(`Expected an operator after ${f.v}`);
+      const o = op.v.toLowerCase();
+      if (Object.hasOwn(OPS, o)) {
+        const v = value(spec);
+        if (v === null) {
+          if (o === 'eq') return `${spec.column} IS NULL`;
+          if (o === 'ne') return `${spec.column} IS NOT NULL`;
+        }
+        if (spec.type === 'text[]') {
+          if (o !== 'eq') throw badRequest(`Only eq, contains and in apply to ${f.v}`);
+          return `${bind(v, { ...spec, type: 'text' })} = ANY(${spec.column})`;
+        }
+        return `${spec.column} ${OPS[o]} ${bind(v, spec)}`;
       }
-      return `${spec.column} ${OPS[o]} ${bind(v, spec)}`;
-    }
-    if (o === 'contains') {
-      const v = value(spec);
-      if (spec.type === 'text[]') return `${bind(v, { ...spec, type: 'text' })} = ANY(${spec.column})`;
-      params.push(`%${String(v).replace(/[\\%_]/g, (m) => `\\${m}`)}%`);
-      return `${spec.column} ILIKE $${params.length}`;
-    }
-    if (o === 'in') {
-      if (next()?.k !== 'lp') throw badRequest('Expected ( after in');
-      const vals: string[] = [];
-      for (;;) {
-        vals.push(bind(value(spec), spec));
-        const t = next();
-        if (t?.k === 'rp') break;
-        if (t?.k !== 'comma') throw badRequest('Expected , or ) in list');
+      if (o === 'contains') {
+        if (spec.type !== 'text' && spec.type !== 'text[]') throw badRequest(`Operator 'contains' only applies to text fields`);
+        const v = value(spec);
+        if (v === null) throw badRequest("Operator 'contains' does not accept null");
+        if (spec.type === 'text[]') return `${bind(v, { ...spec, type: 'text' })} = ANY(${spec.column})`;
+        params.push(`%${String(v).replace(/[\\%_]/g, (m) => `\\${m}`)}%`);
+        return `${spec.column} ILIKE $${params.length} ESCAPE '\\'`;
       }
-      if (spec.type === 'text[]') return `${spec.column} && ARRAY[${vals.join(',')}]::text[]`;
-      return `${spec.column} IN (${vals.join(',')})`;
+      if (o === 'in') {
+        if (next()?.k !== 'lp') throw badRequest('Expected ( after in');
+        const vals: string[] = [];
+        for (;;) {
+          if (vals.length >= MAX_IN) throw badRequest(`'in' list may contain at most ${MAX_IN} values`);
+          vals.push(bind(value(spec), spec));
+          const t = next();
+          if (t?.k === 'rp') break;
+          if (t?.k !== 'comma') throw badRequest('Expected , or ) in list');
+        }
+        if (spec.type === 'text[]') return `${spec.column} && ARRAY[${vals.join(',')}]::text[]`;
+        return `${spec.column} IN (${vals.join(',')})`;
+      }
+      throw badRequest(`Unknown operator '${op.v}'`);
+    } finally {
+      depth--;
     }
-    throw badRequest(`Unknown operator '${op.v}'`);
   };
   // AND binds tighter than OR.
   const andExpr = (): string => {

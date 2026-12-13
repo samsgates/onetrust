@@ -11,9 +11,12 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 )
+
+var validIdent = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 //go:embed schema.sql
 var Schema string
@@ -24,6 +27,9 @@ type Store struct {
 }
 
 func New(u, user, pw, db string) *Store {
+	if !validIdent.MatchString(db) {
+		db = "telemetry"
+	}
 	return &Store{URL: strings.TrimRight(u, "/"), User: user, Password: pw, Database: db, HTTP: &http.Client{Timeout: 30 * time.Second}}
 }
 
@@ -47,12 +53,21 @@ func (s *Store) exec(ctx context.Context, query string, body io.Reader, settings
 		msg, _ := io.ReadAll(io.LimitReader(res.Body, 2000))
 		return fmt.Errorf("clickhouse %d: %s", res.StatusCode, msg)
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 64<<10))
 	return nil
 }
 
-// Migrate applies the idempotent schema statement by statement.
+// Migrate applies the idempotent schema statement by statement, honoring s.Database.
 func (s *Store) Migrate(ctx context.Context) error {
-	for _, stmt := range Statements(Schema) {
+	if !validIdent.MatchString(s.Database) {
+		return fmt.Errorf("invalid clickhouse database name %q", s.Database)
+	}
+	schema := Schema
+	if s.Database != "telemetry" {
+		schema = strings.ReplaceAll(schema, "DATABASE IF NOT EXISTS telemetry", "DATABASE IF NOT EXISTS "+s.Database)
+		schema = strings.ReplaceAll(schema, "telemetry.", s.Database+".")
+	}
+	for _, stmt := range Statements(schema) {
 		if err := s.exec(ctx, stmt, nil, nil); err != nil {
 			return fmt.Errorf("schema: %w (statement: %.80s)", err, stmt)
 		}
@@ -95,11 +110,19 @@ func (s *Store) Insert(ctx context.Context, table string, rows []any) error {
 			return err
 		}
 	}
+	if !validIdent.MatchString(s.Database) || !validIdent.MatchString(table) {
+		return fmt.Errorf("invalid clickhouse identifier %q.%q", s.Database, table)
+	}
 	settings := map[string]string{"date_time_input_format": "best_effort", "input_format_skip_unknown_fields": "1"}
 	var err error
 	for attempt := 0; attempt < 4; attempt++ {
 		err = s.exec(ctx, fmt.Sprintf("INSERT INTO %s.%s FORMAT JSONEachRow", s.Database, table), bytes.NewReader(b.Bytes()), settings)
-		if err == nil || strings.Contains(err.Error(), "clickhouse 4") {
+		if err == nil {
+			return nil
+		}
+		// Retry on 5xx, 429, 408 and network errors; fail fast on other 4xx client errors.
+		msg := err.Error()
+		if strings.Contains(msg, "clickhouse 4") && !strings.Contains(msg, "clickhouse 429") && !strings.Contains(msg, "clickhouse 408") {
 			return err
 		}
 		select {

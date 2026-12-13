@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import dataclasses
 import functools
+import inspect
 import os
 import time
 from dataclasses import dataclass, field
@@ -48,10 +50,12 @@ class DelegationContext:
         if not parent:
             return None
         try:
-            depth = int(h.get(HEADER_DEPTH, "") or 0)
+            parsed_depth = int((h.get(HEADER_DEPTH, "") or "").strip())
         except ValueError:
-            depth = 0
-        return cls(parent_agent=parent, root_agent=h.get(HEADER_ROOT) or None, depth=depth or max(len(chain), 1), chain=chain)
+            parsed_depth = 0
+        depth = parsed_depth if 0 < parsed_depth < 256 else max(len(chain), 1)
+        root = (h.get(HEADER_ROOT) or "").strip() or None
+        return cls(parent_agent=parent, root_agent=root, depth=depth, chain=chain)
 
     def to_json(self) -> dict[str, Any]:
         d: dict[str, Any] = {"parent_agent": self.parent_agent, "depth": self.depth}
@@ -72,6 +76,18 @@ class Blocked(Exception):
 
 class ApprovalTimeout(Blocked):
     """Nobody approved the held call in time and the policy says deny on timeout."""
+
+
+def _collect_strings(v: Any, out: list[str]) -> None:
+    if isinstance(v, str):
+        if v:
+            out.append(v)
+    elif isinstance(v, Mapping):
+        for val in v.values():
+            _collect_strings(val, out)
+    elif isinstance(v, (list, tuple)):
+        for item in v:
+            _collect_strings(item, out)
 
 
 @dataclass
@@ -113,26 +129,35 @@ class Gateway:
 
     def __init__(self, url: str | None = None, agent_key: str | None = None, *, timeout: float = 5.0,
                  fail_open: bool = False, client: httpx.Client | None = None, delegation: DelegationContext | None = None):
-        self.url = (url or os.environ.get("CT_GATEWAY_URL", "")).rstrip("/")
-        self.agent_key = agent_key or os.environ.get("CT_AGENT_KEY", "")
+        self.url = (url or os.environ.get("CT_GATEWAY_URL", "")).strip().rstrip("/")
+        self.agent_key = (agent_key or os.environ.get("CT_AGENT_KEY", "")).strip()
         if not self.url or not self.agent_key:
             raise ValueError("gateway url and agent key are required (CT_GATEWAY_URL, CT_AGENT_KEY)")
+        if timeout <= 0:
+            raise ValueError("timeout must be positive")
         self.fail_open = fail_open
         self.timeout = timeout
         self.delegation = delegation
+        self._owns_http = client is None
         self._http = client or httpx.Client(timeout=timeout)
 
-    def _headers(self) -> dict[str, str]:
-        h = {"x-agent-key": self.agent_key, "content-type": "application/json"}
+    def __enter__(self) -> "Gateway":
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.close()
+
+    def _headers(self, *, json_body: bool = False) -> dict[str, str]:
+        h = {"x-agent-key": self.agent_key}
+        if json_body:
+            h["content-type"] = "application/json"
         if self.delegation:
             h.update(self.delegation.headers())
         return h
 
     def proxy_headers(self) -> dict[str, str]:
         """Headers for model or MCP calls through the gateway proxy (agent key plus delegation)."""
-        h = self._headers()
-        h.pop("content-type", None)
-        return h
+        return self._headers(json_body=False)
 
     def mcp_url(self, server: str) -> str:
         """The governed URL of a registered MCP server. Point the agent's MCP client here
@@ -168,7 +193,7 @@ class Gateway:
         if mcp_server:
             body["mcp_server"] = mcp_server
         try:
-            r = self._http.post(f"{self.url}/v1/decide", json=body, headers=self._headers())
+            r = self._http.post(f"{self.url}/v1/decide", json=body, headers=self._headers(json_body=True))
         except httpx.HTTPError:
             if self.fail_open:
                 return Decision(decision_id="", decision="allow", reasons=["gateway unreachable; failing open by caller choice"])
@@ -179,33 +204,53 @@ class Gateway:
         return Decision.from_json(r.json())
 
     def hold_status(self, request_id: str) -> dict[str, Any]:
-        r = self._http.get(f"{self.url}/v1/holds/{request_id}", headers=self._headers())
+        r = self._http.get(f"{self.url}/v1/holds/{quote(request_id, safe='')}", headers=self._headers(json_body=False))
         r.raise_for_status()
         return r.json()
 
     def wait_for_approval(self, d: Decision, *, poll_s: float = 3.0, max_wait_s: float | None = None) -> Decision:
         """Block until a person decides a held call. Returns an allow decision or raises."""
-        if d.decision != "require_approval" or not d.approval or not d.approval.get("request_id"):
+        if d.decision != "require_approval":
             return d
-        limit = max_wait_s if max_wait_s is not None else float(d.approval.get("timeout_s") or 900)
-        deadline = time.monotonic() + limit
-        while time.monotonic() < deadline:
-            st = self.hold_status(d.approval["request_id"]).get("status", "pending")
-            if st == "approved":
-                return Decision(decision_id=d.decision_id, decision="allow", reasons=["approved by a person"], approval={**d.approval, "status": st}, raw=d.raw)
-            if st in ("rejected", "expired", "cancelled"):
-                raise Blocked(Decision(decision_id=d.decision_id, decision="deny", reasons=[f"approval {st}"], approval={**d.approval, "status": st}, raw=d.raw))
-            time.sleep(poll_s)
-        if (d.approval.get("on_timeout") or "deny") == "allow":
-            return Decision(decision_id=d.decision_id, decision="allow", reasons=["approval timed out; policy allows on timeout"], raw=d.raw)
-        raise ApprovalTimeout(Decision(decision_id=d.decision_id, decision="deny", reasons=["approval timed out"], approval=d.approval, raw=d.raw))
+        req_id = (d.approval or {}).get("request_id")
+        if not req_id or not isinstance(req_id, str) or not req_id.strip():
+            raise Blocked(dataclasses.replace(d, decision="deny", reasons=d.reasons or ["approval hold could not be created"]))
+        timeout_raw = (d.approval or {}).get("timeout_s")
+        default_limit = float(timeout_raw) if timeout_raw and float(timeout_raw) > 0 else 900.0
+        limit = max_wait_s if max_wait_s is not None else default_limit
+        deadline = time.monotonic() + max(0.0, limit)
+        first = True
+        while first or time.monotonic() < deadline:
+            first = False
+            try:
+                st = self.hold_status(req_id).get("status", "pending")
+                if st == "approved":
+                    return dataclasses.replace(d, decision="allow", reasons=["approved by a person"], approval={**(d.approval or {}), "status": st})
+                if st == "expired":
+                    if ((d.approval or {}).get("on_timeout") or "deny") == "allow":
+                        return dataclasses.replace(d, decision="allow", reasons=["approval timed out; policy allows on timeout"], approval={**(d.approval or {}), "status": st})
+                    raise ApprovalTimeout(dataclasses.replace(d, decision="deny", reasons=["approval expired"], approval={**(d.approval or {}), "status": st}))
+                if st in ("rejected", "cancelled"):
+                    raise Blocked(dataclasses.replace(d, decision="deny", reasons=[f"approval {st}"], approval={**(d.approval or {}), "status": st}))
+            except httpx.HTTPStatusError as exc:
+                if exc.response is not None and 400 <= exc.response.status_code < 500:
+                    raise
+            except httpx.HTTPError:
+                pass
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(max(poll_s, 0.01), remaining))
+        if ((d.approval or {}).get("on_timeout") or "deny") == "allow":
+            return dataclasses.replace(d, decision="allow", reasons=["approval timed out; policy allows on timeout"], approval={**(d.approval or {}), "status": "expired"})
+        raise ApprovalTimeout(dataclasses.replace(d, decision="deny", reasons=["approval timed out"], approval={**(d.approval or {}), "status": "expired"}))
 
     def check(self, phase: str, **kw: Any) -> Decision:
         """decide() plus enforcement: waits for approvals, raises Blocked on deny or throttle."""
         d = self.decide(phase, **kw)
         if d.decision == "require_approval":
-            return self.wait_for_approval(d)
-        if d.decision in ("deny", "throttle"):
+            d = self.wait_for_approval(d)
+        if not d.allowed:
             raise Blocked(d)
         return d
 
@@ -219,27 +264,39 @@ class Gateway:
         d = self.decide("delegate", target_agent=target_agent, trace_id=trace_id)
         if d.decision == "require_approval" and wait:
             d = self.wait_for_approval(d)
-        elif d.decision in ("deny", "throttle", "require_approval"):
+        if not d.allowed:
             raise Blocked(d)
         ctx = d.sub_agent_context()
         if ctx is None:
-            raise Blocked(Decision(decision_id=d.decision_id, decision="deny", reasons=["gateway returned no delegation context"], raw=d.raw))
+            raise Blocked(dataclasses.replace(d, decision="deny", reasons=["gateway returned no delegation context"]))
         return ctx
 
     def check_mcp_tool(self, server: str, tool: str, *, arguments: dict[str, Any] | None = None, operation: str | None = None,
-                       trace_id: str | None = None) -> Decision:
+                       content: Iterable[str] | None = None, trace_id: str | None = None) -> Decision:
         """Check one MCP tool call when the agent talks to the server directly: the registry
         (server and tool approved, read-only when restricted), the agent's tool permissions and
         policies. Raises ``Blocked`` when refused; waits when a person must approve."""
-        return self.check("tool_call", tool=f"{server}.{tool}", mcp_server=server, operation=operation, resource=arguments, trace_id=trace_id)
+        extracted: list[str] = list(content) if content is not None else []
+        if arguments is not None:
+            _collect_strings(arguments, extracted)
+        return self.check("tool_call", tool=f"{server}.{tool}", mcp_server=server, operation=operation,
+                          resource=arguments, content=extracted or None, trace_id=trace_id)
 
     def guard_mcp_tool(self, server: str, tool: str, *, operation: str | None = None):
-        """Decorator: govern a function that calls one MCP tool with keyword arguments."""
+        """Decorator: govern a function that calls one MCP tool (positional or keyword arguments)."""
         def wrap(fn: Callable[..., Any]) -> Callable[..., Any]:
+            sig = inspect.signature(fn)
+
             @functools.wraps(fn)
-            def inner(**kwargs: Any) -> Any:
-                self.check_mcp_tool(server, tool, arguments=kwargs, operation=operation)
-                return fn(**kwargs)
+            def inner(*args: Any, **kwargs: Any) -> Any:
+                try:
+                    bound = sig.bind(*args, **kwargs)
+                    bound.apply_defaults()
+                    arg_map = {k: v for k, v in bound.arguments.items() if k != "self"}
+                except TypeError:
+                    arg_map = dict(kwargs)
+                self.check_mcp_tool(server, tool, arguments=arg_map, operation=operation)
+                return fn(*args, **kwargs)
             return inner
         return wrap
 
@@ -254,4 +311,5 @@ class Gateway:
         return wrap
 
     def close(self) -> None:
-        self._http.close()
+        if self._owns_http:
+            self._http.close()

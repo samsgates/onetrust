@@ -6,7 +6,9 @@ metadata:
   name: {{ .Release.Name }}-ingest
   labels: {{- include "platform.labels" . | nindent 4 }}
 spec:
+  {{- if not $v.autoscaling.enabled }}
   replicas: {{ $v.replicas }}
+  {{- end }}
   selector:
     matchLabels: {{- include "platform.selector" $c | nindent 6 }}
   template:

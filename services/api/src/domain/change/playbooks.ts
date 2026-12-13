@@ -50,7 +50,22 @@ const RISK_DELTA: Record<string, number> = { excess_permissions: -8, orphaned: -
 /** Generate or refresh recommendations from open findings (FR-CHG-01, FR-CHG-02). */
 export async function generateRecommendations(db: Db, tenantId: string): Promise<number> {
   const findings = await many(db, `SELECT f.*, a.name AS agent_name, a.owner_id, a.fallback_model, a.models FROM finding f LEFT JOIN agent a ON a.agent_id = f.agent_id WHERE f.status IN ('open','acknowledged')`);
-  const settings = (await one(db, `SELECT settings FROM tenant WHERE tenant_id = $1`, [tenantId]))?.settings ?? {};
+  // Compute peer cost-per-outcome median dynamically without mutating admin tenant.settings.
+  let peerMedian = 0;
+  const cpoByAgent = new Map<string, number>();
+  if (telemetry().available() && findings.some((f) => ['over_cap_80', 'over_cap_100', 'model_cost_high'].includes(f.type))) {
+    const cpoRows = await telemetry().query<any>(
+      `SELECT agent_id, sum(cost) / nullIf(sum(outcomes), 0) AS cpo FROM agent_hourly WHERE tenant_id = {tenant_id:UUID} AND hour >= now() - INTERVAL 30 DAY GROUP BY agent_id`,
+      { tenant_id: tenantId }
+    ).catch(() => []);
+    const vals: number[] = [];
+    for (const r of cpoRows) {
+      const v = Number(r.cpo);
+      if (Number.isFinite(v) && v > 0) { cpoByAgent.set(r.agent_id, v); vals.push(v); }
+    }
+    vals.sort((a, b) => a - b);
+    peerMedian = vals.length ? vals[Math.floor(vals.length / 2)] : 0;
+  }
   let created = 0;
   for (const f of findings) {
     for (const pb of PLAYBOOKS.filter((p) => p.findingTypes.includes(f.type))) {
@@ -58,9 +73,8 @@ export async function generateRecommendations(db: Db, tenantId: string): Promise
       if (pb.key === 'model_right_sizing' && f.agent_id) {
         const frontier = (f.models ?? []).some((m: string) => /gpt-4|gpt-5|o3|opus|sonnet|gemini-.*pro|large/i.test(m));
         if (!frontier) continue;
-        const [s] = telemetry().available() ? await telemetry().query<any>(`SELECT sum(cost) / nullIf(sum(outcomes), 0) AS cpo FROM agent_hourly WHERE tenant_id = {tenant_id:UUID} AND agent_id = {agent_id:UUID} AND hour >= now() - INTERVAL 30 DAY`, { tenant_id: tenantId, agent_id: f.agent_id }) : [];
-        const median = Number(settings.peer_cost_per_outcome_median ?? 0);
-        if (median && s?.cpo && Number(s.cpo) < 1.5 * median) continue;
+        const cpo = cpoByAgent.get(f.agent_id);
+        if (peerMedian && cpo !== undefined && cpo < 1.5 * peerMedian) continue;
       }
       const costs = f.agent_id ? await many(db, `SELECT key, sum(value::numeric) AS v FROM value_snapshot, jsonb_each_text(cost_by_component) WHERE agent_id = $1 AND period_date > now() - interval '30 days' GROUP BY key`, [f.agent_id]) : [];
       const monthlyCost = Object.fromEntries(costs.map((c) => [c.key, Number(c.v)]));

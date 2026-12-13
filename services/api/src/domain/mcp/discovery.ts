@@ -31,7 +31,7 @@ export async function scanTelemetry(tenantId: string, hours = 24 * 7): Promise<S
     const agents: string[] = (r.agent_list ?? []).filter((x: string) => /^[0-9a-f-]{36}$/i.test(x) && x !== '00000000-0000-0000-0000-000000000000');
     const tools: string[] = (r.tool_list ?? []).filter(Boolean);
     const base = { server: String(r.server_key), endpoint: r.endpoint_url ? String(r.endpoint_url).split('?')[0] : null, source: 'telemetry' as const };
-    if (!agents.length && !tools.length) out.push({ ...base, calls: Number(r.calls_n) });
+    if (!agents.length && !tools.length) { out.push({ ...base, calls: Number(r.calls_n) }); continue; }
     // One sighting per agent and tool so each agent is linked and each tool catalogued.
     const pairs = Math.max(agents.length, tools.length, 1);
     for (let i = 0; i < pairs; i++) out.push({ ...base, agent_id: agents[i] ?? agents[0] ?? null, tool: tools[i] ?? null, calls: i === 0 ? Number(r.calls_n) : 0 });

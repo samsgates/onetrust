@@ -7,23 +7,36 @@ import (
 	"context"
 	"hash/fnv"
 	"log/slog"
+	"math"
 	"sort"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"platform/ingest/internal/directory"
 	"platform/ingest/internal/mapper"
 	"platform/ingest/internal/redact"
 )
 
+const (
+	maxSpansPerTrace = 10_000
+	maxSeenBuffered  = 100_000
+)
+
 type trace struct {
 	tenantID  string
-	forced    *directory.Agent
 	spans     []mapper.Span
 	creds     []*directory.Agent // agent authenticated by key for each span's batch (nil when none)
 	firstSeen time.Time
 	lastSeen  time.Time
 	rootSeen  bool
+}
+
+type doneEntry struct {
+	at      time.Time
+	runID   string
+	agent   *directory.Agent
+	sampled bool
 }
 
 type seenInfo struct {
@@ -41,30 +54,44 @@ type Assembler struct {
 	Now     func() time.Time
 	mu      sync.Mutex
 	open    map[string]*trace
-	done    map[string]time.Time // recently finalized traces: late spans are stored but do not create a second run
+	done    map[string]doneEntry // recently finalized traces: late spans are stored under the same run
 	seenMu  sync.Mutex
 	seen    map[string]map[string]seenInfo
 }
 
 func New(dir *directory.Directory, w *Writer, log *slog.Logger) *Assembler {
 	return &Assembler{Dir: dir, W: w, Log: log, Settle: 3 * time.Second, MaxAge: 2 * time.Minute, MaxOpen: 200_000, Now: time.Now,
-		open: map[string]*trace{}, done: map[string]time.Time{}, seen: map[string]map[string]seenInfo{}}
+		open: map[string]*trace{}, done: map[string]doneEntry{}, seen: map[string]map[string]seenInfo{}}
+}
+
+type lateBatch struct {
+	entry doneEntry
+	spans []mapper.Span
 }
 
 // Add accepts mapped spans for a tenant. forced is the agent authenticated by key, if any.
 func (a *Assembler) Add(tenantID string, forced *directory.Agent, spans []mapper.Span) {
 	now := a.Now()
-	var late []mapper.Span
+	lateByTrace := map[string]*lateBatch{}
+	var overflow []*trace
 	a.mu.Lock()
 	for _, s := range spans {
+		if s.TraceID == "" {
+			continue
+		}
 		k := tenantID + "/" + s.TraceID
-		if _, finished := a.done[k]; finished {
-			late = append(late, s)
+		if de, finished := a.done[k]; finished {
+			lb := lateByTrace[s.TraceID]
+			if lb == nil {
+				lb = &lateBatch{entry: de}
+				lateByTrace[s.TraceID] = lb
+			}
+			lb.spans = append(lb.spans, s)
 			continue
 		}
 		t := a.open[k]
 		if t == nil {
-			t = &trace{tenantID: tenantID, forced: forced, firstSeen: now}
+			t = &trace{tenantID: tenantID, firstSeen: now}
 			a.open[k] = t
 		}
 		t.spans = append(t.spans, s)
@@ -73,11 +100,19 @@ func (a *Assembler) Add(tenantID string, forced *directory.Agent, spans []mapper
 		if s.ParentSpanID == "" {
 			t.rootSeen = true
 		}
+		if len(t.spans) >= maxSpansPerTrace {
+			delete(a.open, k)
+			a.done[k] = doneEntry{at: now}
+			overflow = append(overflow, t)
+		}
 	}
 	over := len(a.open) - a.MaxOpen
 	a.mu.Unlock()
-	if len(late) > 0 {
-		a.writeLate(tenantID, forced, late)
+	for _, t := range overflow {
+		a.finalize(t)
+	}
+	for _, lb := range lateByTrace {
+		a.writeLate(tenantID, forced, lb.entry, lb.spans)
 	}
 	if over > 0 {
 		a.Sweep(true)
@@ -93,7 +128,7 @@ func (a *Assembler) Sweep(force bool) int {
 		if (t.rootSeen && now.Sub(t.lastSeen) >= a.Settle) || now.Sub(t.firstSeen) >= a.MaxAge {
 			ready = append(ready, t)
 			delete(a.open, k)
-			a.done[k] = now
+			a.done[k] = doneEntry{at: now}
 		}
 	}
 	if force && len(a.open) > a.MaxOpen {
@@ -101,20 +136,41 @@ func (a *Assembler) Sweep(force bool) int {
 			k string
 			t *trace
 		}
-		var all []kv
+		all := make([]kv, 0, len(a.open))
 		for k, t := range a.open {
 			all = append(all, kv{k, t})
 		}
 		sort.Slice(all, func(i, j int) bool { return all[i].t.firstSeen.Before(all[j].t.firstSeen) })
-		for _, e := range all[:len(all)-a.MaxOpen] {
+		// Evict down to 90% of MaxOpen so subsequent Add() calls do not re-sort on every trace.
+		target := a.MaxOpen - max(a.MaxOpen/10, 1)
+		if target < 0 {
+			target = 0
+		}
+		evict := len(all) - target
+		for _, e := range all[:evict] {
 			ready = append(ready, e.t)
 			delete(a.open, e.k)
-			a.done[e.k] = now
+			a.done[e.k] = doneEntry{at: now}
 		}
 	}
-	for k, at := range a.done {
-		if now.Sub(at) > 10*time.Minute {
+	for k, de := range a.done {
+		if now.Sub(de.at) > 10*time.Minute {
 			delete(a.done, k)
+		}
+	}
+	maxDone := max(a.MaxOpen, 10_000)
+	if len(a.done) > maxDone {
+		type dk struct {
+			k  string
+			at time.Time
+		}
+		entries := make([]dk, 0, len(a.done))
+		for k, de := range a.done {
+			entries = append(entries, dk{k, de.at})
+		}
+		sort.Slice(entries, func(i, j int) bool { return entries[i].at.Before(entries[j].at) })
+		for _, e := range entries[:len(entries)-maxDone] {
+			delete(a.done, e.k)
 		}
 	}
 	a.mu.Unlock()
@@ -144,7 +200,9 @@ func (a *Assembler) Run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			a.FlushAll()
-			a.reportSeen(context.Background())
+			sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			a.reportSeen(sctx)
+			cancel()
 			return
 		case <-t.C:
 			a.Sweep(false)
@@ -154,11 +212,45 @@ func (a *Assembler) Run(ctx context.Context) {
 	}
 }
 
-func ts3(nano uint64) string {
-	return time.Unix(0, int64(nano)).UTC().Format("2006-01-02 15:04:05.000")
+var (
+	minCHTime = time.Date(1970, 1, 1, 0, 0, 0, 0, time.UTC)
+	maxCHTime = time.Date(2299, 12, 31, 23, 59, 59, 0, time.UTC)
+)
+
+func safeTime(nano uint64, fallback time.Time) time.Time {
+	if nano == 0 || nano > math.MaxInt64 {
+		return fallback.UTC()
+	}
+	t := time.Unix(0, int64(nano)).UTC()
+	if t.Before(minCHTime) || t.After(maxCHTime) {
+		return fallback.UTC()
+	}
+	return t
 }
-func ts6(nano uint64) string {
-	return time.Unix(0, int64(nano)).UTC().Format("2006-01-02 15:04:05.000000")
+
+func ts3(nano uint64, fallback time.Time) string {
+	return safeTime(nano, fallback).Format("2006-01-02 15:04:05.000")
+}
+func ts6(nano uint64, fallback time.Time) string {
+	return safeTime(nano, fallback).Format("2006-01-02 15:04:05.000000")
+}
+
+func satAdd(a, b uint64) uint64 {
+	if a > math.MaxUint64-b {
+		return math.MaxUint64
+	}
+	return a + b
+}
+
+func clampDurMS(start, end uint64) uint64 {
+	if start == 0 || end <= start {
+		return 0
+	}
+	d := (end - start) / 1_000_000
+	if d > math.MaxUint32 {
+		return math.MaxUint32
+	}
+	return d
 }
 
 func sampled(traceID string, rate float64) bool {
@@ -203,16 +295,52 @@ func (a *Assembler) resolve(t *directory.Tenant, forced *directory.Agent, spans 
 	return best, method
 }
 
+// rootCredOf finds the credential of the trace's actual root span (or earliest orphan span),
+// preventing out-of-order sub-agent span arrival from hijacking root attribution.
+func rootCredOf(t *trace) *directory.Agent {
+	byID := make(map[string]bool, len(t.spans))
+	for _, s := range t.spans {
+		byID[s.SpanID] = true
+	}
+	rootIdx := -1
+	for i, s := range t.spans {
+		if s.ParentSpanID == "" {
+			if rootIdx == -1 || (s.StartNano > 0 && (t.spans[rootIdx].StartNano == 0 || s.StartNano < t.spans[rootIdx].StartNano)) {
+				rootIdx = i
+			}
+		}
+	}
+	if rootIdx >= 0 {
+		return t.creds[rootIdx]
+	}
+	// No root span arrived: pick the earliest orphan span.
+	for i, s := range t.spans {
+		if !byID[s.ParentSpanID] {
+			if rootIdx == -1 || (s.StartNano > 0 && (t.spans[rootIdx].StartNano == 0 || s.StartNano < t.spans[rootIdx].StartNano)) {
+				rootIdx = i
+			}
+		}
+	}
+	if rootIdx >= 0 {
+		return t.creds[rootIdx]
+	}
+	if len(t.creds) > 0 {
+		return t.creds[0]
+	}
+	return nil
+}
+
 func (a *Assembler) finalize(t *trace) {
 	if len(t.spans) == 0 {
 		return
 	}
+	now := a.Now().UTC()
 	dir := a.Dir.Tenant(t.tenantID)
-	agent, method := a.resolve(dir, t.forced, t.spans)
+	agent, method := a.resolve(dir, rootCredOf(t), t.spans)
 	if agent == nil {
 		rows := make([]any, 0, len(t.spans))
 		for _, s := range t.spans {
-			rows = append(rows, map[string]any{"tenant_id": t.tenantID, "ts": ts3(s.StartNano), "service_name": s.Service, "platform": s.Platform,
+			rows = append(rows, map[string]any{"tenant_id": t.tenantID, "ts": ts3(s.StartNano, now), "service_name": s.Service, "platform": s.Platform,
 				"fingerprint": firstNonEmpty(s.Endpoint, s.Service), "trace_id": s.TraceID, "attributes": trimAttrs(s.Attributes, 40)})
 		}
 		a.W.Add("unattributed", rows...)
@@ -225,37 +353,83 @@ func (a *Assembler) finalize(t *trace) {
 	rootSeg := segs[0]
 	run := a.buildRun(t, dir, agent, method, rootSeg.spans)
 	runID := run["run_id"].(string)
-	// The orchestrator's run spans the whole trace.
-	start, end := t.spans[0].StartNano, t.spans[0].EndNano
-	for _, s := range t.spans {
-		start, end = min(start, s.StartNano), max(end, s.EndNano)
+	// The orchestrator's run spans the whole trace (excluding unlinked spoofed segments).
+	var start, end uint64
+	for _, sg := range segs {
+		if sg.standalone {
+			continue
+		}
+		for _, s := range sg.spans {
+			if s.StartNano > 0 && (start == 0 || s.StartNano < start) {
+				start = s.StartNano
+			}
+			if s.EndNano > end {
+				end = s.EndNano
+			}
+		}
 	}
-	run["start_ts"], run["end_ts"] = ts3(start), ts3(end)
-	if end > start {
-		run["duration_ms"] = (end - start) / 1_000_000
+	if start == 0 && end > 0 {
+		start = end
 	}
-	run["end_ts_time"] = time.Unix(0, int64(end)).UTC()
+	if end == 0 && start > 0 {
+		end = start
+	}
+	run["start_ts"], run["end_ts"] = ts3(start, now), ts3(end, now)
+	run["duration_ms"] = clampDurMS(start, end)
+	run["end_ts_time"] = safeTime(end, now)
 	byIdx := map[int]string{}
 	for _, i := range rootSeg.idx {
 		byIdx[i] = runID
 	}
-	keep := run["sampled"] == 1
 	var subRuns []map[string]any
+	var standaloneRuns []map[string]any
 	delegated := 0.0
+	anySubErr := false
 	for _, sg := range segs[1:] {
+		if sg.standalone {
+			sr := a.buildRun(t, dir, sg.agent, "explicit", sg.spans)
+			srID := runID + "/independent/" + firstNonEmpty(sg.agent.Slug, sg.agent.AgentID)
+			sr["run_id"] = srID
+			for _, i := range sg.idx {
+				byIdx[i] = srID
+			}
+			standaloneRuns = append(standaloneRuns, sr)
+			continue
+		}
 		sub := a.buildRun(t, dir, sg.agent, "delegated", sg.spans)
 		subID := runID + "/" + firstNonEmpty(sg.parent.Slug, sg.parent.AgentID) + ">" + firstNonEmpty(sg.agent.Slug, sg.agent.AgentID)
-		sub["run_id"], sub["sampled"] = subID, run["sampled"]
-		sub["parent_agent_id"], sub["root_agent_id"], sub["root_run_id"], sub["delegation_depth"] = sg.parent.AgentID, agent.AgentID, runID, sg.depth
+		sub["run_id"] = subID
+		sub["parent_agent_id"], sub["root_agent_id"], sub["root_run_id"], sub["delegation_depth"] = sg.parent.AgentID, agent.AgentID, runID, min(sg.depth, 255)
 		delegated += sub["cost"].(float64)
+		if sub["status"] == "error" {
+			anySubErr = true
+		}
 		for _, i := range sg.idx {
 			byIdx[i] = subID
 		}
 		subRuns = append(subRuns, sub)
 	}
+	keep := run["sampled"] == 1 || anySubErr
+	sampledFlag := boolInt(keep)
+	run["sampled"] = sampledFlag
+	for _, sub := range subRuns {
+		sub["sampled"] = sampledFlag
+	}
 	run["root_agent_id"], run["root_run_id"] = agent.AgentID, runID
 	run["delegated_cost"], run["sub_agent_runs"] = round6(delegated), len(subRuns)
-	for _, r := range append([]map[string]any{run}, subRuns...) {
+	// Record finalized metadata for late-arriving spans.
+	a.mu.Lock()
+	k := t.tenantID + "/" + t.spans[0].TraceID
+	if de, ok := a.done[k]; ok {
+		de.runID, de.agent, de.sampled = runID, agent, keep
+		a.done[k] = de
+	}
+	a.mu.Unlock()
+	allRuns := make([]map[string]any, 0, 1+len(subRuns)+len(standaloneRuns))
+	allRuns = append(allRuns, run)
+	allRuns = append(allRuns, subRuns...)
+	allRuns = append(allRuns, standaloneRuns...)
+	for _, r := range allRuns {
 		endAt := r["end_ts_time"].(time.Time)
 		delete(r, "end_ts_time")
 		a.markSeen(t.tenantID, r["agent_id"].(string), endAt, r["environment"].(string))
@@ -277,6 +451,7 @@ func (a *Assembler) finalize(t *trace) {
 type segment struct {
 	agent, parent *directory.Agent
 	depth         int
+	standalone    bool
 	idx           []int
 	spans         []mapper.Span
 }
@@ -297,6 +472,7 @@ func (a *Assembler) segments(dir *directory.Tenant, t *trace, root *directory.Ag
 	owner := make([]*directory.Agent, len(spans))
 	parentOf := make([]*directory.Agent, len(spans)) // delegating agent of the span's segment, nil for the root segment
 	depth := make([]int, len(spans))
+	unverified := make([]bool, len(spans))
 	state := make([]uint8, len(spans)) // 0 new, 1 visiting, 2 done
 	allowed := func(cred, cand *directory.Agent) bool {
 		return cand != nil && (cred == nil || cand == cred || dir.Delegates(cred, cand))
@@ -354,16 +530,26 @@ func (a *Assembler) segments(dir *directory.Tenant, t *trace, root *directory.Ag
 		owner[i] = ag
 		switch {
 		case hasParent && owner[p] == ag:
-			parentOf[i], depth[i] = parentOf[p], depth[p]
+			parentOf[i], depth[i], unverified[i] = parentOf[p], depth[p], unverified[p]
 		case hasParent:
-			parentOf[i], depth[i] = owner[p], depth[p]+1
+			// Verify registered delegation when a differently-authenticated agent claims a parent span.
+			if cred != nil && t.creds[p] != cred && dir != nil && !dir.Delegates(owner[p], ag) {
+				unverified[i] = true
+			} else {
+				parentOf[i], depth[i] = owner[p], depth[p]+1
+			}
 		case ag != root:
 			// The delegating span is not in the trace: use the parent the span names, else the root.
-			parentOf[i], depth[i] = root, 1
+			par := root
 			if dir != nil && s.ParentAgentRef != "" {
 				if pa, _ := dir.Attribute(directory.Hints{AgentRef: s.ParentAgentRef}); pa != nil && pa != ag {
-					parentOf[i] = pa
+					par = pa
 				}
+			}
+			if cred != nil && dir != nil && !dir.Delegates(par, ag) {
+				unverified[i] = true
+			} else {
+				parentOf[i], depth[i] = par, 1
 			}
 		}
 		state[i] = 2
@@ -374,6 +560,18 @@ func (a *Assembler) segments(dir *directory.Tenant, t *trace, root *directory.Ag
 	segs := []*segment{{agent: root}}
 	index := map[string]*segment{}
 	for i, s := range spans {
+		if unverified[i] {
+			k := "standalone>" + owner[i].AgentID
+			sg := index[k]
+			if sg == nil {
+				sg = &segment{agent: owner[i], standalone: true}
+				index[k] = sg
+				segs = append(segs, sg)
+			}
+			sg.idx = append(sg.idx, i)
+			sg.spans = append(sg.spans, s)
+			continue
+		}
 		if parentOf[i] == nil && owner[i] == root {
 			segs[0].idx = append(segs[0].idx, i)
 			segs[0].spans = append(segs[0].spans, s)
@@ -439,7 +637,8 @@ func (a *Assembler) buildRun(t *trace, dir *directory.Tenant, agent *directory.A
 			}
 		}
 	}
-	start, end := spans[0].StartNano, spans[0].EndNano
+	now := a.Now().UTC()
+	var start, end uint64
 	var inLLM, outLLM, inAll, outAll uint64
 	var cost float64
 	toolCalls, llmCalls := 0, 0
@@ -450,7 +649,7 @@ func (a *Assembler) buildRun(t *trace, dir *directory.Tenant, agent *directory.A
 	var quality *float64
 	hitl := 0
 	for _, s := range spans {
-		if s.StartNano < start {
+		if s.StartNano > 0 && (start == 0 || s.StartNano < start) {
 			start = s.StartNano
 		}
 		if s.EndNano > end {
@@ -462,15 +661,15 @@ func (a *Assembler) buildRun(t *trace, dir *directory.Tenant, agent *directory.A
 				errType = s.StatusMessage
 			}
 		}
-		inAll += s.InputTokens
-		outAll += s.OutputTokens
+		inAll = satAdd(inAll, s.InputTokens)
+		outAll = satAdd(outAll, s.OutputTokens)
 		switch s.Kind {
 		case "llm":
 			llmCalls++
-			inLLM += s.InputTokens
-			outLLM += s.OutputTokens
+			inLLM = satAdd(inLLM, s.InputTokens)
+			outLLM = satAdd(outLLM, s.OutputTokens)
 			if dir != nil {
-				cost += dir.Cost(s.Model, s.InputTokens, s.OutputTokens)
+				cost += dir.CostFor(s.Provider, s.Model, s.InputTokens, s.OutputTokens)
 			}
 			if s.Provider != "" {
 				provCount[s.Provider]++
@@ -493,17 +692,25 @@ func (a *Assembler) buildRun(t *trace, dir *directory.Tenant, agent *directory.A
 			hitl = 1
 		}
 	}
+	if start == 0 && end > 0 {
+		start = end
+	}
+	if end == 0 && start > 0 {
+		end = start
+	}
 	if root != nil && root.Status == "error" {
 		status, errType = "error", firstNonEmpty(root.StatusMessage, errType)
 	} else if root == nil && anyErr {
 		status = "error"
+	} else {
+		errType = ""
 	}
 	in, out := inLLM, outLLM
 	if llmCalls == 0 {
 		in, out = inAll, outAll
 		if dir != nil {
 			for _, s := range spans {
-				cost += dir.Cost(s.Model, s.InputTokens, s.OutputTokens)
+				cost += dir.CostFor(s.Provider, s.Model, s.InputTokens, s.OutputTokens)
 			}
 		}
 	}
@@ -512,23 +719,20 @@ func (a *Assembler) buildRun(t *trace, dir *directory.Tenant, agent *directory.A
 		runID = root.RunRef
 	}
 	depth := maxDepth(spans, byID)
-	var dur uint64
-	if end > start {
-		dur = (end - start) / 1_000_000
-	}
+	dur := clampDurMS(start, end)
 	platform := agent.Platform
 	if platform == "" && root != nil {
 		platform = root.Platform
 	}
 	run := map[string]any{
 		"tenant_id": t.tenantID, "agent_id": agent.AgentID, "run_id": runID, "trace_id": spans[0].TraceID,
-		"start_ts": ts3(start), "end_ts": ts3(end), "duration_ms": dur, "status": status, "error_type": errType,
+		"start_ts": ts3(start, now), "end_ts": ts3(end, now), "duration_ms": dur, "status": status, "error_type": errType,
 		"platform": platform, "environment": env, "provider": top(provCount), "model": top(modelCount),
-		"input_tokens": in, "output_tokens": out, "total_tokens": in + out, "cost": round6(cost),
+		"input_tokens": in, "output_tokens": out, "total_tokens": satAdd(in, out), "cost": round6(cost),
 		"tool_calls": toolCalls, "llm_calls": llmCalls, "max_depth": depth, "outcome_ref": outcome,
 		"quality_score": quality, "hitl": hitl, "attribution": method, "experiment_key": exp, "variant": variant,
 		"sampled": boolInt(status == "error" || sampled(spans[0].TraceID, float64(agent.SamplingRate))), "semconv_version": mapper.Version + "/" + firstNonEmpty(semconv, "none"),
-		"end_ts_time":     time.Unix(0, int64(end)).UTC(),
+		"end_ts_time":     safeTime(end, now),
 		"parent_agent_id": "", "root_agent_id": "", "root_run_id": "", "delegation_depth": 0, "delegated_cost": 0.0, "sub_agent_runs": 0,
 	}
 	return run
@@ -554,7 +758,12 @@ func nonNone(s string) string {
 	return s
 }
 
-func round6(f float64) float64 { return float64(int64(f*1e6+0.5)) / 1e6 }
+func round6(f float64) float64 {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0
+	}
+	return math.Round(f*1e6) / 1e6
+}
 
 func boolInt(b bool) int {
 	if b {
@@ -577,11 +786,16 @@ func maxDepth(spans []mapper.Span, byID map[string]*mapper.Span) int {
 	best := 0
 	for _, s := range spans {
 		d, cur := 1, s
+		visited := map[string]bool{s.SpanID: true}
 		for i := 0; i < 256 && cur.ParentSpanID != ""; i++ {
+			if visited[cur.ParentSpanID] {
+				break
+			}
 			p := byID[cur.ParentSpanID]
 			if p == nil {
 				break
 			}
+			visited[p.SpanID] = true
 			d++
 			cur = *p
 		}
@@ -603,31 +817,32 @@ func (a *Assembler) spanRows(tenantID string, agent *directory.Agent, dir *direc
 
 // spanRowsFor writes each span under the agent and run it was attributed to.
 func (a *Assembler) spanRowsFor(tenantID string, owners []*directory.Agent, runs []string, dir *directory.Tenant, spans []mapper.Span) []any {
+	now := a.Now().UTC()
 	rows := make([]any, 0, len(spans))
 	for i, s := range spans {
 		agent, runID := owners[i], runs[i]
 		cost := 0.0
 		if dir != nil && s.Kind == "llm" {
-			cost = dir.Cost(s.Model, s.InputTokens, s.OutputTokens)
+			cost = dir.CostFor(s.Provider, s.Model, s.InputTokens, s.OutputTokens)
 		}
 		var dur uint64
-		if s.EndNano > s.StartNano {
+		if s.StartNano > 0 && s.EndNano > s.StartNano {
 			dur = (s.EndNano - s.StartNano) / 1000
 		}
 		row := map[string]any{"tenant_id": tenantID, "agent_id": agent.AgentID, "trace_id": s.TraceID, "span_id": s.SpanID, "parent_span_id": s.ParentSpanID,
-			"run_id": runID, "name": s.Name, "kind": s.Kind, "operation": s.Operation, "start_ts": ts6(s.StartNano), "duration_us": dur,
+			"run_id": runID, "name": s.Name, "kind": s.Kind, "operation": s.Operation, "start_ts": ts6(s.StartNano, now), "duration_us": dur,
 			"status": s.Status, "status_message": s.StatusMessage, "provider": s.Provider, "model": s.Model, "tool_name": s.Tool,
 			"input_tokens": s.InputTokens, "output_tokens": s.OutputTokens, "cost": round6(cost), "attributes": trimAttrs(s.Attributes, 128),
 			"content_in": "", "content_out": ""}
-		// Content is dropped unless the tenant enabled capture for this agent (FR-TEL-06); kept content is redacted.
+		// Content is dropped unless the tenant enabled capture for this agent (FR-TEL-06); kept content is redacted before truncating.
 		if agent.ContentCapture && (s.ContentIn != "" || s.ContentOut != "") {
 			days := 30
 			if agent.ContentRetentionDays != nil && *agent.ContentRetentionDays > 0 {
 				days = *agent.ContentRetentionDays
 			}
-			row["content_in"] = redact.Redact(truncate(s.ContentIn, 32<<10), nil)
-			row["content_out"] = redact.Redact(truncate(s.ContentOut, 32<<10), nil)
-			row["content_expires"] = a.Now().UTC().Add(time.Duration(days) * 24 * time.Hour).Format("2006-01-02 15:04:05")
+			row["content_in"] = truncate(redact.Redact(truncate(s.ContentIn, 128<<10), nil), 32<<10)
+			row["content_out"] = truncate(redact.Redact(truncate(s.ContentOut, 128<<10), nil), 32<<10)
+			row["content_expires"] = now.Add(time.Duration(days) * 24 * time.Hour).Format("2006-01-02 15:04:05")
 		}
 		rows = append(rows, row)
 	}
@@ -635,21 +850,42 @@ func (a *Assembler) spanRowsFor(tenantID string, owners []*directory.Agent, runs
 }
 
 func truncate(s string, n int) string {
-	if len(s) > n {
-		return s[:n]
+	if len(s) <= n {
+		return s
 	}
-	return s
+	i := n
+	for i > 0 && !utf8.RuneStart(s[i]) {
+		i--
+	}
+	return s[:i]
 }
 
 // writeLate stores spans that arrive after their run was finalized; the run row is not rewritten.
-func (a *Assembler) writeLate(tenantID string, forced *directory.Agent, spans []mapper.Span) {
+func (a *Assembler) writeLate(tenantID string, forced *directory.Agent, de doneEntry, spans []mapper.Span) {
+	if len(spans) == 0 {
+		return
+	}
 	dir := a.Dir.Tenant(tenantID)
-	agent, _ := a.resolve(dir, forced, spans)
+	agent := forced
+	if agent == nil {
+		agent, _ = a.resolve(dir, nil, spans)
+	}
+	if agent == nil {
+		agent = de.agent
+	}
 	if agent == nil {
 		return
 	}
-	if sampled(spans[0].TraceID, float64(agent.SamplingRate)) {
-		a.W.Add("spans", a.spanRows(tenantID, agent, dir, spans[0].TraceID, spans)...)
+	runID := de.runID
+	if runID == "" {
+		runID = spans[0].TraceID
+	}
+	keep := de.sampled
+	if de.runID == "" {
+		keep = sampled(spans[0].TraceID, float64(agent.SamplingRate))
+	}
+	if keep {
+		a.W.Add("spans", a.spanRows(tenantID, agent, dir, runID, spans)...)
 	}
 }
 
@@ -687,7 +923,20 @@ func (a *Assembler) reportSeen(ctx context.Context) {
 		for i := 0; i < len(items); i += 5000 {
 			j := min(i+5000, len(items))
 			if err := a.Dir.Post(ctx, "/internal/agents/seen", tenant, map[string]any{"items": items[i:j]}); err != nil {
-				a.Log.Warn("agents/seen report failed", "tenant", tenant, "error", err)
+				a.Log.Warn("agents/seen report failed; will retry on next tick", "tenant", tenant, "error", err)
+				// Re-queue failed items up to maxSeenBuffered so first-production-run transitions are not lost.
+				for _, it := range items[i:j] {
+					a.seenMu.Lock()
+					if len(a.seen[tenant]) >= maxSeenBuffered {
+						a.seenMu.Unlock()
+						break
+					}
+					a.seenMu.Unlock()
+					id := it["agent_id"].(string)
+					if info, ok := m[id]; ok {
+						a.markSeen(tenant, id, info.last, info.env)
+					}
+				}
 			}
 		}
 	}

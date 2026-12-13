@@ -30,6 +30,7 @@ type mcpRecorder struct {
 	reg        *bundle.MCPServer
 	trace      string
 	parent     string
+	delegation *Delegation
 	reqBytes   int
 	calls      []*mcpCall
 	began      time.Time
@@ -43,6 +44,7 @@ func (s *Server) newMCPRecorder(r *http.Request, t *bundle.Tenant, a *bundle.Age
 	rec := &mcpRecorder{s: s, t: t, a: a, server: server, reg: reg, trace: traceID(r), reqBytes: reqBytes}
 	if d := delegationFrom(r); d.present() {
 		rec.parent = d.Parent
+		rec.delegation = d
 	}
 	if reg != nil {
 		rec.registered = 1
@@ -51,7 +53,7 @@ func (s *Server) newMCPRecorder(r *http.Request, t *bundle.Tenant, a *bundle.Age
 }
 
 func (m *mcpRecorder) add(id any, tool string, o Outcome) *mcpCall {
-	c := &mcpCall{id: toString(idKey(id)), tool: tool, decisionID: o.DecisionID, decision: o.Decision}
+	c := &mcpCall{id: idKey(id), tool: tool, decisionID: o.DecisionID, decision: o.Decision}
 	if m.reg != nil {
 		if tt := m.reg.Tool(tool); tt != nil {
 			c.catalogued, c.operation = true, tt.Operation
@@ -67,9 +69,9 @@ func (m *mcpRecorder) add(id any, tool string, o Outcome) *mcpCall {
 func (m *mcpRecorder) start() { m.began = time.Now() }
 func (m *mcpRecorder) fail()  { m.failed = true }
 
-// flush writes one row per tools/call. Calls that reached the server are priced from the registry.
+// flush writes one row per tools/call and accrues MCP cost against the agent's budget.
 func (m *mcpRecorder) flush() {
-	if len(m.calls) == 0 || !m.s.MCPCalls.Enabled() {
+	if len(m.calls) == 0 {
 		return
 	}
 	var latency uint32
@@ -91,6 +93,7 @@ func (m *mcpRecorder) flush() {
 	}
 	n := uint32(len(m.calls))
 	rows := make([]events.MCPCall, 0, len(m.calls))
+	var totalCost float64
 	for _, c := range m.calls {
 		outcome := c.outcome
 		if outcome == "" {
@@ -112,22 +115,17 @@ func (m *mcpRecorder) flush() {
 			row.UpstreamStatus, row.LatencyMS, row.ResponseBytes = uint16(m.status), latency, respBytes/n
 			if m.reg != nil && !m.failed {
 				row.Cost = m.reg.Price(c.tool)
+				totalCost += row.Cost
 			}
 		}
 		rows = append(rows, row)
 	}
-	m.s.MCPCalls.Add(rows...)
-}
-
-func toString(v any) string {
-	switch x := v.(type) {
-	case nil:
-		return ""
-	case string:
-		return x
+	if totalCost > 0 && m.s.Store != nil {
+		m.s.Store.Accrue(billTo(m.t, m.a, m.delegation).AgentID, totalCost)
 	}
-	b, _ := jsonMarshal(v)
-	return string(b)
+	if m.s.MCPCalls.Enabled() {
+		m.s.MCPCalls.Add(rows...)
+	}
 }
 
 // countingWriter counts response bytes and keeps flushing for streamed responses.

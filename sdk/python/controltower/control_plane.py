@@ -1,10 +1,15 @@
 from __future__ import annotations
 
-import os
 from datetime import datetime, timezone
+import os
+import re
 from typing import Any, Iterable
+from urllib.parse import quote
+import uuid
 
 import httpx
+
+_JSON_CT = re.compile(r"^application/(?:[a-z0-9.+-]+\+)?json\b", re.IGNORECASE)
 
 
 def _iso(ts: datetime | str | None) -> str:
@@ -25,31 +30,55 @@ class ControlPlane:
     """
 
     def __init__(self, url: str | None = None, api_key: str | None = None, *, timeout: float = 30.0, client: httpx.Client | None = None):
-        self.url = (url or os.environ.get("CT_API_URL", "")).rstrip("/")
-        self.api_key = api_key or os.environ.get("CT_API_KEY", "")
+        self.url = (url or os.environ.get("CT_API_URL", "")).strip().rstrip("/")
+        self.api_key = (api_key or os.environ.get("CT_API_KEY", "")).strip()
         if not self.url or not self.api_key:
             raise ValueError("api url and key are required (CT_API_URL, CT_API_KEY)")
-        self._http = client or httpx.Client(timeout=timeout, headers={"authorization": f"Bearer {self.api_key}"})
+        self._owns_http = client is None
+        self._http = client or httpx.Client(timeout=timeout)
+
+    def __enter__(self) -> "ControlPlane":
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.close()
 
     def _req(self, method: str, path: str, **kw: Any) -> Any:
-        r = self._http.request(method, f"{self.url}{path}", **kw)
+        headers = dict(kw.pop("headers", None) or {})
+        headers.setdefault("authorization", f"Bearer {self.api_key}")
+        if method.upper() == "POST" and not any(k.lower() == "idempotency-key" for k in headers):
+            headers["idempotency-key"] = str(uuid.uuid4())
+        r = self._http.request(method, f"{self.url}{path}", headers=headers, **kw)
         if r.status_code >= 400:
             try:
                 detail = r.json()
             except ValueError:
                 detail = r.text
             raise httpx.HTTPStatusError(f"{r.status_code} {detail}", request=r.request, response=r)
-        return r.json() if r.content and "json" in r.headers.get("content-type", "") else None
+        ct = r.headers.get("content-type", "")
+        is_json = bool(_JSON_CT.match(ct)) and not re.search(r"ndjson|jsonl|json-seq", ct, re.IGNORECASE)
+        if not r.content:
+            return None
+        if is_json:
+            return r.json()
+        if re.search(r"text/html", ct, re.IGNORECASE) or (ct and not re.search(r"ndjson|jsonl|json-seq|text/csv|text/plain", ct, re.IGNORECASE)):
+            raise ValueError(f"Expected JSON response from {method} {path}, got {ct}")
+        return r.text
 
     def send_events(self, events: Iterable[dict[str, Any]], *, batch: int = 5000) -> int:
         """Send business events (outcome evidence). Each needs system, object, record_id, event_type and ts."""
+        if not isinstance(batch, int) or batch < 1 or batch > 10000:
+            raise ValueError("batch must be an integer between 1 and 10000")
         sent, buf = 0, []
         for e in events:
             buf.append({**e, "ts": _iso(e.get("ts"))})
             if len(buf) >= batch:
-                self._req("POST", "/v1/events", json={"events": buf}); sent += len(buf); buf = []
+                self._req("POST", "/v1/events", json={"events": buf})
+                sent += len(buf)
+                buf = []
         if buf:
-            self._req("POST", "/v1/events", json={"events": buf}); sent += len(buf)
+            self._req("POST", "/v1/events", json={"events": buf})
+            sent += len(buf)
         return sent
 
     def outcome(self, *, system: str, object: str, record_id: str, event_type: str, outcome_ref: str | None = None,
@@ -69,8 +98,23 @@ class ControlPlane:
                 rec[k] = v
         self._req("POST", "/v1/hitl-records", json={"records": [rec]})
 
-    def agents(self, q: str | None = None) -> list[dict[str, Any]]:
-        return self._req("GET", "/v1/agents", params={"q": q} if q else None)["items"]
+    def agents(self, q: str | None = None, *, limit: int | None = None) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        page_size = min(max(1, limit or 500), 500)
+        cursor: str | None = None
+        for _ in range(50):
+            params: dict[str, Any] = {"limit": page_size}
+            if q:
+                params["q"] = q
+            if cursor:
+                params["cursor"] = cursor
+            r = self._req("GET", "/v1/agents", params=params)
+            page = r.get("items") or []
+            items.extend(page)
+            cursor = r.get("next_cursor")
+            if not cursor or not page or (limit is not None and len(items) >= limit):
+                break
+        return items[:limit] if limit is not None else items
 
     # ---- MCP server registry ----
 
@@ -96,11 +140,12 @@ class ControlPlane:
             body["tools"] = list(tools)
         if note:
             body["note"] = note
-        return self._req("POST", f"/v1/mcp-servers/{server}/submit", json=body)
+        return self._req("POST", f"/v1/mcp-servers/{quote(server, safe='')}/submit", json=body)
 
     def mcp_usage(self, server: str, hours: int = 168) -> dict[str, Any]:
         """Calls, blocks, errors, latency and cost per tool and agent for one server."""
-        return self._req("GET", f"/v1/mcp-servers/{server}/usage", params={"hours": hours})
+        return self._req("GET", f"/v1/mcp-servers/{quote(server, safe='')}/usage", params={"hours": hours})
 
     def close(self) -> None:
-        self._http.close()
+        if self._owns_http:
+            self._http.close()

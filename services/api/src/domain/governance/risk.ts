@@ -17,23 +17,25 @@ export interface RiskSignals {
 export const HIGH_RISK_DOMAINS = ['biometrics', 'critical_infrastructure', 'education', 'employment', 'essential_services', 'credit', 'insurance_pricing', 'law_enforcement', 'migration', 'justice', 'democratic_processes'];
 export const PROHIBITED = ['social_scoring', 'manipulation', 'exploiting_vulnerabilities', 'workplace_emotion_recognition', 'untargeted_face_scraping', 'predictive_policing_individuals'];
 
-export function signalsFromAnswers(a: Record<string, any>): RiskSignals {
-  const classes: string[] = Array.isArray(a.data_classes) ? a.data_classes : [];
+export function signalsFromAnswers(a: Record<string, any> = {}): RiskSignals {
+  const classes: string[] = Array.isArray(a?.data_classes) ? a.data_classes : [];
   const has = (re: RegExp) => classes.some((c) => re.test(String(c).toLowerCase()));
   const dataSensitivity: RiskSignals['dataSensitivity'] =
     has(/special|health|biometric|criminal|child/) ? 3 :
     has(/personal|confidential|client|financial|restricted/) ? 2 :
     has(/internal/) ? 1 : 0;
+  const rawAutonomy = Number(a?.autonomy_level ?? 0);
+  const autonomy = Number.isFinite(rawAutonomy) ? Math.max(0, Math.min(4, rawAutonomy)) : 0;
   return {
     dataSensitivity,
-    autonomy: Math.max(0, Math.min(4, Number(a.autonomy_level ?? 0))),
-    externalActions: !!a.external_actions,
-    userPopulation: (['team', 'enterprise', 'external'].includes(a.user_population) ? a.user_population : 'enterprise'),
-    regulatedDomain: HIGH_RISK_DOMAINS.includes(a.regulated_domain) ? a.regulated_domain : null,
-    prohibitedPractice: PROHIBITED.includes(a.prohibited_practice) ? a.prohibited_practice : null,
-    interactsWithPeople: a.interacts_with_people !== false,
-    generatesContent: !!a.generates_content,
-    region: Array.isArray(a.regions) ? a.regions : []
+    autonomy,
+    externalActions: !!a?.external_actions,
+    userPopulation: (['team', 'enterprise', 'external'].includes(a?.user_population) ? a.user_population : 'enterprise'),
+    regulatedDomain: HIGH_RISK_DOMAINS.includes(a?.regulated_domain) ? a.regulated_domain : null,
+    prohibitedPractice: PROHIBITED.includes(a?.prohibited_practice) ? a.prohibited_practice : null,
+    interactsWithPeople: a?.interacts_with_people !== false,
+    generatesContent: !!a?.generates_content,
+    region: Array.isArray(a?.regions) ? a.regions : []
   };
 }
 

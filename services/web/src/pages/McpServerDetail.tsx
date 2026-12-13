@@ -1,11 +1,12 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { Page } from '../components/Layout';
 import { BarList } from '../components/charts';
-import { Card, Chips, Confirm, Empty, ErrorBox, Field, Loading, Modal, Pill, Stat, StatusPill, Tabs } from '../components/ui';
+import { Card, Chips, Combobox, Confirm, CopyButton, Empty, ErrorBox, Field, Loading, Modal, MultiSelect, Pill, Stat, StatusPill, Tabs, type SelectOption } from '../components/ui';
 import { patch, post, put } from '../lib/api';
 import { ago, date, dateTime, money, ms, num, pct } from '../lib/format';
 import { mcpActions, statusSentence, toolTone, type McpAction } from '../lib/mcp';
+import { CURRENCY_OPTIONS, DATA_CLASS_OPTIONS, MCP_VENDOR_OPTIONS } from '../lib/options';
 import { useSession } from '../lib/session';
 import { useToast } from '../lib/toast';
 import { useApi } from '../lib/useApi';
@@ -35,6 +36,7 @@ export default function McpServerDetail() {
   return (
     <Page title={srv.name} sub={<><span className="mono">/mcp/{srv.slug}</span> · Tier {srv.risk_tier} · {srv.endpoint_url ?? srv.transport}</>}
       actions={<>
+        <CopyButton text={srv.gateway_url || `/mcp/${srv.slug}`} label="Copy URL" onCopied={() => toast('Gateway URL copied')} />
         <StatusPill status={srv.status} />
         {actions.map((a) => <button key={a.label} className={`btn ${a.danger ? 'danger' : a.to === 'submit' ? 'primary' : ''}`} onClick={() => (a.to === 'submit' ? setSubmitting(true) : setAction(a))}>{a.label}</button>)}
       </>}>
@@ -198,16 +200,44 @@ function AgentsTab({ srv }: { srv: any }) {
 function SettingsTab({ srv, reload }: { srv: any; reload: () => void }) {
   const { can } = useSession();
   const toast = useToast();
+  const people = useApi<any>('/v1/people?limit=200');
+  const bus = useApi<any>('/v1/business-units');
   const [f, setF] = useState({
-    name: srv.name, description: srv.description ?? '', endpoint_url: srv.endpoint_url ?? '', risk_tier: String(srv.risk_tier), price_per_call: String(Number(srv.price_per_call)),
-    unlisted_tools: srv.unlisted_tools, pin_definitions: !!srv.pin_definitions, data_classes: String((srv.data_classes ?? []).join(', '))
+    name: srv.name,
+    description: srv.description ?? '',
+    endpoint_url: srv.endpoint_url ?? '',
+    transport: srv.transport ?? 'streamable_http',
+    auth_mode: srv.auth_mode ?? 'none',
+    vendor: srv.vendor ?? '',
+    bu_id: srv.bu_id ?? '',
+    owner_id: srv.owner_id ?? '',
+    risk_tier: String(srv.risk_tier),
+    price_per_call: String(Number(srv.price_per_call)),
+    currency: srv.currency ?? 'USD',
+    unlisted_tools: srv.unlisted_tools,
+    pin_definitions: !!srv.pin_definitions,
+    data_classes: (srv.data_classes ?? []) as string[],
   });
+  const buOptions = useMemo<SelectOption[]>(() => (bus.data?.items ?? []).map((b: any) => ({ value: b.bu_id, label: b.name, hint: b.cost_centre || undefined })), [bus.data]);
+  const ownerOptions = useMemo<SelectOption[]>(() => (people.data?.items ?? []).map((p: any) => ({ value: p.person_id, label: p.display_name, hint: p.email || undefined })), [people.data]);
   const set = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => setF({ ...f, [k]: e.target.value });
   const save = async () => {
     try {
       await patch(`/v1/mcp-servers/${srv.server_id}`, {
-        name: f.name, description: f.description, endpoint_url: f.endpoint_url || null, risk_tier: Number(f.risk_tier), price_per_call: Number(f.price_per_call) || 0,
-        unlisted_tools: f.unlisted_tools, pin_definitions: f.pin_definitions, data_classes: f.data_classes.split(',').map((x) => x.trim()).filter(Boolean)
+        name: f.name.trim(),
+        description: f.description,
+        endpoint_url: f.endpoint_url.trim() || null,
+        transport: f.transport,
+        auth_mode: f.auth_mode,
+        vendor: f.vendor || null,
+        bu_id: f.bu_id || null,
+        owner_id: f.owner_id || null,
+        risk_tier: Number(f.risk_tier),
+        price_per_call: Number(f.price_per_call) || 0,
+        currency: f.currency || 'USD',
+        unlisted_tools: f.unlisted_tools,
+        pin_definitions: f.pin_definitions,
+        data_classes: f.data_classes,
       });
       toast('Saved'); reload();
     } catch (e) { toast((e as Error).message, true); }
@@ -215,14 +245,37 @@ function SettingsTab({ srv, reload }: { srv: any; reload: () => void }) {
   const editable = can('mcp:write') && srv.status !== 'Retired';
   return (
     <Card title="Settings">
-      {srv.gateway_url && <p className="small">Agents call it at <span className="mono">{srv.gateway_url}</span> with their agent key.</p>}
+      {srv.gateway_url && (
+        <div className="row" style={{ marginBottom: 12 }}>
+          <span className="small">Agents call it at <span className="mono">{srv.gateway_url}</span> with their agent key.</span>
+          <CopyButton text={srv.gateway_url} label="Copy URL" onCopied={() => toast('Gateway URL copied')} />
+        </div>
+      )}
       <div className="grid g2">
         <Field label="Name"><input className="input" value={f.name} onChange={set('name')} disabled={!editable} /></Field>
         <Field label="Endpoint URL" hint="On an approved server, only an approver can change this."><input className="input" value={f.endpoint_url} onChange={set('endpoint_url')} disabled={!editable} /></Field>
-        <Field label="Risk tier"><select className="input" value={f.risk_tier} onChange={set('risk_tier')} disabled={!editable}>{[1, 2, 3, 4].map((t) => <option key={t} value={t}>Tier {t}</option>)}</select></Field>
+        <Field label="Transport">
+          <select className="input" value={f.transport} onChange={set('transport')} disabled={!editable}>
+            <option value="streamable_http">Streamable HTTP</option>
+            <option value="sse">Server-Sent Events (SSE)</option>
+            <option value="stdio">Standard I/O</option>
+          </select>
+        </Field>
+        <Field label="Upstream authentication">
+          <select className="input" value={f.auth_mode} onChange={set('auth_mode')} disabled={!editable}>
+            <option value="none">None</option>
+            <option value="gateway_credential">Gateway-managed credential</option>
+            <option value="passthrough">Pass through caller token</option>
+          </select>
+        </Field>
+        <Field label="Business unit"><Combobox value={f.bu_id} onChange={(v) => setF({ ...f, bu_id: v })} options={buOptions} disabled={!editable} placeholder="Select business unit…" ariaLabel="Business unit" /></Field>
+        <Field label="Owner"><Combobox value={f.owner_id} onChange={(v) => setF({ ...f, owner_id: v })} options={ownerOptions} disabled={!editable} placeholder="Search people…" ariaLabel="Owner" /></Field>
+        <Field label="Vendor"><Combobox value={f.vendor} onChange={(v) => setF({ ...f, vendor: v })} options={MCP_VENDOR_OPTIONS} allowCustom disabled={!editable} placeholder="Select or enter vendor…" ariaLabel="Vendor" /></Field>
+        <Field label="Risk tier"><select className="input" value={f.risk_tier} onChange={set('risk_tier')} disabled={!editable}><option value="1">Tier 1 · critical</option><option value="2">Tier 2 · high</option><option value="3">Tier 3 · standard</option><option value="4">Tier 4 · low</option></select></Field>
         <Field label="Price per call"><input className="input" type="number" min="0" step="0.0001" value={f.price_per_call} onChange={set('price_per_call')} disabled={!editable} /></Field>
+        <Field label="Currency"><Combobox value={f.currency} onChange={(v) => setF({ ...f, currency: v || 'USD' })} options={CURRENCY_OPTIONS} clearable={false} disabled={!editable} ariaLabel="Currency" /></Field>
         <Field label="Tools not in the catalogue"><select className="input" value={f.unlisted_tools} onChange={set('unlisted_tools')} disabled={!editable}><option value="deny">Refuse them</option><option value="allow">Allow and record them</option></select></Field>
-        <Field label="Data classes" hint="Comma separated"><input className="input" value={f.data_classes} onChange={set('data_classes')} disabled={!editable} /></Field>
+        <Field label="Data classes"><MultiSelect values={f.data_classes} onChange={(v) => setF({ ...f, data_classes: v })} options={DATA_CLASS_OPTIONS} allowCustom disabled={!editable} placeholder="Select data classes…" ariaLabel="Data classes" /></Field>
       </div>
       <Field label="Description"><textarea className="input" rows={3} value={f.description} onChange={set('description')} disabled={!editable} /></Field>
       <label className="check"><input type="checkbox" checked={f.pin_definitions} onChange={(e) => setF({ ...f, pin_definitions: e.target.checked })} disabled={!editable} />Send an approved tool back to review when its definition changes</label>

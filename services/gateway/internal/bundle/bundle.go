@@ -99,6 +99,20 @@ type Policy struct {
 	Rego     string         `json:"rego"`
 }
 
+type ExperimentVariant struct {
+	Key       string  `json:"key"`
+	Model     string  `json:"model,omitempty"`
+	PromptRef string  `json:"prompt_ref,omitempty"`
+	Weight    float64 `json:"weight"`
+}
+
+type Experiment struct {
+	ExperimentID string              `json:"experiment_id"`
+	AgentID      string              `json:"agent_id"`
+	Variants     []ExperimentVariant `json:"variants"`
+	Guard        map[string]any      `json:"guard,omitempty"`
+}
+
 type Manifest struct {
 	TenantID              string `json:"tenant_id"`
 	TenantSlug            string `json:"tenant_slug"`
@@ -107,10 +121,10 @@ type Manifest struct {
 	HoldTimeoutSeconds    int    `json:"hold_timeout_seconds"`
 	// ProviderPassthrough lets the gateway forward an agent's own provider credential when the
 	// gateway holds none for the upstream. Tenant setting gateway_provider_passthrough; off by default.
-	ProviderPassthrough bool             `json:"provider_passthrough,omitempty"`
-	Policies            []Policy         `json:"policies"`
-	Agents              []Agent          `json:"agents"`
-	Experiments         []map[string]any `json:"experiments"`
+	ProviderPassthrough bool         `json:"provider_passthrough,omitempty"`
+	Policies            []Policy     `json:"policies"`
+	Agents              []Agent      `json:"agents"`
+	Experiments         []Experiment `json:"experiments"`
 	// MCP server registry and the tenant's enforcement mode (enforce, monitor, off).
 	MCPEnforcement string      `json:"mcp_enforcement,omitempty"`
 	MCPServers     []MCPServer `json:"mcp_servers,omitempty"`
@@ -165,17 +179,18 @@ func Verify(pub ed25519.PublicKey, env Envelope) (*Manifest, error) {
 
 // Tenant is a loaded, compiled bundle for one tenant.
 type Tenant struct {
-	Revision   int64
-	SHA256     string
-	Manifest   *Manifest
-	Policies   *policy.Set
-	PolicyMeta map[string]Policy
-	Agents     map[string]*Agent // by agent_id
-	BySlug     map[string]*Agent
-	KeyIndex   map[string]*Agent     // by key prefix
-	MCP        map[string]*MCPServer // registered MCP servers by slug
-	LoadedAt   time.Time             // when this revision was verified and loaded
-	CheckedAt  time.Time             // last successful contact with the control plane
+	Revision    int64
+	SHA256      string
+	Manifest    *Manifest
+	Policies    *policy.Set
+	PolicyMeta  map[string]Policy
+	Agents      map[string]*Agent // by agent_id
+	BySlug      map[string]*Agent
+	KeyIndex    map[string][]*Agent    // by key prefix (slice handles prefix collisions safely)
+	MCP         map[string]*MCPServer  // registered MCP servers by slug
+	Experiments map[string]*Experiment // running experiments by agent_id
+	LoadedAt    time.Time              // when this revision was verified and loaded
+	CheckedAt   time.Time              // last successful contact with the control plane
 }
 
 // Compile builds the in-memory structures for a verified manifest.
@@ -187,21 +202,38 @@ func Compile(ctx context.Context, rev int64, digest string, m *Manifest) *Tenant
 		meta[p.Key] = p
 	}
 	t := &Tenant{Revision: rev, SHA256: digest, Manifest: m, Policies: policy.NewSet(ctx, mods), PolicyMeta: meta,
-		Agents: map[string]*Agent{}, BySlug: map[string]*Agent{}, KeyIndex: map[string]*Agent{}, MCP: map[string]*MCPServer{}, LoadedAt: time.Now(), CheckedAt: time.Now()}
+		Agents: map[string]*Agent{}, BySlug: map[string]*Agent{}, KeyIndex: map[string][]*Agent{}, MCP: map[string]*MCPServer{},
+		Experiments: map[string]*Experiment{}, LoadedAt: time.Now(), CheckedAt: time.Now()}
 	for i := range m.MCPServers {
 		s := &m.MCPServers[i]
 		s.index()
 		t.MCP[s.Slug] = s
+	}
+	for i := range m.Experiments {
+		e := &m.Experiments[i]
+		if e.AgentID != "" && len(e.Variants) > 0 {
+			if _, exists := t.Experiments[e.AgentID]; !exists {
+				t.Experiments[e.AgentID] = e
+			}
+		}
 	}
 	for i := range m.Agents {
 		a := &m.Agents[i]
 		t.Agents[a.AgentID] = a
 		t.BySlug[a.Slug] = a
 		for _, k := range a.Keys {
-			t.KeyIndex[k.Prefix] = a
+			t.KeyIndex[k.Prefix] = append(t.KeyIndex[k.Prefix], a)
 		}
 	}
 	return t
+}
+
+// ExperimentFor returns the active experiment for an agent, if any.
+func (t *Tenant) ExperimentFor(agentID string) *Experiment {
+	if t.Experiments == nil {
+		return nil
+	}
+	return t.Experiments[agentID]
 }
 
 // Lookup finds an agent of this tenant by id or slug.

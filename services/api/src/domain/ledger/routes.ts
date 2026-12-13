@@ -10,6 +10,7 @@ import { audit } from '../../services/audit.js';
 import { getAgent } from '../registry/service.js';
 import { scopeClause } from '../registry/routes.js';
 import { closePeriod, computeContractRange, refreshSnapshot } from './service.js';
+import { csvCell } from '../../lib/csv.js';
 import { monthRange, isoDate, daysInMonth } from '../../lib/time.js';
 import { telemetry } from '../../services/clickhouse.js';
 
@@ -62,7 +63,7 @@ async function insertKpi(db: Db, tenantId: string, contractId: string, role: 'pr
   return one(db, `INSERT INTO kpi_definition (tenant_id, contract_id, template_id, role, name, unit, direction, formula, evidence_source_id, unit_value, unit_value_currency,
       attribution_coefficient, baseline_quantity, guard_min, guard_max, modelled_factor)
     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING *`, [tenantId, contractId, tpl?.template_id ?? null, role, name, k.unit ?? tpl?.unit ?? 'count',
-    k.direction ?? tpl?.direction ?? 'increase', tpl?.formula_sql ?? null, esId, k.unit_value?.amount ?? null, k.unit_value?.currency ?? currency,
+    k.direction ?? tpl?.direction ?? 'increase', tpl?.formula_sql ?? null, esId, k.unit_value?.amount ?? null, (k.unit_value?.currency ?? currency).toUpperCase(),
     k.attribution_coefficient ?? null, k.baseline_quantity ?? null, k.min ?? null, k.max ?? null, k.modelled_factor ?? null]);
 }
 
@@ -75,7 +76,7 @@ async function getContract(db: Db, id: string) {
 
 /** Live preview of the value formula with last month's volume (S06). */
 async function preview(db: Db, c: any) {
-  const last = await one(db, `SELECT sum(volume) AS volume, sum(cost_total) AS cost FROM value_snapshot WHERE agent_id = $1 AND period_date >= date_trunc('month', now() - interval '1 month')::date AND period_date < date_trunc('month', now())::date`, [c.agent_id]);
+  const last = await one(db, `SELECT sum(volume) AS volume, sum(cost_total) AS cost FROM value_snapshot WHERE agent_id = $1 AND period_date >= date_trunc('month', (now() AT TIME ZONE 'UTC') - interval '1 month')::date AND period_date < date_trunc('month', now() AT TIME ZONE 'UTC')::date`, [c.agent_id]);
   const primary = c.kpis.find((k: any) => k.role === 'primary');
   const coeff = primary?.attribution_coefficient ?? (c.attribution_method === 'direct' ? 1 : 1);
   const benefit = Number(last?.volume ?? 0) * Number(primary?.unit_value ?? 0) * coeff;
@@ -107,16 +108,52 @@ onApprovalDecided('contract', async (db, tenantId, req, actor) => {
 
 onApprovalDecided('ledger_correction', async (db, tenantId, req, actor) => {
   if (req.status !== 'approved') return;
-  const k = req.context as any;
-  await db.query(`INSERT INTO ledger_entry (tenant_id, contract_id, agent_id, period_date, entry_type, component, amount, currency, amount_reporting, method, confidence, source_refs, reverses_entry_id, reason, is_correction, approved_by, created_by)
-    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'correction',$10,$11,$12,$13,true,$14,$15)`, [tenantId, k.contract_id, k.agent_id, k.period_date, k.entry_type, k.component, k.amount, k.currency, k.amount_reporting,
-    k.confidence ?? 0.9, JSON.stringify(k.source_refs), k.reverses_entry_id ?? null, k.reason, actor.id, req.requested_by]);
-  const c = await one(db, `SELECT * FROM intent_contract WHERE contract_id = $1`, [k.contract_id]);
-  await refreshSnapshot(db, tenantId, c, k.period_date);
+  const ctx = req.context as any;
+  const items: any[] = Array.isArray(ctx.entries) ? ctx.entries : [ctx];
+  for (const k of items) {
+    await db.query(`INSERT INTO ledger_entry (tenant_id, contract_id, agent_id, period_date, entry_type, component, amount, currency, amount_reporting, method, confidence, source_refs, reverses_entry_id, reason, is_correction, approved_by, created_by)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'correction',$10,$11,$12,$13,true,$14,$15)`, [tenantId, k.contract_id, k.agent_id, k.period_date, k.entry_type, k.component, k.amount, k.currency, k.amount_reporting,
+      k.confidence ?? 0.9, JSON.stringify(k.source_refs), k.reverses_entry_id ?? null, k.reason, actor.id, req.requested_by]);
+  }
+  const first = items[0];
+  if (first) {
+    const c = await one(db, `SELECT * FROM intent_contract WHERE contract_id = $1`, [first.contract_id]);
+    if (c) await refreshSnapshot(db, tenantId, c, first.period_date);
+  }
 });
 
 export function ledgerRoutes(r: Router) {
   r.route('GET', '/v1/kpi-templates', 'contracts:read', async (ctx) => ctx.tx(async (db) => ({ items: await many(db, `SELECT * FROM kpi_template ORDER BY use_case`) })));
+  r.route('GET', '/v1/kpi-templates/suggest', 'contracts:read', async (ctx) => {
+    const q = ctx.query(z.object({ agent_id: z.string().uuid().optional(), category: z.string().optional(), platform: z.string().optional() }));
+    return ctx.tx(async (db) => {
+      const templates = await many(db, `SELECT * FROM kpi_template ORDER BY use_case`);
+      let platform = q.platform?.toLowerCase() ?? '';
+      let category = q.category?.toUpperCase() ?? '';
+      let text = '';
+      if (q.agent_id) {
+        const a = await getAgent(db, q.agent_id);
+        assertBuAccess(ctx.p, 'contracts:read', a.bu_id);
+        platform = String(a.platform ?? '').toLowerCase();
+        category = String(a.category ?? '').toUpperCase();
+        text = `${a.name} ${a.purpose ?? ''} ${a.description ?? ''} ${(a.tools ?? []).join(' ')}`.toLowerCase();
+      }
+      const scored = templates.map((t: any) => {
+        let score = 0;
+        const sys = String(t.evidence_system ?? '').toLowerCase();
+        const uc = String(t.use_case ?? '').toLowerCase();
+        const nm = String(t.name ?? '').toLowerCase();
+        if (platform && (sys.includes(platform) || platform.includes(sys))) score += 3;
+        if (text && (text.includes(sys) || uc.split(/\W+/).some((w) => w.length > 3 && text.includes(w)))) score += 2;
+        if (category === 'CONV' && /support|ticket|case|chat|service/i.test(`${uc} ${nm}`)) score += 2;
+        if (category === 'CODE' && /code|pr|pull|dev|deploy|bug/i.test(`${uc} ${nm}`)) score += 2;
+        if (category === 'DATA' && /data|report|query|pipeline/i.test(`${uc} ${nm}`)) score += 2;
+        if (category === 'RPA' && /invoice|order|claim|process|finance/i.test(`${uc} ${nm}`)) score += 2;
+        return { ...t, match_score: score };
+      }).sort((a, b) => b.match_score - a.match_score || String(a.use_case).localeCompare(String(b.use_case)));
+      return { items: scored };
+    });
+  });
 
   // All contracts (latest version per agent) for the Contracts screen.
   r.route('GET', '/v1/contracts', 'contracts:read', async (ctx) => {
@@ -134,21 +171,25 @@ export function ledgerRoutes(r: Router) {
   r.route('GET', '/v1/agents/:id/contracts', 'contracts:read', async (ctx) => ctx.tx(async (db) => {
     const a = await getAgent(db, ctx.params.id);
     assertBuAccess(ctx.p, 'contracts:read', a.bu_id);
-    const items = await many(db, `SELECT contract_id FROM intent_contract WHERE agent_id = $1 ORDER BY version DESC`, [a.agent_id]);
-    return { items: await Promise.all(items.map((i) => getContract(db, i.contract_id))) };
+    const ids = await many(db, `SELECT contract_id FROM intent_contract WHERE agent_id = $1 ORDER BY version DESC`, [a.agent_id]);
+    const items = [];
+    for (const i of ids) items.push(await getContract(db, i.contract_id));
+    return { items };
   }));
 
   // Create a contract (section 9.4 example).
   r.route('POST', '/v1/agents/:id/contracts', 'contracts:write', async (ctx) => {
     const b = ctx.body(contractSchema);
+    const [bf, bt] = b.baseline.period.split('/');
+    if (bf > bt) throw badRequest('baseline.period start date must be on or before end date');
     return ctx.tx(async (db) => {
       const a = await getAgent(db, ctx.params.id);
       assertBuAccess(ctx.p, 'contracts:write', a.bu_id);
       const owner = b.owner_id ?? a.owner_id;
       if (!owner) throw badRequest('The agent has no owner; set owner_id');
       const tenant = await one(db, `SELECT reporting_currency FROM tenant WHERE tenant_id = $1`, [ctx.tenantId]);
-      const currency = b.currency ?? b.primary_kpi.unit_value?.currency ?? tenant.reporting_currency;
-      const [bf, bt] = b.baseline.period.split('/');
+      const currency = (b.currency ?? b.primary_kpi.unit_value?.currency ?? tenant.reporting_currency).toUpperCase();
+      await db.query(`SELECT pg_advisory_xact_lock(727205, hashtext($1))`, [a.agent_id]);
       const v = await one(db, `SELECT coalesce(max(version), 0) + 1 AS v FROM intent_contract WHERE agent_id = $1`, [a.agent_id]);
       const hitl = { ...b.hitl, rate_key: b.hitl.rate_key ?? b.hitl.loaded_rate_ref?.replace(/^rates\./, '') };
       const c = await one(db, `INSERT INTO intent_contract (tenant_id, agent_id, version, outcome_statement, baseline_value, baseline_period, target_value, target_net_value_monthly, target_date,
@@ -156,7 +197,7 @@ export function ledgerRoutes(r: Router) {
         VALUES ($1,$2,$3,$4,$5,daterange($6::date,$7::date,'[]'),$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,make_interval(days => $18),$19,$20,$21) RETURNING *`, [
         ctx.tenantId, a.agent_id, v.v, b.outcome_statement, b.baseline.value, bf, bt, b.target.value ?? b.target.net_value_monthly, b.target.net_value_monthly, b.target.date,
         b.cost_cap_monthly ?? null, currency, b.cost_components, b.attribution_method, hitl, b.build_cost, b.build_life_months, Number(b.review_cadence.slice(1, -1)),
-        owner, b.finance_approver_id ?? null, ctx.p.id]);
+        owner, b.finance_approver_id ?? null, ctx.p.kind === 'user' ? ctx.p.id : null]);
       const primary = await insertKpi(db, ctx.tenantId, c.contract_id, 'primary', b.primary_kpi, currency);
       for (const k of b.secondary_kpis) await insertKpi(db, ctx.tenantId, c.contract_id, 'secondary', k, currency);
       for (const k of b.guard_kpis) await insertKpi(db, ctx.tenantId, c.contract_id, 'guard', k, currency);
@@ -175,6 +216,7 @@ export function ledgerRoutes(r: Router) {
 
   r.route('POST', '/v1/contracts/:id/submit', 'contracts:write', async (ctx) => ctx.tx(async (db) => {
     const c = await getContract(db, ctx.params.id);
+    assertBuAccess(ctx.p, 'contracts:write', c.bu_id);
     if (c.status !== 'draft' && c.status !== 'rejected') throw conflict(`Contract is ${c.status}`);
     const primary = c.kpis.find((k: any) => k.role === 'primary');
     const missing = [!primary?.evidence_source_id && 'evidence source for the primary KPI', !primary?.unit_value && 'unit value'].filter(Boolean) as string[];
@@ -194,21 +236,42 @@ export function ledgerRoutes(r: Router) {
   r.route('POST', '/v1/contracts/:id/approve', 'approvals:decide', async (ctx) => {
     const b = ctx.body(z.object({ comment: z.string().optional() }));
     return ctx.tx(async (db) => {
-      const req = await one(db, `SELECT request_id FROM approval_request WHERE subject_type = 'contract' AND subject_id = $1 AND status = 'pending'`, [ctx.params.id]);
+      const c = await getContract(db, ctx.params.id);
+      assertBuAccess(ctx.p, 'approvals:decide', c.bu_id);
+      const req = await one(db, `SELECT request_id FROM approval_request WHERE subject_type = 'contract' AND subject_id = $1 AND status = 'pending'`, [c.contract_id]);
       if (!req) throw conflict('Contract has no pending approval');
       const { decide } = await import('../../services/approvals.js');
       await decide(db, ctx.tenantId, req.request_id, ctx.p, 'approved', b.comment);
-      return getContract(db, ctx.params.id);
+      return getContract(db, c.contract_id);
     });
   });
   r.route('POST', '/v1/contracts/:id/reject', 'approvals:decide', async (ctx) => {
     const b = ctx.body(z.object({ comment: z.string().min(3) }));
     return ctx.tx(async (db) => {
-      const req = await one(db, `SELECT request_id FROM approval_request WHERE subject_type = 'contract' AND subject_id = $1 AND status = 'pending'`, [ctx.params.id]);
+      const c = await getContract(db, ctx.params.id);
+      assertBuAccess(ctx.p, 'approvals:decide', c.bu_id);
+      const req = await one(db, `SELECT request_id FROM approval_request WHERE subject_type = 'contract' AND subject_id = $1 AND status = 'pending'`, [c.contract_id]);
       if (!req) throw conflict('Contract has no pending approval');
       const { decide } = await import('../../services/approvals.js');
       await decide(db, ctx.tenantId, req.request_id, ctx.p, 'rejected', b.comment);
-      return getContract(db, ctx.params.id);
+      return getContract(db, c.contract_id);
+    });
+  });
+
+  // Close a contract (e.g. during agent retirement so the ledgerClosed lifecycle guard can pass).
+  r.route('POST', '/v1/contracts/:id/close', 'contracts:write', async (ctx) => {
+    const b = ctx.body(z.object({ reason: z.string().min(3).max(2000).default('Closed') }));
+    return ctx.tx(async (db) => {
+      const c = await getContract(db, ctx.params.id);
+      assertBuAccess(ctx.p, 'contracts:write', c.bu_id);
+      if (!['approved', 'in_review', 'draft'].includes(c.status)) throw conflict(`Contract is already ${c.status}`);
+      await db.query(`UPDATE intent_contract SET status = 'closed' WHERE contract_id = $1`, [c.contract_id]);
+      if (c.status === 'in_review') {
+        await db.query(`UPDATE approval_request SET status = 'cancelled', decided_at = now() WHERE subject_type = 'contract' AND subject_id = $1 AND status = 'pending'`, [c.contract_id]);
+      }
+      await ctx.audit(db, { action: 'contract.closed', subjectType: 'contract', subjectId: c.contract_id, payload: { agent_id: c.agent_id, previous_status: c.status, reason: b.reason } });
+      await enqueue(db, ctx.tenantId, 'policy.bundle_build', {}, { dedupeKey: `bundle:${ctx.tenantId}` });
+      return getContract(db, c.contract_id);
     });
   });
 
@@ -217,7 +280,7 @@ export function ledgerRoutes(r: Router) {
     const b = ctx.body(z.object({ hourly_rate: z.number().min(0), currency: z.string().length(3), description: z.string().optional() }));
     return ctx.tx((db) => one(db, `INSERT INTO labour_rate (tenant_id, key, hourly_rate, currency, description, approved_by) VALUES ($1,$2,$3,$4,$5,$6)
       ON CONFLICT (tenant_id, key) DO UPDATE SET hourly_rate = EXCLUDED.hourly_rate, currency = EXCLUDED.currency, description = EXCLUDED.description, approved_by = EXCLUDED.approved_by, updated_at = now() RETURNING *`,
-      [ctx.tenantId, ctx.params.key, b.hourly_rate, b.currency, b.description ?? null, ctx.p.personId ?? null]));
+      [ctx.tenantId, ctx.params.key, b.hourly_rate, b.currency.toUpperCase(), b.description ?? null, ctx.p.personId ?? null]));
   });
   r.route('GET', '/v1/labour-rates', 'ledger:read', async (ctx) => ctx.tx(async (db) => ({ items: await many(db, `SELECT * FROM labour_rate ORDER BY key`) })));
   r.route('PUT', '/v1/fx-rates/:period/:currency', 'ledger:write', async (ctx) => {
@@ -297,7 +360,7 @@ export function ledgerRoutes(r: Router) {
       items: await many(db, `SELECT to_char(date_trunc('month', s.period_date), 'YYYY-MM') AS period, round(sum(s.benefit), 2) AS benefit, round(sum(s.cost_total), 2) AS cost,
           round(sum(s.net_value), 2) AS net_value, round(sum(s.target_daily), 2) AS target
         FROM value_snapshot s JOIN agent a ON a.agent_id = s.agent_id
-        WHERE ${where.join(' AND ')} AND s.period_date >= date_trunc('month', now()) - make_interval(months => $${params.length} - 1)
+        WHERE ${where.join(' AND ')} AND s.period_date >= date_trunc('month', now() AT TIME ZONE 'UTC') - make_interval(months => $${params.length} - 1)
         GROUP BY 1 ORDER BY 1`, params)
     }));
   });
@@ -324,15 +387,16 @@ export function ledgerRoutes(r: Router) {
   r.route('GET', '/v1/ledger/export', 'ledger:export', async (ctx) => {
     const q = ctx.query(z.object({ period: z.string().regex(/^\d{4}-\d{2}$/), format: z.enum(['csv', 'json']).default('csv') }));
     const m = monthRange(q.period);
+    const params: unknown[] = [m.from, m.to, q.period];
+    const scope = scopeClause(buScope(ctx.p, 'ledger:export'), params);
     const rows = await ctx.tx((db) => many(db, `SELECT $3::text AS period, coalesce(a.cost_centre, bu.cost_centre, 'UNASSIGNED') AS cost_centre, coalesce(bu.name, 'Unassigned') AS business_unit, a.platform,
         e.entry_type, e.component, round(sum(e.amount_reporting), 2) AS amount_reporting, t.reporting_currency AS currency, count(*)::int AS entries
       FROM ledger_entry e JOIN agent a ON a.agent_id = e.agent_id LEFT JOIN business_unit bu ON bu.bu_id = a.bu_id JOIN tenant t ON t.tenant_id = e.tenant_id
-      WHERE e.period_date BETWEEN $1 AND $2 GROUP BY 1,2,3,4,5,6,8 ORDER BY 2,3,4,5,6`, [m.from, m.to, q.period]));
+      WHERE e.period_date BETWEEN $1 AND $2 AND ${scope} GROUP BY 1,2,3,4,5,6,8 ORDER BY 2,3,4,5,6`, params));
     if (q.format === 'json') return { items: rows };
     const cols = ['period', 'cost_centre', 'business_unit', 'platform', 'entry_type', 'component', 'amount_reporting', 'currency', 'entries'];
-    const esc = (v: unknown) => { const s = String(v ?? ''); const safe = /^[=+\-@]/.test(s) && Number.isNaN(Number(s)) ? `'${s}` : s; return /[",\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe; };
     ctx.reply.header('content-type', 'text/csv; charset=utf-8').header('content-disposition', `attachment; filename="ledger-${q.period}.csv"`);
-    return [cols.join(','), ...rows.map((r) => cols.map((c) => esc((r as any)[c])).join(','))].join('\n');
+    return [cols.join(','), ...rows.map((r) => cols.map((c) => csvCell((r as any)[c])).join(','))].join('\n');
   });
 
   r.route('GET', '/v1/ledger/periods', 'ledger:read', async (ctx) => ctx.tx(async (db) => ({ items: await many(db, `SELECT * FROM ledger_period ORDER BY period DESC`) })));
@@ -346,31 +410,41 @@ export function ledgerRoutes(r: Router) {
     });
   });
 
-  // Correction in a closed period: reversing entry plus new entry, with an approver (section 8.4).
+  // Correction in a closed period: atomic reversing entry + replacement entry under a single approval (section 8.4).
   r.route('POST', '/v1/ledger/corrections', 'ledger:write', async (ctx) => {
-    const b = ctx.body(z.object({ reverses_entry_id: z.string().uuid(), period_date: z.string().date(), new_amount: z.number(), reason: z.string().min(5), source_refs: z.array(z.object({ type: z.string(), id: z.string() })).min(1) }));
+    const b = ctx.body(z.object({ reverses_entry_id: z.string().uuid(), period_date: z.string().date(), new_amount: z.number().finite(), reason: z.string().min(5), source_refs: z.array(z.object({ type: z.string(), id: z.string() })).min(1) }));
     return ctx.tx(async (db) => {
-      const e = await one(db, `SELECT * FROM ledger_entry WHERE entry_id = $1 AND period_date = $2`, [b.reverses_entry_id, b.period_date]);
+      const e = await one(db, `SELECT e.*, a.bu_id FROM ledger_entry e JOIN agent a ON a.agent_id = e.agent_id WHERE e.entry_id = $1 AND e.period_date = $2`, [b.reverses_entry_id, b.period_date]);
       if (!e) throw notFound('Ledger entry');
+      assertBuAccess(ctx.p, 'ledger:write', e.bu_id);
       const rate = Number(e.amount) ? Number(e.amount_reporting) / Number(e.amount) : 1;
       const base = { contract_id: e.contract_id, agent_id: e.agent_id, period_date: b.period_date, entry_type: e.entry_type, component: e.component, currency: e.currency, reason: b.reason, confidence: e.confidence };
-      const reqs = [];
-      for (const k of [
+      const entries = [
         { ...base, amount: -Number(e.amount), amount_reporting: -Number(e.amount_reporting), reverses_entry_id: e.entry_id, source_refs: [{ type: 'ledger_entry', id: e.entry_id }, ...b.source_refs] },
         { ...base, amount: b.new_amount, amount_reporting: Math.round(b.new_amount * rate * 10000) / 10000, source_refs: b.source_refs }
-      ]) {
-        reqs.push(await requestApproval(db, ctx.tenantId, { subjectType: 'ledger_correction', subjectId: e.entry_id, agentId: e.agent_id, title: `Ledger correction ${e.component} on ${b.period_date}`,
-          steps: [{ role: 'finops_analyst' }], requestedBy: ctx.p.id, context: { ...k, summary: b.reason } }));
-      }
-      return { status: 'pending_approval', approval_request_ids: reqs.map((r) => r.request_id) };
+      ];
+      const req = await requestApproval(db, ctx.tenantId, {
+        subjectType: 'ledger_correction', subjectId: e.entry_id, agentId: e.agent_id, title: `Ledger correction ${e.component} on ${b.period_date}`,
+        steps: [{ role: 'finops_analyst' }], requestedBy: ctx.p.id, context: { entries, summary: `${b.reason} (${e.amount} -> ${b.new_amount} ${e.currency})` }
+      });
+      return { status: 'pending_approval', approval_request_id: req.request_id, approval_request_ids: [req.request_id] };
     });
   }, { status: 202 });
 
   r.route('POST', '/v1/ledger/recompute', 'ledger:write', async (ctx) => {
     const b = ctx.body(z.object({ contract_id: z.string().uuid().optional(), from: z.string().date(), to: z.string().date() }));
+    if (b.from > b.to) throw badRequest('from must be on or before to');
     if (b.to > isoDate(new Date())) throw badRequest('to cannot be in the future');
+    const spanDays = Math.round((Date.parse(`${b.to}T00:00:00Z`) - Date.parse(`${b.from}T00:00:00Z`)) / 86400_000) + 1;
     return ctx.tx(async (db) => {
-      if (b.contract_id) return { results: await computeContractRange(db, ctx.tenantId, b.contract_id, b.from, b.to) };
+      if (b.contract_id) {
+        const c = await getContract(db, b.contract_id);
+        assertBuAccess(ctx.p, 'ledger:write', c.bu_id);
+        if (spanDays <= 35) return { results: await computeContractRange(db, ctx.tenantId, b.contract_id, b.from, b.to) };
+        const id = await enqueue(db, ctx.tenantId, 'ledger.compute', { contract_id: b.contract_id, from: b.from, to: b.to });
+        ctx.reply.code(202);
+        return { job_id: id };
+      }
       const id = await enqueue(db, ctx.tenantId, 'ledger.compute_all', { from: b.from, to: b.to });
       ctx.reply.code(202);
       return { job_id: id };
@@ -402,8 +476,9 @@ export function ledgerRoutes(r: Router) {
   // Data quality for value confidence (UC-O04, acceptance test "Data quality").
   r.route('GET', '/v1/agents/:id/data-quality', 'telemetry:read', async (ctx) => {
     const a = await ctx.tx((db) => getAgent(db, ctx.params.id));
+    assertBuAccess(ctx.p, 'telemetry:read', a.bu_id);
     const ch = await telemetry().query<{ runs: number; tokens: number; outcomes: number }>(
-      `SELECT count() AS runs, sum(total_tokens) AS tokens, countIf(outcome_ref != '') AS outcomes FROM runs WHERE tenant_id = {tenant_id:UUID} AND agent_id = {agent_id:UUID} AND start_ts >= now() - INTERVAL 30 DAY`,
+      `SELECT count() AS runs, sum(total_tokens) AS tokens, countIf(outcome_ref != '') AS outcomes FROM runs FINAL WHERE tenant_id = {tenant_id:UUID} AND agent_id = {agent_id:UUID} AND start_ts >= now() - INTERVAL 30 DAY`,
       { tenant_id: ctx.tenantId, agent_id: a.agent_id });
     return ctx.tx(async (db) => {
       const cost = await one(db, `SELECT count(*)::int AS n FROM cost_line WHERE allocated_agent_id = $1 AND charge_period_start > now() - interval '45 days'`, [a.agent_id]);

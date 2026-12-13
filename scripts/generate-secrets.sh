@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 umask 077
 mkdir -p secrets
-rand() { openssl rand -base64 48 | tr -d '\n/+=' | cut -c1-48; }
+rand() { openssl rand -hex 24; }
 put() { if [ -s "secrets/$1" ]; then echo "keep   secrets/$1"; else printf '%s' "$2" > "secrets/$1"; echo "create secrets/$1"; fi; }
 put db_superuser_password "$(rand)"
 put db_app_password "$(rand)"
@@ -22,8 +22,13 @@ fi
 APP_PW="$(cat secrets/db_app_password)"
 put database_url "postgres://platform:${APP_PW}@postgres:5432/platform"
 echo
-echo "Break-glass admin password (store it in your password manager, it is not saved):"
-BG="$(rand | cut -c1-24)"
-printf '%s' "$BG" > secrets/bootstrap_admin_password
-echo "  $BG"
-echo "It is read once by the seed job; delete secrets/bootstrap_admin_password after the first start."
+if [ ! -s secrets/bootstrap_admin_password ]; then
+  BG="$(openssl rand -hex 12)"
+  put bootstrap_admin_password "$BG"
+  echo "Break-glass admin password (store it in your password manager):"
+  echo "  $BG"
+  echo "After first start, clear it without removing the file so Docker Compose stays valid:"
+  echo "  : > secrets/bootstrap_admin_password"
+else
+  echo "keep   secrets/bootstrap_admin_password"
+fi

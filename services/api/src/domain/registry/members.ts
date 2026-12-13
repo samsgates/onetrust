@@ -41,12 +41,13 @@ async function resolveAgent(db: Db, ref: string): Promise<any> {
   return a;
 }
 
-/** True when `ancestor` reaches `agent` through member links (so linking agent → ancestor would close a cycle). */
+/** True when `from` reaches `to` through member links (so linking to → from would close a cycle). */
 export async function reaches(db: Db, from: string, to: string): Promise<boolean> {
-  const r = await one(db, `WITH RECURSIVE down(id, depth) AS (
-      SELECT member_agent_id, 1 FROM agent_member WHERE parent_agent_id = $1
+  // UNION without depth deduplicates visited vertices so cycles/diamonds terminate in O(V+E).
+  const r = await one(db, `WITH RECURSIVE down(id) AS (
+      SELECT member_agent_id FROM agent_member WHERE parent_agent_id = $1
       UNION
-      SELECT m.member_agent_id, d.depth + 1 FROM agent_member m JOIN down d ON m.parent_agent_id = d.id WHERE d.depth < 32
+      SELECT m.member_agent_id FROM agent_member m JOIN down d ON m.parent_agent_id = d.id
     ) SELECT 1 AS hit FROM down WHERE id = $2 LIMIT 1`, [from, to]);
   return !!r;
 }
@@ -122,6 +123,7 @@ async function insertMember(db: Db, tenantId: string, parent: any, ref: MemberRe
 
 /** Replace the member list of an orchestrator. */
 export async function setMembers(db: Db, tenantId: string, parentRef: string, refs: MemberRef[], actor: Actor): Promise<any[]> {
+  await db.query(`SELECT pg_advisory_xact_lock(727203, hashtext($1))`, [tenantId]);
   const parent = await one(db, `SELECT * FROM agent WHERE agent_id::text = $1 OR slug = $1`, [parentRef]);
   if (!parent) throw notFound('Agent');
   if (parent.lifecycle_state === 'Retired') throw badRequest('Retired agents cannot be changed');
@@ -138,6 +140,7 @@ export async function setMembers(db: Db, tenantId: string, parentRef: string, re
 }
 
 export async function addMember(db: Db, tenantId: string, parentRef: string, ref: MemberRef, actor: Actor): Promise<any[]> {
+  await db.query(`SELECT pg_advisory_xact_lock(727203, hashtext($1))`, [tenantId]);
   const parent = await one(db, `SELECT * FROM agent WHERE agent_id::text = $1 OR slug = $1`, [parentRef]);
   if (!parent) throw notFound('Agent');
   if (parent.lifecycle_state === 'Retired') throw badRequest('Retired agents cannot be changed');

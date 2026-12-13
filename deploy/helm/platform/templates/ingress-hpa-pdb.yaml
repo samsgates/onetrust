@@ -4,14 +4,20 @@ kind: Ingress
 metadata:
   name: {{ .Release.Name }}
   labels: {{- include "platform.labels" . | nindent 4 }}
-  {{- with .Values.ingress.annotations }}
-  annotations: {{- toYaml . | nindent 4 }}
-  {{- end }}
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: "32m"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "300"
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    {{- with .Values.ingress.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
 spec:
   ingressClassName: {{ .Values.ingress.className }}
+  {{- if .Values.ingress.tls.secretName }}
   tls:
     - secretName: {{ .Values.ingress.tls.secretName }}
       hosts: [{{ .Values.ingress.hosts.console | quote }}, {{ .Values.ingress.hosts.gateway | quote }}, {{ .Values.ingress.hosts.ingest | quote }}]
+  {{- end }}
   rules:
     - host: {{ .Values.ingress.hosts.console | quote }}
       http:
@@ -44,7 +50,7 @@ spec:
       resource: { name: cpu, target: { type: Utilization, averageUtilization: {{ $v.autoscaling.cpu }} } }
 {{- end }}
 {{- end }}
-{{- range $name := list "api" "worker" "gateway" "ingest" "web" }}
+{{- range $name := list "api" "worker" "gateway" "ingest" "intelligence" "web" }}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget

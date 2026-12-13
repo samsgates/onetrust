@@ -56,7 +56,12 @@ func main() {
 				os.Exit(1)
 			}
 			log.Warn("waiting for clickhouse", "error", err)
-			time.Sleep(3 * time.Second)
+			select {
+			case <-ctx.Done():
+				log.Info("ingest stopped during migration wait")
+				os.Exit(1)
+			case <-time.After(3 * time.Second):
+			}
 		}
 	}
 	dir := directory.New(cfg.APIURL, cfg.Token, log)
@@ -71,8 +76,8 @@ func main() {
 	go func() { w.Run(wctx); close(writerDone) }()
 	go func() { asm.Run(ctx); close(asmDone) }()
 
-	httpSrv := &http.Server{Addr: cfg.HTTPAddr, Handler: srv.HTTP(), ReadHeaderTimeout: 10 * time.Second}
-	gs := grpc.NewServer(grpc.MaxRecvMsgSize(32 << 20))
+	httpSrv := &http.Server{Addr: cfg.HTTPAddr, Handler: srv.HTTP(), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 60 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 120 * time.Second}
+	gs := grpc.NewServer(grpc.MaxRecvMsgSize(32<<20), grpc.MaxConcurrentStreams(256))
 	coltracepb.RegisterTraceServiceServer(gs, srv)
 	lis, err := net.Listen("tcp", cfg.GRPCAddr)
 	if err != nil {
@@ -83,20 +88,31 @@ func main() {
 	go func() { errc <- httpSrv.ListenAndServe() }()
 	go func() { errc <- gs.Serve(lis) }()
 	log.Info("ingest listening", "http", cfg.HTTPAddr, "grpc", cfg.GRPCAddr)
+	exitCode := 0
 	select {
 	case <-ctx.Done():
 	case err := <-errc:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Error("server stopped", "error", err)
+			exitCode = 1
 		}
 	}
-	sctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	sctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(sctx)
-	gs.GracefulStop()
+	grpcDone := make(chan struct{})
+	go func() { gs.GracefulStop(); close(grpcDone) }()
+	select {
+	case <-grpcDone:
+	case <-time.After(10 * time.Second):
+		gs.Stop()
+	}
 	stop()
 	<-asmDone // finalizes open traces into the writer
 	wcancel()
 	<-writerDone // final flush
 	log.Info("ingest stopped")
+	if exitCode != 0 {
+		os.Exit(exitCode)
+	}
 }

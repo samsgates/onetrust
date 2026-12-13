@@ -45,8 +45,8 @@ func Load() (*Config, error) {
 		MigrateOnStart: env("CLICKHOUSE_MIGRATE_ON_START", "true") == "true", LogLevel: env("LOG_LEVEL", "info"),
 	}
 	d, err := time.ParseDuration(env("DIRECTORY_REFRESH_INTERVAL", "60s"))
-	if err != nil {
-		return nil, fmt.Errorf("DIRECTORY_REFRESH_INTERVAL: %w", err)
+	if err != nil || d < time.Second {
+		return nil, fmt.Errorf("DIRECTORY_REFRESH_INTERVAL must be a duration of at least 1s")
 	}
 	c.DirectoryRefresh = d
 	if len(c.Token) < 32 {

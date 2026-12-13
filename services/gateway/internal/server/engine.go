@@ -496,6 +496,11 @@ func (e *Engine) post(fn func(ctx context.Context) error) {
 // the final status: approved, rejected, expired or error.
 func (e *Engine) Hold(ctx context.Context, t *bundle.Tenant, a *bundle.Agent, out *Outcome, title, summary string, wait bool) string {
 	ap := out.Approval
+	if e.Ctl == nil {
+		e.Log.Error("approval hold requested without control plane client")
+		ap.Status = "error"
+		return "error"
+	}
 	hs, err := e.Ctl.CreateHold(ctx, t.Manifest.TenantID, control.HoldRequest{DecisionID: out.DecisionID, AgentID: a.AgentID, Title: title, Summary: summary,
 		TimeoutSeconds: ap.TimeoutS, ApprovalChannel: strings.TrimPrefix(ap.Route, "teams:")})
 	if err != nil {

@@ -9,6 +9,7 @@ import { audit, type Actor, type AuditInput } from '../services/audit.js';
 declare module 'fastify' {
   interface FastifyContextConfig {
     public?: boolean;
+    perm?: Permission;
   }
   interface FastifyRequest {
     principal?: Principal;

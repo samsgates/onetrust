@@ -63,15 +63,31 @@ export interface Adapter {
   act?(ctx: AdapterContext, req: ActRequest): Promise<ActResult>;
 }
 
+const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 /** Apply a no-code field mapping: {"record_id":"number","ts":"resolved_at","event_type":{"const":"resolved"},"fields.x":"y"}. */
 export function applyMapping(row: Record<string, any>, mapping: Record<string, any>, defaults: Partial<EvidenceRecord>): EvidenceRecord {
-  const get = (path: string) => path.split('.').reduce((o: any, k) => (o == null ? undefined : (typeof o[k] === 'object' && o[k] && 'value' in o[k] ? o[k].value : o[k])), row);
+  const get = (path: string) => path.split('.').reduce((o: any, k) => {
+    if (o == null || UNSAFE_KEYS.has(k) || !Object.hasOwn(o, k)) return undefined;
+    const val = o[k];
+    return typeof val === 'object' && val && Object.hasOwn(val, 'value') ? val.value : val;
+  }, row);
   const out: any = { ...defaults, fields: {} };
   for (const [target, src] of Object.entries(mapping)) {
+    if (UNSAFE_KEYS.has(target)) continue;
     const v = typeof src === 'object' && src && 'const' in src ? src.const : get(String(src));
-    if (target.startsWith('fields.')) out.fields[target.slice(7)] = v; else out[target] = v;
+    if (target.startsWith('fields.')) {
+      const fk = target.slice(7);
+      if (!UNSAFE_KEYS.has(fk)) out.fields[fk] = v;
+    } else {
+      out[target] = v;
+    }
   }
-  if (out.ts) out.ts = new Date(String(out.ts).replace(' ', 'T') + (/[zZ]|[+-]\d\d:?\d\d$/.test(String(out.ts)) ? '' : 'Z')).toISOString();
+  if (out.ts) {
+    const raw = String(out.ts).trim();
+    const d = new Date(raw.replace(' ', 'T') + (/[zZ]|[+-]\d\d:?\d\d$/.test(raw) ? '' : 'Z'));
+    out.ts = Number.isNaN(d.getTime()) ? 'Invalid Date' : d.toISOString();
+  }
   out.record_id = String(out.record_id ?? '');
   return out as EvidenceRecord;
 }

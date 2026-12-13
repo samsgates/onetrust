@@ -59,8 +59,18 @@ func NewVault(c VaultConfig) (*Vault, error) {
 	if c.Timeout <= 0 {
 		c.Timeout = 5 * time.Second
 	}
-	return &Vault{Addr: strings.TrimRight(c.Addr, "/"), Mount: strings.Trim(c.Mount, "/"), Namespace: c.Namespace, HTTP: &http.Client{Timeout: c.Timeout},
-		staticToken: c.Token, k8sRole: c.K8sRole, k8sMount: strings.Trim(c.K8sMount, "/"), jwtPath: c.JWTPath, now: time.Now}, nil
+	return &Vault{
+		Addr:      strings.TrimRight(c.Addr, "/"),
+		Mount:     strings.Trim(c.Mount, "/"),
+		Namespace: c.Namespace,
+		HTTP: &http.Client{
+			Timeout: c.Timeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		staticToken: c.Token, k8sRole: c.K8sRole, k8sMount: strings.Trim(c.K8sMount, "/"), jwtPath: c.JWTPath, now: time.Now,
+	}, nil
 }
 
 func (v *Vault) do(ctx context.Context, method, path, token string, body any) (int, []byte, error) {
@@ -91,13 +101,14 @@ func (v *Vault) do(ctx context.Context, method, path, token string, body any) (i
 	return res.StatusCode, data, nil
 }
 
-func (v *Vault) currentToken(ctx context.Context, force bool) (string, error) {
+func (v *Vault) currentToken(ctx context.Context, failedToken string) (string, error) {
 	if v.staticToken != "" {
 		return v.staticToken, nil
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if !force && v.token != "" && v.now().Before(v.expires) {
+	// Reuse the token if it is still valid and wasn't the specific token that just got rejected.
+	if v.token != "" && v.token != failedToken && v.now().Before(v.expires) {
 		return v.token, nil
 	}
 	jwt, err := os.ReadFile(v.jwtPath)
@@ -131,9 +142,14 @@ func (v *Vault) currentToken(ctx context.Context, force bool) (string, error) {
 
 // Read implements Fetcher for a KV v2 path (without the mount and "data/").
 func (v *Vault) Read(ctx context.Context, path string) (map[string]string, error) {
-	p := v.Mount + "/data/" + escapePath(path)
+	esc, err := escapePath(path)
+	if err != nil {
+		return nil, err
+	}
+	p := v.Mount + "/data/" + esc
+	var failedTok string
 	for attempt := 0; attempt < 2; attempt++ {
-		tok, err := v.currentToken(ctx, attempt > 0)
+		tok, err := v.currentToken(ctx, failedTok)
 		if err != nil {
 			return nil, err
 		}
@@ -162,6 +178,7 @@ func (v *Vault) Read(ctx context.Context, path string) (map[string]string, error
 			return nil, nil
 		case http.StatusForbidden:
 			if v.staticToken == "" && attempt == 0 {
+				failedTok = tok
 				continue // token revoked or expired early: log in again once
 			}
 		}
@@ -170,10 +187,17 @@ func (v *Vault) Read(ctx context.Context, path string) (map[string]string, error
 	return nil, fmt.Errorf("vault read %s: forbidden", path)
 }
 
-func escapePath(p string) string {
-	parts := strings.Split(strings.Trim(p, "/"), "/")
+func escapePath(p string) (string, error) {
+	trimmed := strings.Trim(p, "/")
+	if trimmed == "" {
+		return "", fmt.Errorf("vault path is empty")
+	}
+	parts := strings.Split(trimmed, "/")
 	for i, s := range parts {
+		if s == "" || s == "." || s == ".." || strings.Contains(s, "\\") {
+			return "", fmt.Errorf("invalid vault path segment %q", s)
+		}
 		parts[i] = url.PathEscape(s)
 	}
-	return strings.Join(parts, "/")
+	return strings.Join(parts, "/"), nil
 }

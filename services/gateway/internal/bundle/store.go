@@ -24,7 +24,8 @@ type Store struct {
 	log     *slog.Logger
 	mu      sync.RWMutex
 	tenants map[string]*atomic.Pointer[Tenant]
-	prices  atomic.Pointer[map[string]control.ModelPrice] // key provider/name and name
+	priceMu sync.Mutex
+	prices  atomic.Pointer[map[string]control.ModelPrice] // key tenantID|model
 	// Local month-to-date cost accrued since the bundle was built, per agent.
 	costMu       sync.Mutex
 	accrued      map[string]float64
@@ -88,21 +89,26 @@ func (s *Store) Authenticate(key string, now time.Time) (*Tenant, *Agent) {
 	sum := sha256.Sum256([]byte(secret))
 	digest := hex.EncodeToString(sum[:])
 	for _, t := range s.All() {
-		a := t.KeyIndex[prefix]
-		if a == nil {
+		candidates := t.KeyIndex[prefix]
+		if len(candidates) == 0 {
 			continue
 		}
-		for _, k := range a.Keys {
-			if k.Prefix != prefix {
-				continue
+		for _, a := range candidates {
+			for _, k := range a.Keys {
+				if k.Prefix != prefix {
+					continue
+				}
+				if subtle.ConstantTimeCompare([]byte(k.SHA256), []byte(digest)) != 1 {
+					continue
+				}
+				if strings.TrimSpace(k.ExpiresAt) != "" {
+					exp, err := time.Parse(time.RFC3339Nano, k.ExpiresAt)
+					if err != nil || now.After(exp) {
+						return nil, nil
+					}
+				}
+				return t, a
 			}
-			if subtle.ConstantTimeCompare([]byte(k.SHA256), []byte(digest)) != 1 {
-				return nil, nil
-			}
-			if exp, err := time.Parse(time.RFC3339Nano, k.ExpiresAt); err == nil && now.After(exp) {
-				return nil, nil
-			}
-			return t, a
 		}
 	}
 	return nil, nil
@@ -193,12 +199,15 @@ func (s *Store) SyncTenant(ctx context.Context, tenantID string) error {
 	if m.TenantID != tenantID {
 		return errTenantMismatch
 	}
+	if cur != nil && env.Revision < cur.Revision {
+		return errRevisionRollback
+	}
 	t := Compile(ctx, env.Revision, env.SHA256, m)
 	for k, e := range t.Policies.Errors {
 		s.log.Error("policy failed to compile; excluded from bundle", "tenant", m.TenantSlug, "policy", k, "error", e)
 	}
 	s.Put(t)
-	s.resetAccrual()
+	s.resetAccrualFor(t)
 	if s.OnReload != nil {
 		s.OnReload(tenantID, env.Revision)
 	}
@@ -210,7 +219,10 @@ type bundleError string
 
 func (e bundleError) Error() string { return string(e) }
 
-const errTenantMismatch = bundleError("bundle tenant does not match the requested tenant")
+const (
+	errTenantMismatch   = bundleError("bundle tenant does not match the requested tenant")
+	errRevisionRollback = bundleError("bundle revision is older than the currently loaded revision")
+)
 
 func itoa(i int64) string {
 	const digits = "0123456789"
@@ -228,7 +240,7 @@ func itoa(i int64) string {
 }
 
 func (s *Store) syncPrices(ctx context.Context) {
-	all := map[string]control.ModelPrice{}
+	fetched := map[string][]control.ModelPrice{}
 	for _, t := range s.All() {
 		var dir struct {
 			Models []control.ModelPrice `json:"models"`
@@ -237,17 +249,33 @@ func (s *Store) syncPrices(ctx context.Context) {
 			s.log.Warn("model price refresh failed", "tenant", t.Manifest.TenantSlug, "error", err)
 			continue
 		}
-		for _, m := range dir.Models {
-			all[t.Manifest.TenantID+"|"+m.Name] = m
+		fetched[t.Manifest.TenantID] = dir.Models
+	}
+	if len(fetched) == 0 {
+		return
+	}
+	s.priceMu.Lock()
+	defer s.priceMu.Unlock()
+	// Start from previous prices so a transient failure on one tenant keeps its cached prices.
+	all := map[string]control.ModelPrice{}
+	for k, v := range *s.prices.Load() {
+		tid, _, _ := strings.Cut(k, "|")
+		if _, updated := fetched[tid]; !updated {
+			all[k] = v
 		}
 	}
-	if len(all) > 0 {
-		s.prices.Store(&all)
+	for tid, models := range fetched {
+		for _, m := range models {
+			all[tid+"|"+m.Name] = m
+		}
 	}
+	s.prices.Store(&all)
 }
 
 // SetPrice sets one model price (tests and manual overrides); the next refresh replaces it.
 func (s *Store) SetPrice(tenantID, model string, p control.ModelPrice) {
+	s.priceMu.Lock()
+	defer s.priceMu.Unlock()
 	all := map[string]control.ModelPrice{}
 	for k, v := range *s.prices.Load() {
 		all[k] = v
@@ -263,14 +291,19 @@ func (s *Store) Price(tenantID, model string) (control.ModelPrice, bool) {
 	return p, ok
 }
 
-func (s *Store) resetAccrual() {
+func (s *Store) resetAccrualFor(t *Tenant) {
 	s.costMu.Lock()
-	s.accrued = map[string]float64{}
+	for id := range t.Agents {
+		delete(s.accrued, id)
+	}
 	s.costMu.Unlock()
 }
 
 // Accrue adds metered cost for an agent until the next bundle carries an updated cost_mtd.
 func (s *Store) Accrue(agentID string, cost float64) {
+	if cost <= 0 {
+		return
+	}
 	month := time.Now().UTC().Format("2006-01")
 	s.costMu.Lock()
 	if month != s.accruedMonth {
@@ -283,7 +316,12 @@ func (s *Store) Accrue(agentID string, cost float64) {
 
 // CostMTD is the bundle's month-to-date cost plus what this replica metered since.
 func (s *Store) CostMTD(a *Agent) float64 {
+	month := time.Now().UTC().Format("2006-01")
 	s.costMu.Lock()
 	defer s.costMu.Unlock()
+	if s.accruedMonth != "" && month != s.accruedMonth {
+		s.accrued = map[string]float64{}
+		s.accruedMonth = month
+	}
 	return a.CostMTD + s.accrued[a.AgentID]
 }

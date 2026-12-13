@@ -7,13 +7,17 @@ package mapper
 import (
 	"encoding/hex"
 	"hash/fnv"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	resourcepb "go.opentelemetry.io/proto/otlp/resource/v1"
 	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
+
+	"platform/ingest/internal/redact"
 )
 
 // Version identifies this mapping table; it is stored on every run.
@@ -91,7 +95,11 @@ func New(brandSlug, outcomeRefAttr string) *Mapper {
 }
 
 func value(v *commonpb.AnyValue) string {
-	if v == nil {
+	return valueDepth(v, 0)
+}
+
+func valueDepth(v *commonpb.AnyValue, depth int) string {
+	if v == nil || depth > 16 {
 		return ""
 	}
 	switch x := v.Value.(type) {
@@ -104,15 +112,20 @@ func value(v *commonpb.AnyValue) string {
 	case *commonpb.AnyValue_BoolValue:
 		return strconv.FormatBool(x.BoolValue)
 	case *commonpb.AnyValue_ArrayValue:
-		parts := make([]string, 0, len(x.ArrayValue.Values))
-		for _, e := range x.ArrayValue.Values {
-			parts = append(parts, value(e))
+		vals := x.ArrayValue.GetValues()
+		parts := make([]string, 0, len(vals))
+		for _, e := range vals {
+			parts = append(parts, valueDepth(e, depth+1))
 		}
 		return "[" + strings.Join(parts, ",") + "]"
 	case *commonpb.AnyValue_KvlistValue:
-		parts := make([]string, 0, len(x.KvlistValue.Values))
-		for _, kv := range x.KvlistValue.Values {
-			parts = append(parts, strconv.Quote(kv.Key)+":"+strconv.Quote(value(kv.Value)))
+		vals := x.KvlistValue.GetValues()
+		parts := make([]string, 0, len(vals))
+		for _, kv := range vals {
+			if kv == nil {
+				continue
+			}
+			parts = append(parts, strconv.Quote(kv.Key)+":"+strconv.Quote(valueDepth(kv.Value, depth+1)))
 		}
 		return "{" + strings.Join(parts, ",") + "}"
 	case *commonpb.AnyValue_BytesValue:
@@ -123,6 +136,9 @@ func value(v *commonpb.AnyValue) string {
 
 func attrs(kvs []*commonpb.KeyValue, into map[string]string) {
 	for _, kv := range kvs {
+		if kv == nil {
+			continue
+		}
 		into[kv.Key] = value(kv.Value)
 	}
 }
@@ -176,6 +192,9 @@ func (m *Mapper) Map(rs *tracepb.ResourceSpans) []Span {
 			schema = rs.GetSchemaUrl()
 		}
 		for _, sp := range ss.GetSpans() {
+			if sp == nil || len(sp.TraceId) == 0 || allZero(sp.TraceId) {
+				continue
+			}
 			a := make(map[string]string, len(res)+len(sp.Attributes))
 			for k, v := range res {
 				a[k] = v
@@ -211,10 +230,30 @@ func resourceKey(res map[string]string) string {
 	return strconv.FormatUint(h.Sum64(), 36)
 }
 
+func allZero(b []byte) bool {
+	for _, c := range b {
+		if c != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	i := maxBytes
+	for i > 0 && !utf8.RuneStart(s[i]) {
+		i--
+	}
+	return s[:i]
+}
+
 func (m *Mapper) span(sp *tracepb.Span, a map[string]string, schema string) Span {
 	s := Span{TraceID: hex.EncodeToString(sp.TraceId), SpanID: hex.EncodeToString(sp.SpanId), Name: sp.Name,
 		StartNano: sp.StartTimeUnixNano, EndNano: sp.EndTimeUnixNano, Attributes: map[string]string{}}
-	if len(sp.ParentSpanId) > 0 {
+	if len(sp.ParentSpanId) > 0 && !allZero(sp.ParentSpanId) {
 		s.ParentSpanID = hex.EncodeToString(sp.ParentSpanId)
 	}
 	s.Status = "ok"
@@ -257,7 +296,7 @@ func (m *Mapper) span(sp *tracepb.Span, a map[string]string, schema string) Span
 	s.Variant = get("variant")
 	s.RunRef = get("run_id")
 	if q := get("quality"); q != "" {
-		if f, err := strconv.ParseFloat(q, 64); err == nil {
+		if f, err := strconv.ParseFloat(q, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && math.Abs(f) <= math.MaxFloat32 {
 			s.Quality = &f
 		}
 	}
@@ -276,14 +315,16 @@ func (m *Mapper) span(sp *tracepb.Span, a map[string]string, schema string) Span
 		s.Semconv = "none"
 	}
 	// Keep non-content attributes for drill-down; content goes only to the content columns.
+	// Secrets are always redacted from retained attributes before UTF-8-safe truncation.
 	for k, v := range a {
 		if isContent(k) {
 			continue
 		}
-		if len(v) > 2048 {
-			v = v[:2048]
+		if len(v) > 16384 {
+			v = truncateUTF8(v, 16384)
 		}
-		s.Attributes[k] = v
+		v = redact.RedactSecrets(v)
+		s.Attributes[k] = truncateUTF8(v, 2048)
 	}
 	return s
 }
@@ -294,5 +335,16 @@ func isContent(k string) bool {
 			return true
 		}
 	}
-	return strings.HasPrefix(k, "gen_ai.prompt.") || strings.HasPrefix(k, "gen_ai.completion.") || strings.HasPrefix(k, "llm.input_messages.") || strings.HasPrefix(k, "llm.output_messages.")
+	for _, p := range []string{
+		"gen_ai.prompt.", "gen_ai.completion.",
+		"gen_ai.input.", "gen_ai.output.",
+		"gen_ai.system_instructions", "gen_ai.tool.call.", "gen_ai.content.",
+		"llm.input_messages.", "llm.output_messages.",
+		"input.value.", "output.value.",
+	} {
+		if strings.HasPrefix(k, p) {
+			return true
+		}
+	}
+	return false
 }

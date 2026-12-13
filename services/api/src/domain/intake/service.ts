@@ -36,15 +36,17 @@ export async function evaluateItem(db: Db, itemId: string): Promise<any> {
   const signals = signalsFromAnswers(answers);
   const cls = classify(signals);
   const tmpl = templateFor(item.category);
-  let lane = laneFor(cls.tier, signals);
+  // Preserve reviewer-confirmed tier/classification if already confirmed.
+  const effectiveTier = Number(item.confirmed_classification?.tier ?? cls.tier);
+  let lane = laneFor(effectiveTier, signals);
   if (tmpl.min_lane === 'full' || (tmpl.min_lane === 'standard' && lane === 'fast')) lane = tmpl.min_lane;
-  const comp = completeness({ ...item, answers, proposed_tier: cls.tier }, agent, { contractReady: await contractReady(db, item.agent_id), templateQuestions: tmpl.questions });
+  const comp = completeness({ ...item, answers, proposed_tier: effectiveTier }, agent, { contractReady: await contractReady(db, item.agent_id), templateQuestions: tmpl.questions });
   const reuse = item.kind === 'new_build' ? await reuseCandidates(db, item.title, item.description, item.agent_id) : [];
   const laneChanged = lane !== item.lane;
   return one(db, `UPDATE intake_item SET signals = $2, triage_score = $3, proposed_tier = $4, suggested_classification = $5, lane = $6,
       completeness = $7, missing = $8, reuse_candidates = $9, sla_due_at = CASE WHEN $10 THEN $11 ELSE sla_due_at END
     WHERE item_id = $1 RETURNING *`, [
-    itemId, signals, cls.score, cls.tier, cls, lane, comp.score, JSON.stringify(comp.items.filter((i) => i.required && !i.done)), JSON.stringify(reuse),
+    itemId, signals, cls.score, effectiveTier, cls, lane, comp.score, JSON.stringify(comp.items.filter((i) => i.required && !i.done)), JSON.stringify(reuse),
     laneChanged || !item.sla_due_at, slaDue(lane, new Date(item.created_at))
   ]);
 }
@@ -113,17 +115,15 @@ async function moveStage(db: Db, tenantId: string, itemId: string, to: Stage, ac
   await db.query(`INSERT INTO intake_stage_history (tenant_id, item_id, from_stage, to_stage, actor, note) VALUES ($1,$2,$3,$4,$5,$6)`, [tenantId, itemId, item?.stage ?? null, to, actor.id, note ?? null]);
 }
 
-/** Advance one stage with the stage's exit checks. */
+/** Advance one stage with the stage's exit checks. Approval and Onboarding require explicit endpoints with intake:approve. */
 export async function advance(db: Db, tenantId: string, itemId: string, actor: Actor): Promise<any> {
   let item = await evaluateItem(db, itemId);
-  if (item.stage === 'Approval' && item.status === 'approved') return onboard(db, tenantId, itemId, actor);
   if (item.status !== 'open') throw conflict(`Item is ${item.status}`);
-  if (item.stage === 'Approval') return approve(db, tenantId, itemId, actor, 'Approved by reviewer');
+  if (item.stage === 'Approval') throw conflict('Use POST /v1/intake/items/:id/approve (requires intake:approve) to approve this item');
   const to = nextStage(item.stage, item.kind);
   if (!to) throw conflict('Item is already at the last stage');
-  if (item.stage === 'Triage') {
-    if (item.suggested_classification?.eu_ai_act === 'prohibited') throw guardFailed('A prohibited practice cannot proceed; reject the request', ['not prohibited']);
-  }
+  const euClass = item.confirmed_classification?.eu_ai_act ?? item.suggested_classification?.eu_ai_act;
+  if (euClass === 'prohibited') throw guardFailed('A prohibited practice cannot proceed; reject the request', ['not prohibited']);
   if (item.stage === 'Assessment' && Number(item.completeness) < 100) {
     throw guardFailed(`Completeness is ${item.completeness}%. Required items are missing.`, (item.missing ?? []).map((m: any) => m.label));
   }
@@ -145,7 +145,7 @@ async function createReviewTasks(db: Db, tenantId: string, item: any) {
   }
 }
 
-export async function decideTask(db: Db, tenantId: string, itemId: string, kind: string, decision: 'approved' | 'rejected', comment: string | undefined, actor: Actor, userId: string): Promise<any> {
+export async function decideTask(db: Db, tenantId: string, itemId: string, kind: string, decision: 'approved' | 'rejected', comment: string | undefined, actor: Actor, userId: string | null): Promise<any> {
   const t = await one(db, `UPDATE intake_review_task SET status = $3, comment = $4, completed_by = $5, completed_at = now()
     WHERE item_id = $1 AND review_kind = $2 AND status = 'open' RETURNING *`, [itemId, kind, decision, comment ?? null, userId]);
   if (!t) throw notFound('Open review task');
@@ -162,10 +162,12 @@ export async function decideTask(db: Db, tenantId: string, itemId: string, kind:
  */
 export async function approve(db: Db, tenantId: string, itemId: string, actor: Actor, note: string): Promise<any> {
   const item = await getItem(db, itemId);
+  if (item.status !== 'open') throw conflict(`Item is ${item.status}`);
   if (item.stage !== 'Approval') throw conflict('Item is not in the Approval stage');
   const pending = item.tasks.filter((t: any) => t.status === 'open');
   if (pending.length) throw guardFailed('Reviews are still open', pending.map((t: any) => t.review_kind));
   const cls = item.confirmed_classification ?? item.suggested_classification;
+  if (cls?.eu_ai_act === 'prohibited') throw guardFailed('A prohibited practice cannot be approved; reject the request', ['not prohibited']);
   const tier = cls?.tier ?? item.proposed_tier ?? 3;
   const tmpl = templateFor(item.category);
   if (item.kind === 'new_build') {
@@ -206,7 +208,7 @@ export async function approve(db: Db, tenantId: string, itemId: string, actor: A
   let approvalNote = note;
   if (agent.lifecycle_state === 'Registered') {
     try {
-      agent = await transitionAgent(db, tenantId, agent.agent_id, { event: 'approval_granted', actor, actorRoles: [], reason: note });
+      agent = await transitionAgent(db, tenantId, agent.agent_id, { event: 'approval_granted', actor, actorRoles: [], skipApproval: true, reason: note });
     } catch (e: any) {
       if (!e.extra?.missing) throw e;
       approvalNote = `${note}. Agent stays Registered until: ${e.extra.missing.join(', ')}`;
@@ -253,7 +255,7 @@ export async function materializeMembers(db: Db, tenantId: string, item: any, or
       created.push(a.agent_id);
       // Members are reviewed as part of the orchestrator; take them as far as their own guards allow.
       for (const event of ['profile_complete', 'approval_granted'] as const) {
-        try { a = await transitionAgent(db, tenantId, a.agent_id, { event, actor, actorRoles: [], reason: `${note} (member of ${orchestrator.name})` }); }
+        try { a = await transitionAgent(db, tenantId, a.agent_id, { event, actor, actorRoles: [], skipApproval: true, reason: `${note} (member of ${orchestrator.name})` }); }
         catch (e: any) { if (!e.extra?.missing) throw e; behind.push(`${a.name}: ${e.extra.missing.join(', ')}`); break; }
       }
     } else {
@@ -300,6 +302,8 @@ export async function reject(db: Db, tenantId: string, itemId: string, reason: s
 export async function returnBuilt(db: Db, tenantId: string, itemId: string, agentId: string, actor: Actor): Promise<any> {
   const item = await getItem(db, itemId);
   if (item.kind !== 'new_build' || item.status !== 'approved') throw conflict('Only approved new builds can return');
+  await getAgent(db, agentId);
+  await db.query(`DELETE FROM intake_review_task WHERE item_id = $1`, [itemId]);
   await db.query(`UPDATE intake_item SET status = 'open', kind = 'existing', agent_id = $2 WHERE item_id = $1`, [itemId, agentId]);
   await moveStage(db, tenantId, itemId, 'Assessment', actor, 'returned when built');
   return evaluateItem(db, itemId).then(() => getItem(db, itemId));

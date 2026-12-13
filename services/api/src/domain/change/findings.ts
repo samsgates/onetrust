@@ -51,13 +51,15 @@ export async function detectFindings(db: Db, tenantId: string): Promise<Record<s
   // Cost caps at 80 % and 100 % of the monthly cap.
   const caps = await many(db, `SELECT c.agent_id, a.name, c.cost_cap_monthly, c.currency, coalesce(sum(s.cost_total), 0) AS mtd
     FROM intent_contract c JOIN agent a ON a.agent_id = c.agent_id LEFT JOIN value_snapshot s ON s.agent_id = c.agent_id AND s.period_date >= $1
-    WHERE c.status = 'approved' AND c.cost_cap_monthly IS NOT NULL GROUP BY c.agent_id, a.name, c.cost_cap_monthly, c.currency`, [monthStart]);
+    WHERE c.status = 'approved' AND c.cost_cap_monthly IS NOT NULL AND c.cost_cap_monthly > 0 GROUP BY c.agent_id, a.name, c.cost_cap_monthly, c.currency`, [monthStart]);
   const over80 = new Set<string>(), over100 = new Set<string>();
   for (const c of caps) {
     const pct = Number(c.mtd) / Number(c.cost_cap_monthly);
     if (pct >= 1) { over100.add(c.agent_id); bump('over_cap_100', await raiseFinding(db, tenantId, { agent_id: c.agent_id, type: 'over_cap_100', severity: 'high', title: `${c.name} is over its cost cap`, detail: `Month-to-date cost ${money(Number(c.mtd), c.currency)} against a cap of ${money(Number(c.cost_cap_monthly), c.currency)}. The gateway throttles calls at 100 %.`, metrics: { pct, mtd: Number(c.mtd), cap: Number(c.cost_cap_monthly) }, dedupe: `over_cap_100:${c.agent_id}:${today.slice(0, 7)}` })); }
     else if (pct >= 0.8) { over80.add(c.agent_id); bump('over_cap_80', await raiseFinding(db, tenantId, { agent_id: c.agent_id, type: 'over_cap_80', severity: 'medium', title: `${c.name} has used ${Math.round(pct * 100)} % of its cost cap`, detail: `Month-to-date cost ${money(Number(c.mtd), c.currency)}; at 90 % calls route to the fallback model.`, metrics: { pct }, dedupe: `over_cap_80:${c.agent_id}:${today.slice(0, 7)}` })); }
   }
+  await autoResolve(db, 'over_cap_80', over80);
+  await autoResolve(db, 'over_cap_100', over100);
 
   // Below target: net value under 50 % of target for 2 closed periods (16.5), or month-to-date pace under 50 %.
   const below = await many(db, `WITH m AS (
@@ -97,6 +99,7 @@ export async function detectFindings(db: Db, tenantId: string): Promise<Record<s
   // Recertification due within 14 days.
   const recert = await many(db, `SELECT agent_id, name, recertify_due FROM agent WHERE lifecycle_state IN ('Approved','Active','Restricted','Paused') AND recertify_due <= $1`, [isoDate(addDays(new Date(), 14))]);
   for (const a of recert) bump('recertification_due', await raiseFinding(db, tenantId, { agent_id: a.agent_id, type: 'recertification_due', severity: a.recertify_due < today ? 'high' : 'low', title: `${a.name} is due for recertification`, detail: `Due ${a.recertify_due}.`, dedupe: `recert:${a.agent_id}:${a.recertify_due}` }));
+  await autoResolve(db, 'recertification_due', new Set(recert.map((a) => a.agent_id)));
 
   // Integration depth gap: tier 1 or 2 agents without traces.
   const depth = await many(db, `SELECT agent_id, name, integration_depth, risk_tier FROM agent WHERE risk_tier <= 2 AND integration_depth IN ('D0','D1') AND lifecycle_state IN ('Approved','Active','Restricted')`);
@@ -144,7 +147,7 @@ async function telemetryFindings(db: Db, tenantId: string, bump: (t: string, n: 
 
   // Runaway loop: tool calls per run above mean + 3 standard deviations (last 24h vs 30 days).
   const loops = await telemetry().query<any>(`SELECT agent_id, maxIf(tool_calls, start_ts >= now() - INTERVAL 1 DAY) AS max_recent, avg(tool_calls) AS mean, stddevPop(tool_calls) AS sd, countIf(start_ts >= now() - INTERVAL 1 DAY) AS recent
-    FROM runs WHERE tenant_id = {tenant_id:UUID} AND start_ts >= now() - INTERVAL 30 DAY GROUP BY agent_id HAVING recent > 0 AND sd > 0 AND max_recent > mean + 3 * sd AND max_recent >= 10`, t);
+    FROM runs FINAL WHERE tenant_id = {tenant_id:UUID} AND start_ts >= now() - INTERVAL 30 DAY GROUP BY agent_id HAVING recent > 0 AND sd > 0 AND max_recent > mean + 3 * sd AND max_recent >= 10`, t);
   for (const l of loops) { const a = by.get(l.agent_id); if (a) bump('runaway_loop', await raiseFinding(db, tenantId, { agent_id: a.agent_id, type: 'runaway_loop', severity: 'high', title: `${a.name} had a run with ${l.max_recent} tool calls`, detail: `The 30-day mean is ${Number(l.mean).toFixed(1)} (sd ${Number(l.sd).toFixed(1)}). Add a step budget and inspect traces.`, dedupe: `runaway_loop:${a.agent_id}:${isoDate(new Date())}` })); }
 
   // Guardrail friction: share of denied or redacted decisions above 5 % (a proxy for false blocks until feedback is labelled).
@@ -165,9 +168,4 @@ async function telemetryFindings(db: Db, tenantId: string, bump: (t: string, n: 
     if (unused.length) { excess.add(a.agent_id); bump('excess_permissions', await raiseFinding(db, tenantId, { agent_id: a.agent_id, type: 'excess_permissions', severity: unused.length > 3 ? 'medium' : 'low', title: `${a.name} has ${unused.length} unused tool permission${unused.length > 1 ? 's' : ''}`, detail: `Unused for 30 days: ${unused.slice(0, 10).join(', ')}.`, metrics: { unused } })); }
   }
   await autoResolve(db, 'excess_permissions', excess);
-
-  // Model right-sizing input: cost per outcome above peer median by 50 % (used by the playbook).
-  const cpo = stats.filter((s) => s.cost_per_outcome).map((s) => Number(s.cost_per_outcome)).sort((a, b) => a - b);
-  const median = cpo.length ? cpo[Math.floor(cpo.length / 2)] : 0;
-  await db.query(`UPDATE tenant SET settings = jsonb_set(settings, '{peer_cost_per_outcome_median}', to_jsonb($2::numeric)) WHERE tenant_id = $1`, [tenantId, median]);
 }

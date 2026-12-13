@@ -2,7 +2,8 @@ import { z } from 'zod';
 import type { Router } from '../../http/app.js';
 import { many, one } from '../../db/pool.js';
 import { notFound } from '../../lib/errors.js';
-import { buScope } from '../../auth/rbac.js';
+import { assertBuAccess, buScope } from '../../auth/rbac.js';
+import { csvCell } from '../../lib/csv.js';
 import { scopeClause } from '../registry/routes.js';
 import { intelligence } from '../../services/intelligence.js';
 import { isoDate, monthRange } from '../../lib/time.js';
@@ -22,16 +23,20 @@ export function quadrant(netValueMonthly: number, riskScore: number, riskThresho
 
 export function portfolioRoutes(r: Router) {
   // Waves and onboarding cohorts (FR-PRT-01, FR-INTK-09).
-  r.route('GET', '/v1/waves', 'portfolio:read', async (ctx) => ctx.tx(async (db) => ({
-    items: await many(db, `SELECT w.*, count(m.agent_id)::int AS members,
-        count(*) FILTER (WHERE a.lifecycle_state IN ('Approved','Active','Restricted'))::int AS live,
-        count(*) FILTER (WHERE a.lifecycle_state IN ('Registered'))::int AS registered,
-        count(*) FILTER (WHERE a.lifecycle_state IN ('Discovered','Intake'))::int AS in_intake,
-        count(*) FILTER (WHERE c.contract_id IS NOT NULL)::int AS with_contract
-      FROM wave w LEFT JOIN wave_member m ON m.wave_id = w.wave_id LEFT JOIN agent a ON a.agent_id = m.agent_id
-      LEFT JOIN intent_contract c ON c.agent_id = a.agent_id AND c.status = 'approved'
-      GROUP BY w.wave_id ORDER BY w.planned_start NULLS LAST, w.created_at`)
-  })));
+  r.route('GET', '/v1/waves', 'portfolio:read', async (ctx) => ctx.tx(async (db) => {
+    const params: unknown[] = [];
+    const scope = scopeClause(buScope(ctx.p, 'portfolio:read'), params);
+    return {
+      items: await many(db, `SELECT w.*, count(a.agent_id)::int AS members,
+          count(*) FILTER (WHERE a.lifecycle_state IN ('Approved','Active','Restricted'))::int AS live,
+          count(*) FILTER (WHERE a.lifecycle_state IN ('Registered'))::int AS registered,
+          count(*) FILTER (WHERE a.lifecycle_state IN ('Discovered','Intake'))::int AS in_intake,
+          count(*) FILTER (WHERE c.contract_id IS NOT NULL)::int AS with_contract
+        FROM wave w LEFT JOIN wave_member m ON m.wave_id = w.wave_id LEFT JOIN agent a ON a.agent_id = m.agent_id AND ${scope}
+        LEFT JOIN intent_contract c ON c.agent_id = a.agent_id AND c.status = 'approved'
+        GROUP BY w.wave_id ORDER BY w.planned_start NULLS LAST, w.created_at`, params)
+    };
+  }));
   r.route('POST', '/v1/waves', 'portfolio:write', async (ctx) => {
     const b = ctx.body(waveSchema);
     return ctx.tx((db) => one(db, `INSERT INTO wave (tenant_id, name, description, grouping, planned_start, intake_due, monitor_start, review_date, status) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,coalesce($9,'planned')) RETURNING *`,
@@ -41,10 +46,14 @@ export function portfolioRoutes(r: Router) {
     const w = await one(db, `SELECT * FROM wave WHERE wave_id = $1`, [ctx.params.id]);
     if (!w) throw notFound('Wave');
     const m = monthRange(isoDate(new Date()).slice(0, 7));
+    const params: unknown[] = [w.wave_id, m.from, m.to];
+    const scope = scopeClause(buScope(ctx.p, 'portfolio:read'), params);
     w.members = await many(db, `SELECT a.agent_id, a.name, a.platform, a.lifecycle_state, a.integration_depth, a.risk_tier, (c.contract_id IS NOT NULL) AS has_contract,
         coalesce((SELECT sum(net_value) FROM value_snapshot s WHERE s.agent_id = a.agent_id AND s.period_date BETWEEN $2 AND $3), 0) AS net_value_mtd
-      FROM wave_member wm JOIN agent a ON a.agent_id = wm.agent_id LEFT JOIN intent_contract c ON c.agent_id = a.agent_id AND c.status = 'approved' WHERE wm.wave_id = $1 ORDER BY a.name`, [w.wave_id, m.from, m.to]);
-    w.intake = await many(db, `SELECT stage, count(*)::int AS n FROM intake_item WHERE cohort_id = $1 GROUP BY stage`, [w.wave_id]);
+      FROM wave_member wm JOIN agent a ON a.agent_id = wm.agent_id LEFT JOIN intent_contract c ON c.agent_id = a.agent_id AND c.status = 'approved' WHERE wm.wave_id = $1 AND ${scope} ORDER BY a.name`, params);
+    const iParams: unknown[] = [w.wave_id];
+    const iScope = scopeClause(buScope(ctx.p, 'portfolio:read'), iParams, 'i.bu_id');
+    w.intake = await many(db, `SELECT i.stage, count(*)::int AS n FROM intake_item i WHERE i.cohort_id = $1 AND (${iScope} OR i.bu_id IS NULL) GROUP BY i.stage`, iParams);
     return w;
   }));
   r.route('PATCH', '/v1/waves/:id', 'portfolio:write', async (ctx) => {
@@ -60,6 +69,13 @@ export function portfolioRoutes(r: Router) {
   r.route('PUT', '/v1/waves/:id/members', 'portfolio:write', async (ctx) => {
     const b = ctx.body(z.object({ add: z.array(z.string().uuid()).max(5000).default([]), remove: z.array(z.string().uuid()).max(5000).default([]) }));
     return ctx.tx(async (db) => {
+      const w = await one(db, `SELECT wave_id FROM wave WHERE wave_id = $1`, [ctx.params.id]);
+      if (!w) throw notFound('Wave');
+      const allIds = [...new Set([...b.add, ...b.remove])];
+      if (allIds.length) {
+        const agents = await many(db, `SELECT agent_id, bu_id FROM agent WHERE agent_id = ANY($1::uuid[])`, [allIds]);
+        for (const a of agents) assertBuAccess(ctx.p, 'portfolio:write', a.bu_id);
+      }
       for (const id of b.add) await db.query(`INSERT INTO wave_member (wave_id, agent_id, tenant_id) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`, [ctx.params.id, id, ctx.tenantId]);
       if (b.remove.length) await db.query(`DELETE FROM wave_member WHERE wave_id = $1 AND agent_id = ANY($2::uuid[])`, [ctx.params.id, b.remove]);
       return one(db, `SELECT count(*)::int AS members FROM wave_member WHERE wave_id = $1`, [ctx.params.id]);
@@ -93,23 +109,24 @@ export function portfolioRoutes(r: Router) {
     const params: unknown[] = [m.from, m.to];
     const scope = scopeClause(buScope(ctx.p, 'portfolio:read'), params);
     const rows = await ctx.tx((db) => many(db, `SELECT coalesce(bu.name, 'Unassigned') AS business_unit, coalesce(bu.cost_centre, '') AS cost_centre, count(DISTINCT a.agent_id)::int AS agents,
-        round(sum(s.cost_total), 2) AS cost, round(sum(s.benefit), 2) AS benefit, round(sum(s.net_value), 2) AS net_value,
-        round(sum((s.cost_by_component->>'model')::numeric), 2) AS model, round(sum((s.cost_by_component->>'cloud')::numeric), 2) AS cloud,
-        round(sum((s.cost_by_component->>'licence')::numeric), 2) AS licence, round(sum((s.cost_by_component->>'hitl')::numeric), 2) AS hitl,
-        round(sum((s.cost_by_component->>'platform')::numeric), 2) AS platform, round(sum((s.cost_by_component->>'build')::numeric), 2) AS build
+        round(coalesce(sum(s.cost_total), 0), 2) AS cost, round(coalesce(sum(s.benefit), 0), 2) AS benefit, round(coalesce(sum(s.net_value), 0), 2) AS net_value,
+        round(coalesce(sum(coalesce((s.cost_by_component->>'model')::numeric, 0)), 0), 2) AS model, round(coalesce(sum(coalesce((s.cost_by_component->>'cloud')::numeric, 0)), 0), 2) AS cloud,
+        round(coalesce(sum(coalesce((s.cost_by_component->>'licence')::numeric, 0)), 0), 2) AS licence, round(coalesce(sum(coalesce((s.cost_by_component->>'hitl')::numeric, 0)), 0), 2) AS hitl,
+        round(coalesce(sum(coalesce((s.cost_by_component->>'platform')::numeric, 0)), 0), 2) AS platform, round(coalesce(sum(coalesce((s.cost_by_component->>'build')::numeric, 0)), 0), 2) AS build
       FROM value_snapshot s JOIN agent a ON a.agent_id = s.agent_id LEFT JOIN business_unit bu ON bu.bu_id = a.bu_id
       WHERE s.period_date BETWEEN $1 AND $2 AND ${scope} GROUP BY 1, 2 ORDER BY cost DESC NULLS LAST`, params));
     if (q.format === 'json') return { period: q.period, items: rows };
     const cols = ['business_unit', 'cost_centre', 'agents', 'cost', 'model', 'cloud', 'licence', 'hitl', 'platform', 'build', 'benefit', 'net_value'];
-    const esc = (v: unknown) => { const s = String(v ?? ''); const safe = /^[=+\-@]/.test(s) && Number.isNaN(Number(s)) ? `'${s}` : s; return /[",\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe; };
     ctx.reply.header('content-type', 'text/csv; charset=utf-8').header('content-disposition', `attachment; filename="chargeback-${q.period}.csv"`);
-    return [cols.join(','), ...rows.map((r) => cols.map((c) => esc((r as any)[c])).join(','))].join('\n');
+    return [cols.join(','), ...rows.map((r) => cols.map((c) => csvCell((r as any)[c])).join(','))].join('\n');
   });
 
   // Duplicate clusters (FR-PRT-03), computed by the intelligence service; raises duplicate findings.
   r.route('POST', '/v1/portfolio/duplicates', 'portfolio:write', async (ctx) => {
     const b = ctx.body(z.object({ threshold: z.number().min(0.5).max(1).default(0.9) }));
-    const agents = await ctx.tx((db) => many(db, `SELECT agent_id AS id, name, purpose, description, tools FROM agent WHERE lifecycle_state NOT IN ('Retired')`));
+    const params: unknown[] = [];
+    const scope = scopeClause(buScope(ctx.p, 'portfolio:write'), params);
+    const agents = await ctx.tx((db) => many(db, `SELECT a.agent_id AS id, a.name, a.purpose, a.description, a.tools FROM agent a WHERE a.lifecycle_state NOT IN ('Retired') AND ${scope}`, params));
     const out = await intelligence().duplicates(agents, b.threshold);
     return ctx.tx(async (db) => {
       for (const c of out.clusters) {
@@ -120,17 +137,23 @@ export function portfolioRoutes(r: Router) {
       return { clusters: out.clusters.map((c) => ({ ...c, agents: c.agent_ids.map((id) => ({ agent_id: id, name: names.get(id) })) })) };
     });
   });
-  r.route('GET', '/v1/portfolio/duplicates', 'portfolio:read', async (ctx) => ctx.tx(async (db) => ({
-    items: await many(db, `SELECT f.finding_id, f.metrics, f.detected_at, f.status, (SELECT jsonb_agg(jsonb_build_object('agent_id', a.agent_id, 'name', a.name, 'platform', a.platform)) FROM agent a WHERE a.agent_id::text IN (SELECT jsonb_array_elements_text(f.metrics->'cluster'))) AS agents
-      FROM finding f WHERE f.type = 'duplicate' AND f.status IN ('open','acknowledged') ORDER BY f.detected_at DESC`)
-  })));
+  r.route('GET', '/v1/portfolio/duplicates', 'portfolio:read', async (ctx) => ctx.tx(async (db) => {
+    const params: unknown[] = [];
+    const scope = scopeClause(buScope(ctx.p, 'portfolio:read'), params);
+    return {
+      items: await many(db, `SELECT f.finding_id, f.metrics, f.detected_at, f.status,
+          (SELECT jsonb_agg(jsonb_build_object('agent_id', a.agent_id, 'name', a.name, 'platform', a.platform)) FROM agent a WHERE a.agent_id::text IN (SELECT jsonb_array_elements_text(f.metrics->'cluster')) AND ${scope}) AS agents
+        FROM finding f LEFT JOIN agent a ON a.agent_id = f.agent_id
+        WHERE f.type = 'duplicate' AND f.status IN ('open','acknowledged') AND (f.agent_id IS NULL OR ${scope}) ORDER BY f.detected_at DESC`, params)
+    };
+  }));
 
   // Three-month forecast of cost and value with prediction intervals (FR-PRT-04).
   r.route('GET', '/v1/portfolio/forecast', 'portfolio:read', async (ctx) => {
     const params: unknown[] = [];
     const scope = scopeClause(buScope(ctx.p, 'portfolio:read'), params);
     const hist = await ctx.tx((db) => many(db, `SELECT to_char(date_trunc('month', s.period_date), 'YYYY-MM') AS period, round(sum(s.cost_total), 2) AS cost, round(sum(s.net_value), 2) AS net_value, round(sum(s.benefit), 2) AS benefit
-      FROM value_snapshot s JOIN agent a ON a.agent_id = s.agent_id WHERE s.period_date >= date_trunc('month', now()) - interval '18 months' AND s.period_date < date_trunc('month', now()) AND ${scope} GROUP BY 1 ORDER BY 1`, params));
+      FROM value_snapshot s JOIN agent a ON a.agent_id = s.agent_id WHERE s.period_date >= date_trunc('month', now() AT TIME ZONE 'UTC') - interval '18 months' AND s.period_date < date_trunc('month', now() AT TIME ZONE 'UTC') AND ${scope} GROUP BY 1 ORDER BY 1`, params));
     if (hist.length < 3) return { history: hist, cost: [], net_value: [], note: 'At least three closed months are needed for a forecast' };
     const [cost, nv] = await Promise.all([
       intelligence().forecast(hist.map((h) => ({ period: h.period, value: Number(h.cost) })), 3),

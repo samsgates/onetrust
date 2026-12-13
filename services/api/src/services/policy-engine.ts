@@ -38,6 +38,7 @@ export async function refreshGateways(): Promise<boolean> {
     const res = await fetch(`${config().GATEWAY_INTERNAL_URL}/internal/bundle/refresh`, {
       method: 'POST', headers: { authorization: `Bearer ${config().INTERNAL_SERVICE_TOKEN}` }, signal: AbortSignal.timeout(5_000)
     });
+    await res.body?.cancel().catch(() => undefined);
     return res.ok;
   } catch {
     return false;

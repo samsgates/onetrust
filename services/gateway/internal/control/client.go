@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"time"
 )
 
@@ -18,7 +19,14 @@ type Client struct {
 }
 
 func New(baseURL, token string) *Client {
-	return &Client{BaseURL: baseURL, Token: token, HTTP: &http.Client{Timeout: 15 * time.Second}}
+	return &Client{
+		BaseURL: baseURL,
+		Token:   token,
+		HTTP: &http.Client{
+			Timeout:       15 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+	}
 }
 
 // Do sends a request and decodes a JSON response into out. It returns the status code.
@@ -116,7 +124,7 @@ func (c *Client) CreateHold(ctx context.Context, tenantID string, h HoldRequest)
 
 func (c *Client) HoldStatus(ctx context.Context, tenantID, requestID string) (HoldStatus, error) {
 	var out HoldStatus
-	_, err := c.Do(ctx, http.MethodGet, "/internal/holds/"+requestID, tenantID, nil, &out)
+	_, err := c.Do(ctx, http.MethodGet, "/internal/holds/"+url.PathEscape(requestID), tenantID, nil, &out)
 	return out, err
 }
 

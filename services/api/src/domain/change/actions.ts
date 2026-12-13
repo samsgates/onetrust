@@ -8,6 +8,7 @@ import { emit } from '../../services/outbox.js';
 import { enqueue } from '../../services/jobs.js';
 import { notify } from '../../services/notifications.js';
 import { requestApproval, onApprovalDecided } from '../../services/approvals.js';
+import { fgaClient } from '../../services/fga.js';
 import { refreshGateways } from '../../services/policy-engine.js';
 import { buildBundle } from '../governance/bundles.js';
 import { getAgent, transitionAgent, updateAgent } from '../registry/service.js';
@@ -60,8 +61,9 @@ export async function createAction(db: Db, tenantId: string, input: ActionInput,
 
 onApprovalDecided('change_action', async (db, tenantId, req, actor) => {
   const approved = req.status === 'approved';
-  await db.query(`UPDATE change_action SET state = $2, approver_id = $3 WHERE action_id = $1 AND state = 'pending_approval'`, [req.subject_id, approved ? 'approved' : 'rejected', actor.id]);
+  const a = await one(db, `UPDATE change_action SET state = $2, approver_id = $3 WHERE action_id = $1 AND state = 'pending_approval' RETURNING rec_id`, [req.subject_id, approved ? 'approved' : 'rejected', actor.id]);
   if (approved) await enqueue(db, tenantId, 'action.execute', { action_id: req.subject_id });
+  else if (a?.rec_id) await db.query(`UPDATE recommendation SET status = 'open' WHERE rec_id = $1 AND status = 'in_progress'`, [a.rec_id]);
 });
 
 async function baseline(db: Db, tenantId: string, agentId: string | null, days = 30) {
@@ -73,7 +75,9 @@ async function baseline(db: Db, tenantId: string, agentId: string | null, days =
 
 async function pushGateway(db: Db, tenantId: string) {
   await buildBundle(db, tenantId);
-  return refreshGateways();
+  // Schedule an async bundle refresh job too so gateways refresh after the current transaction commits.
+  await enqueue(db, tenantId, 'policy.bundle_build', {}, { dedupeKey: `bundle:${tenantId}` });
+  return true;
 }
 
 async function platformAct(db: Db, tenantId: string, agentId: string, actionType: string, title: string, description: string, params: Record<string, unknown>) {
@@ -128,7 +132,16 @@ export async function executeAction(db: Db, tenantId: string, actionId: string):
       const ag = await getAgent(db, a.agent_id);
       const remove = new Set((a.params.tools as string[]) ?? []);
       await updateAgent(db, tenantId, a.agent_id, { tools: (ag.tools as string[]).filter((t) => !remove.has(t)) }, system);
-      await db.query(`DELETE FROM access_tuple WHERE (subject = $1 OR subject = $2) AND relation = 'can_invoke' AND object = ANY($3::text[])`, [`agent:${ag.slug}`, `agent:${ag.agent_id}`, [...remove].map((t) => `tool:${t}`)]);
+      const toolObjs = [...remove].map((t) => `tool:${t}`);
+      await db.query(`DELETE FROM access_tuple WHERE (subject = $1 OR subject = $2) AND relation = 'can_invoke' AND object = ANY($3::text[])`, [`agent:${ag.slug}`, `agent:${ag.agent_id}`, toolObjs]);
+      const fga = fgaClient();
+      if (fga.configured() && toolObjs.length) {
+        const deletes = toolObjs.flatMap((object) => [
+          { user: `agent:${ag.slug}`, relation: 'can_invoke', object },
+          { user: `agent:${ag.agent_id}`, relation: 'can_invoke', object }
+        ]);
+        await fga.write([], deletes);
+      }
       result.removed = [...remove];
       result.gateway_refreshed = await pushGateway(db, tenantId);
       break;
@@ -167,7 +180,7 @@ export async function executeAction(db: Db, tenantId: string, actionId: string):
   }
   const awaitingExternal = result.manual || (a.action_type === 'itsm_ticket' && externalRef);
   const failedPlatform = (result.platform ?? []).filter((r: any) => r.error);
-  await db.query(`UPDATE change_action SET state = $2, executed_at = CASE WHEN $2 = 'executed' THEN now() ELSE executed_at END, result = $3, external_ref = coalesce($4, external_ref),
+  await db.query(`UPDATE change_action SET state = $2, executed_at = CASE WHEN $2 = 'executed' THEN now() ELSE executed_at END, result = coalesce(result, '{}'::jsonb) || $3::jsonb, external_ref = coalesce($4, external_ref),
       external_status = $5, error = $6 WHERE action_id = $1`, [actionId, awaitingExternal ? 'executing' : 'executed', result, externalRef, awaitingExternal ? 'open' : 'done',
     failedPlatform.length ? failedPlatform.map((f: any) => `${f.connector}: ${f.error}`).join('; ') : null]);
   if (!awaitingExternal) await afterExecuted(db, tenantId, actionId);
@@ -199,7 +212,7 @@ export function compareWindows(before: { value: number; volume: number }, after:
   const perUnitBefore = before.value / before.volume;
   const perUnitAfter = after.value / after.volume;
   const delta = (perUnitAfter - perUnitBefore) * after.volume;
-  const rel = Math.abs(before.value) > 0 ? delta / Math.abs(before.value) : delta > 0 ? 1 : 0;
+  const rel = Math.abs(before.value) > 0 ? delta / Math.abs(before.value) : delta > 0 ? 1 : delta < 0 ? -1 : 0;
   return { normalised_delta: Math.round(delta * 100) / 100, verdict: rel > 0.02 ? 'confirmed' : rel < -0.05 ? 'regressed' : 'no_effect' };
 }
 
@@ -258,31 +271,44 @@ export async function killSwitch(db: Db, tenantId: string, agentId: string, p: P
   return { agent_id: agentId, state: 'Paused', action_id: action.action_id, incident_id: incident.incident_id, bundle_revision: bundle.revision };
 }
 
-/** Experiment guard (FR-CHG-06): stop automatically when the candidate breaks the quality or error guard. */
+/** Experiment guard (FR-CHG-06): stop automatically when any candidate breaks the quality or error guard. */
 export async function checkExperiments(db: Db, tenantId: string) {
+  if (!telemetry().available()) return [];
   const running = await many(db, `SELECT * FROM experiment WHERE status = 'running'`);
   const out = [];
   for (const e of running) {
     const rows = await telemetry().query<any>(`SELECT variant, count() AS runs, countIf(status = 'error') / count() AS err, avgIf(quality_score, quality_score IS NOT NULL) AS q, avg(cost) AS cost
-      FROM runs WHERE tenant_id = {tenant_id:UUID} AND agent_id = {agent_id:UUID} AND experiment_key = {key:String} AND start_ts >= toDateTime64({since:String}, 3) GROUP BY variant`,
+      FROM runs FINAL WHERE tenant_id = {tenant_id:UUID} AND agent_id = {agent_id:UUID} AND experiment_key = {key:String} AND start_ts >= toDateTime64({since:String}, 3) GROUP BY variant`,
       { tenant_id: tenantId, agent_id: e.agent_id, key: e.experiment_id, since: new Date(e.started_at).toISOString().slice(0, 19).replace('T', ' ') });
     const control = rows.find((r) => r.variant === 'control');
-    const cand = rows.find((r) => r.variant !== 'control');
+    const cands = rows.filter((r) => r.variant !== 'control');
     const g = e.guard ?? {};
     let stop: string | null = null;
-    if (cand && Number(cand.runs) >= 50) {
-      if (g.max_error_rate != null && Number(cand.err) > Number(g.max_error_rate)) stop = `error rate ${(Number(cand.err) * 100).toFixed(1)} % above guard`;
+    for (const cand of cands) {
+      if (Number(cand.runs) < 50) continue;
+      if (g.max_error_rate != null && Number(cand.err) > Number(g.max_error_rate)) {
+        stop = `${cand.variant}: error rate ${(Number(cand.err) * 100).toFixed(1)} % above guard`;
+        break;
+      }
       const ratio = control?.q && cand?.q ? Number(cand.q) / Number(control.q) : null;
-      if (g.min_quality_ratio != null && ratio != null && ratio < Number(g.min_quality_ratio)) stop = `quality ${Math.round(ratio * 100)} % of control, below guard`;
-      if (g.min_quality != null && cand.q != null && Number(cand.q) < Number(g.min_quality)) stop = `quality ${Number(cand.q).toFixed(2)} below ${g.min_quality}`;
+      if (g.min_quality_ratio != null && ratio != null && ratio < Number(g.min_quality_ratio)) {
+        stop = `${cand.variant}: quality ${Math.round(ratio * 100)} % of control, below guard`;
+        break;
+      }
+      if (g.min_quality != null && cand.q != null && Number(cand.q) < Number(g.min_quality)) {
+        stop = `${cand.variant}: quality ${Number(cand.q).toFixed(2)} below ${g.min_quality}`;
+        break;
+      }
     }
     const result = { variants: rows.map((r) => ({ variant: r.variant, runs: Number(r.runs), error_rate: Number(r.err), quality: r.q == null ? null : Number(r.q), cost_per_run: Number(r.cost) })) };
     if (stop) {
       await db.query(`UPDATE experiment SET status = 'stopped', stop_reason = $2, ended_at = now(), result = $3 WHERE experiment_id = $1`, [e.experiment_id, stop, result]);
-      await buildBundle(db, tenantId); await refreshGateways();
+      await pushGateway(db, tenantId);
       await notify(db, tenantId, { kind: 'change', title: `Experiment "${e.name}" stopped`, body: stop, severity: 'high', role: 'agent_owner', link: `/agents/${e.agent_id}?tab=changes` });
     } else await db.query(`UPDATE experiment SET result = $2 WHERE experiment_id = $1`, [e.experiment_id, result]);
     out.push({ experiment_id: e.experiment_id, stopped: !!stop, reason: stop });
   }
   return out;
 }
+
+export { refreshGateways };

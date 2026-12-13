@@ -1,48 +1,70 @@
+using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 
 namespace ControlTower.Sdk;
 
 /// <summary>
-/// Control-plane API client for systems of record: business outcome events and human-in-the-loop
-/// time. Authenticate with an API client key (sk.&lt;client_id&gt;.&lt;secret&gt;); CT_API_URL and CT_API_KEY.
+/// Control-plane API client for systems of record: business outcome events, human-in-the-loop
+/// time, agents and MCP server registry. Authenticate with an API client key
+/// (sk.&lt;client_id&gt;.&lt;secret&gt;); CT_API_URL and CT_API_KEY.
 /// </summary>
-public sealed class ControlPlane
+public sealed class ControlPlane : IDisposable
 {
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     readonly HttpClient _http;
+    readonly bool _ownsHttp;
     readonly string _key;
+    readonly TimeSpan _timeout;
     public string Url { get; }
 
-    public ControlPlane(string? url = null, string? apiKey = null, HttpClient? http = null)
+    public ControlPlane(string? url = null, string? apiKey = null, HttpClient? http = null, TimeSpan? timeout = null)
     {
-        Url = (url ?? Environment.GetEnvironmentVariable("CT_API_URL") ?? "").TrimEnd('/');
-        _key = apiKey ?? Environment.GetEnvironmentVariable("CT_API_KEY") ?? "";
+        Url = (url ?? Environment.GetEnvironmentVariable("CT_API_URL") ?? "").Trim().TrimEnd('/');
+        _key = (apiKey ?? Environment.GetEnvironmentVariable("CT_API_KEY") ?? "").Trim();
         if (Url.Length == 0 || _key.Length == 0) throw new ArgumentException("api url and key are required (CT_API_URL, CT_API_KEY)");
-        _http = http ?? new HttpClient();
+        if (_key.AsSpan().IndexOfAny('\r', '\n', '\0') >= 0) throw new ArgumentException("apiKey contains invalid control characters");
+        _timeout = timeout ?? TimeSpan.FromSeconds(30);
+        if (_timeout <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(timeout), "timeout must be positive");
+        _ownsHttp = http is null;
+        _http = http ?? new HttpClient(new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(2) });
     }
 
-    async Task PostAsync(string path, object body, CancellationToken ct)
+    public void Dispose()
     {
-        using var req = new HttpRequestMessage(HttpMethod.Post, Url + path) { Content = new StringContent(JsonSerializer.Serialize(body, Json), Encoding.UTF8, "application/json") };
-        req.Headers.TryAddWithoutValidation("authorization", "Bearer " + _key);
-        using var res = await _http.SendAsync(req, ct).ConfigureAwait(false);
-        if (!res.IsSuccessStatusCode) throw new GatewayException($"POST {path} failed with {(int)res.StatusCode}: {await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false)}", (int)res.StatusCode);
+        if (_ownsHttp) _http.Dispose();
+    }
+
+    async Task<string> SendAsync(HttpMethod method, string path, object? body, CancellationToken ct)
+    {
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(_timeout);
+        using var req = new HttpRequestMessage(method, Url + path);
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _key);
+        if (method == HttpMethod.Post) req.Headers.Add("idempotency-key", Guid.NewGuid().ToString());
+        if (body is not null) req.Content = new StringContent(JsonSerializer.Serialize(body, Json), Encoding.UTF8, "application/json");
+        using var res = await _http.SendAsync(req, cts.Token).ConfigureAwait(false);
+        var text = await res.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
+        if (!res.IsSuccessStatusCode) throw new GatewayException($"{method} {path} failed with {(int)res.StatusCode}: {text}", (int)res.StatusCode);
+        return text;
     }
 
     /// <summary>Sends business events (system, object, record_id, event_type, ts, fields).</summary>
     public async Task<int> SendEventsAsync(IEnumerable<IDictionary<string, object?>> events, CancellationToken ct = default)
     {
-        var all = events.Select(e =>
+        var sent = 0;
+        foreach (var chunk in events.Select(e =>
         {
             var c = new Dictionary<string, object?>(e);
-            c.TryAdd("ts", DateTimeOffset.UtcNow.ToString("o"));
-            c.TryAdd("fields", new Dictionary<string, object?>());
+            if (!c.TryGetValue("ts", out var ts) || ts is null) c["ts"] = DateTimeOffset.UtcNow.ToString("o");
+            if (!c.TryGetValue("fields", out var fields) || fields is null) c["fields"] = new Dictionary<string, object?>();
             return c;
-        }).ToList();
-        for (var i = 0; i < all.Count; i += 5000)
-            await PostAsync("/v1/events", new { events = all.Skip(i).Take(5000) }, ct).ConfigureAwait(false);
-        return all.Count;
+        }).Chunk(5000))
+        {
+            await SendAsync(HttpMethod.Post, "/v1/events", new { events = chunk }, ct).ConfigureAwait(false);
+            sent += chunk.Length;
+        }
+        return sent;
     }
 
     /// <summary>One outcome event tied to an agent run by its outcome reference.</summary>
@@ -57,6 +79,53 @@ public sealed class ControlPlane
 
     /// <summary>Human-in-the-loop time: kind is approval, correction, takeover or review.</summary>
     public Task HitlAsync(string personId, string agentId, string kind, double minutes, CancellationToken ct = default) =>
-        PostAsync("/v1/hitl-records", new { records = new[] { new Dictionary<string, object?> {
-            ["person_id"] = personId, ["agent_id"] = agentId, ["kind"] = kind, ["minutes"] = minutes, ["occurred_at"] = DateTimeOffset.UtcNow.ToString("o"), ["source"] = "api" } } }, ct);
+        HitlBatchAsync(new[] { new Dictionary<string, object?> {
+            ["person_id"] = personId, ["agent_id"] = agentId, ["kind"] = kind, ["minutes"] = minutes, ["occurred_at"] = DateTimeOffset.UtcNow.ToString("o"), ["source"] = "api" } }, ct);
+
+    /// <summary>Sends a batch of human-in-the-loop records in chunks of 5,000.</summary>
+    public async Task HitlBatchAsync(IEnumerable<IDictionary<string, object?>> records, CancellationToken ct = default)
+    {
+        foreach (var chunk in records.Select(r =>
+        {
+            var c = new Dictionary<string, object?>(r);
+            if (!c.TryGetValue("occurred_at", out var ts) || ts is null) c["occurred_at"] = DateTimeOffset.UtcNow.ToString("o");
+            if (!c.TryGetValue("source", out var src) || src is null) c["source"] = "api";
+            return c;
+        }).Chunk(5000))
+        {
+            await SendAsync(HttpMethod.Post, "/v1/hitl-records", new { records = chunk }, ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Registered MCP servers, optionally filtered by status.</summary>
+    public async Task<JsonElement> McpServersAsync(string? status = null, CancellationToken ct = default)
+    {
+        var path = "/v1/mcp-servers" + (string.IsNullOrWhiteSpace(status) ? "" : $"?status={Uri.EscapeDataString(status)}");
+        using var doc = JsonDocument.Parse(await SendAsync(HttpMethod.Get, path, null, ct).ConfigureAwait(false));
+        return doc.RootElement.TryGetProperty("items", out var items) ? items.Clone() : doc.RootElement.Clone();
+    }
+
+    /// <summary>Registers an MCP server with its tool catalogue.</summary>
+    public async Task<JsonElement> RegisterMcpServerAsync(object server, CancellationToken ct = default)
+    {
+        using var doc = JsonDocument.Parse(await SendAsync(HttpMethod.Post, "/v1/mcp-servers", server, ct).ConfigureAwait(false));
+        return doc.RootElement.Clone();
+    }
+
+    /// <summary>Submits an MCP server for approval.</summary>
+    public async Task<JsonElement> SubmitMcpServerAsync(string idOrSlug, IEnumerable<string>? tools = null, string? note = null, CancellationToken ct = default)
+    {
+        var body = new Dictionary<string, object?>();
+        if (tools is not null) body["tools"] = tools;
+        if (note is not null) body["note"] = note;
+        using var doc = JsonDocument.Parse(await SendAsync(HttpMethod.Post, $"/v1/mcp-servers/{Uri.EscapeDataString(idOrSlug)}/submit", body, ct).ConfigureAwait(false));
+        return doc.RootElement.Clone();
+    }
+
+    /// <summary>Usage metrics per tool and agent for one MCP server.</summary>
+    public async Task<JsonElement> McpUsageAsync(string idOrSlug, int hours = 168, CancellationToken ct = default)
+    {
+        using var doc = JsonDocument.Parse(await SendAsync(HttpMethod.Get, $"/v1/mcp-servers/{Uri.EscapeDataString(idOrSlug)}/usage?hours={Math.Max(1, hours)}", null, ct).ConfigureAwait(false));
+        return doc.RootElement.Clone();
+    }
 }

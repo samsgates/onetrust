@@ -53,13 +53,23 @@ func New(dir *directory.Directory, asm *assemble.Assembler, w *assemble.Writer, 
 
 var errAuth = errors.New("unauthenticated")
 
+func bearerToken(auth string) (string, bool) {
+	scheme, tok, ok := strings.Cut(strings.TrimSpace(auth), " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") {
+		return "", false
+	}
+	tok = strings.TrimSpace(tok)
+	return tok, tok != ""
+}
+
 // principal resolves the caller: an agent key (tenant and agent fixed) or the internal
 // service token plus x-tenant-id (a collector forwarding many agents).
 func (s *Server) principal(get func(string) string) (string, *directory.Agent, error) {
 	auth := get("authorization")
 	key := get("x-agent-key")
-	if key == "" && strings.HasPrefix(auth, "Bearer ak_") {
-		key = strings.TrimPrefix(auth, "Bearer ")
+	tok, hasBearer := bearerToken(auth)
+	if key == "" && hasBearer && strings.HasPrefix(tok, "ak_") {
+		key = tok
 	}
 	if key != "" {
 		t, a := s.Dir.AuthenticateKey(key)
@@ -68,8 +78,7 @@ func (s *Server) principal(get func(string) string) (string, *directory.Agent, e
 		}
 		return t.TenantID, a, nil
 	}
-	tok := strings.TrimPrefix(auth, "Bearer ")
-	if tok != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(s.Token)) == 1 {
+	if hasBearer && s.Token != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(s.Token)) == 1 {
 		tenant := get("x-tenant-id")
 		if tenant == "" || s.Dir.Tenant(tenant) == nil {
 			return "", nil, errors.New("unknown tenant")
@@ -115,13 +124,18 @@ func (s *Server) Export(ctx context.Context, req *coltracepb.ExportTraceServiceR
 // HTTP returns the OTLP/HTTP handler plus health and metrics.
 func (s *Server) HTTP() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`{"status":"ok"}`)) })
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	})
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "application/json")
 		if !s.Dir.Ready() {
-			http.Error(w, `{"status":"directory not loaded"}`, 503)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"status":"directory not loaded"}`))
 			return
 		}
-		w.Write([]byte(`{"status":"ready"}`))
+		_, _ = w.Write([]byte(`{"status":"ready"}`))
 	})
 	mux.Handle("GET /metrics", promhttp.HandlerFor(s.Registry, promhttp.HandlerOpts{}))
 	mux.HandleFunc("POST /v1/traces", s.traces)
@@ -142,18 +156,28 @@ func (s *Server) traces(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body io.Reader = http.MaxBytesReader(w, r.Body, s.MaxBody)
-	if strings.EqualFold(r.Header.Get("content-encoding"), "gzip") {
+	isGzip := strings.EqualFold(r.Header.Get("content-encoding"), "gzip")
+	if isGzip {
 		gz, err := gzip.NewReader(body)
 		if err != nil {
 			http.Error(w, "invalid gzip body", http.StatusBadRequest)
 			return
 		}
 		defer gz.Close()
-		body = io.LimitReader(gz, s.MaxBody*4)
+		body = io.LimitReader(gz, s.MaxBody+1)
 	}
 	raw, err := io.ReadAll(body)
 	if err != nil {
-		http.Error(w, "body too large or unreadable", http.StatusRequestEntityTooLarge)
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "unreadable request body", http.StatusBadRequest)
+		return
+	}
+	if isGzip && int64(len(raw)) > s.MaxBody {
+		http.Error(w, "decompressed body too large", http.StatusRequestEntityTooLarge)
 		return
 	}
 	req := &coltracepb.ExportTraceServiceRequest{}

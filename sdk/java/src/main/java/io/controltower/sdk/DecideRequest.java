@@ -42,8 +42,28 @@ public final class DecideRequest {
     public DecideRequest operation(String op) { this.operation = op; return this; }
     public DecideRequest model(String m) { this.model = m; return this; }
     /** Text the detectors scan (PII, secrets, prompt injection). It is not stored. */
-    public DecideRequest content(String... text) { if (content == null) content = new ArrayList<>(); content.addAll(List.of(text)); return this; }
-    public DecideRequest content(List<String> text) { if (content == null) content = new ArrayList<>(); content.addAll(text); return this; }
+    public DecideRequest content(String... text) {
+        if (text == null) return this;
+        if (content == null) content = new ArrayList<>();
+        for (String t : text) if (t != null) content.add(t);
+        return this;
+    }
+    public DecideRequest content(List<String> text) {
+        if (text == null) return this;
+        if (content == null) content = new ArrayList<>();
+        for (String t : text) if (t != null) content.add(t);
+        return this;
+    }
+
+    static void collectStrings(Object v, List<String> out) {
+        if (v instanceof String s) {
+            if (!s.isEmpty()) out.add(s);
+        } else if (v instanceof Map<?, ?> m) {
+            for (Object val : m.values()) collectStrings(val, out);
+        } else if (v instanceof Iterable<?> it) {
+            for (Object item : it) collectStrings(item, out);
+        }
+    }
     public DecideRequest resource(Map<String, Object> r) { this.resource = r; return this; }
     public DecideRequest traceId(String id) { this.traceId = id; return this; }
     public DecideRequest context(Map<String, Object> c) { this.context = c; return this; }

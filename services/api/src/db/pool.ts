@@ -1,5 +1,6 @@
 import pg from 'pg';
 import { config } from '../config.js';
+import { isUuid } from '../lib/uuid.js';
 
 // numeric -> number (amounts are numeric(18,4); well inside double precision), int8 -> number
 pg.types.setTypeParser(1700, (v) => (v === null ? null : Number(v)));
@@ -21,6 +22,10 @@ export function getPool(): pg.Pool {
       statement_timeout: 30_000,
       idle_in_transaction_session_timeout: 60_000
     });
+    pool.on('error', (err) => {
+      // Prevent unhandled 'error' events on idle clients from crashing the process.
+      console.error('pg pool error:', err.message);
+    });
   }
   return pool;
 }
@@ -31,7 +36,9 @@ export async function closePool(): Promise<void> {
 
 /** Run fn in a transaction scoped to one tenant; RLS policies read app.tenant_id. */
 export async function withTenant<T>(tenantId: string, fn: (db: Db) => Promise<T>): Promise<T> {
+  if (!isUuid(tenantId)) throw new Error('Invalid tenant id');
   const client = await getPool().connect();
+  let destroy = false;
   try {
     await client.query('BEGIN');
     await client.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
@@ -39,26 +46,27 @@ export async function withTenant<T>(tenantId: string, fn: (db: Db) => Promise<T>
     await client.query('COMMIT');
     return out;
   } catch (e) {
-    await client.query('ROLLBACK').catch(() => undefined);
+    await client.query('ROLLBACK').catch(() => { destroy = true; });
     throw e;
   } finally {
-    client.release();
+    client.release(destroy);
   }
 }
 
 /** Transaction without tenant context (tenant lookup, job queue). */
 export async function withTx<T>(fn: (db: Db) => Promise<T>): Promise<T> {
   const client = await getPool().connect();
+  let destroy = false;
   try {
     await client.query('BEGIN');
     const out = await fn(client);
     await client.query('COMMIT');
     return out;
   } catch (e) {
-    await client.query('ROLLBACK').catch(() => undefined);
+    await client.query('ROLLBACK').catch(() => { destroy = true; });
     throw e;
   } finally {
-    client.release();
+    client.release(destroy);
   }
 }
 

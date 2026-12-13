@@ -13,9 +13,10 @@ export const hmacSha256 = (key: string | Buffer, data: string): string =>
 export const randomToken = (bytes = 32): string => randomBytes(bytes).toString('base64url');
 
 export function safeEqual(a: string, b: string): boolean {
-  const ab = Buffer.from(a);
-  const bb = Buffer.from(b);
-  return ab.length === bb.length && timingSafeEqual(ab, bb);
+  // Hash both sides to fixed 32-byte digests so timing never leaks secret length.
+  const ha = createHash('sha256').update(a).digest();
+  const hb = createHash('sha256').update(b).digest();
+  return timingSafeEqual(ha, hb) && Buffer.byteLength(a) === Buffer.byteLength(b);
 }
 
 // Password hashing: scrypt N=2^15, r=8, p=1, 64-byte key. Format: scrypt$N$r$p$salt$hash
@@ -26,11 +27,17 @@ export async function hashPassword(password: string): Promise<string> {
   return `scrypt$${N}$${R}$${P}$${salt.toString('base64')}$${key.toString('base64')}`;
 }
 export async function verifyPassword(password: string, stored: string): Promise<boolean> {
-  const [alg, n, r, p, salt, hash] = stored.split('$');
+  const parts = stored.split('$');
+  if (parts.length !== 6) return false;
+  const [alg, nStr, rStr, pStr, salt, hash] = parts;
   if (alg !== 'scrypt' || !salt || !hash) return false;
+  const n = Number(nStr), r = Number(rStr), p = Number(pStr);
+  if (!Number.isInteger(n) || !Number.isInteger(r) || !Number.isInteger(p)) return false;
+  if (n < 1024 || n > 1_048_576 || (n & (n - 1)) !== 0 || r < 1 || r > 64 || p < 1 || p > 16) return false;
   const expected = Buffer.from(hash, 'base64');
+  if (expected.length < 32 || expected.length > 128) return false;
   const key = await scrypt(password, Buffer.from(salt, 'base64'), expected.length, {
-    N: Number(n), r: Number(r), p: Number(p), maxmem: 128 * Number(n) * Number(r) * 2
+    N: n, r, p, maxmem: 128 * n * r * 2
   });
   return timingSafeEqual(key, expected);
 }
@@ -48,17 +55,24 @@ export class FieldCipher {
     this.key = Buffer.from(base64Key, 'base64');
     if (this.key.length !== 32) throw new Error('DATA_ENCRYPTION_KEY must decode to 32 bytes');
   }
-  encrypt(plain: string): string {
+  encrypt(plain: string, aad?: string): string {
     const iv = randomBytes(12);
-    const c = createCipheriv('aes-256-gcm', this.key, iv);
+    const c = createCipheriv('aes-256-gcm', this.key, iv, { authTagLength: 16 });
+    if (aad) c.setAAD(Buffer.from(aad, 'utf8'));
     const ct = Buffer.concat([c.update(plain, 'utf8'), c.final()]);
     return ['v1', iv.toString('base64url'), c.getAuthTag().toString('base64url'), ct.toString('base64url')].join('.');
   }
-  decrypt(token: string): string {
-    const [v, iv, tag, ct] = token.split('.');
+  decrypt(token: string, aad?: string): string {
+    const parts = token.split('.');
+    if (parts.length !== 4) throw new Error('Malformed ciphertext');
+    const [v, iv, tag, ct] = parts;
     if (v !== 'v1') throw new Error('Unsupported ciphertext version');
-    const d = createDecipheriv('aes-256-gcm', this.key, Buffer.from(iv, 'base64url'));
-    d.setAuthTag(Buffer.from(tag, 'base64url'));
+    const ivBuf = Buffer.from(iv, 'base64url');
+    const tagBuf = Buffer.from(tag, 'base64url');
+    if (ivBuf.length !== 12 || tagBuf.length !== 16) throw new Error('Malformed ciphertext parameters');
+    const d = createDecipheriv('aes-256-gcm', this.key, ivBuf, { authTagLength: 16 });
+    if (aad) d.setAAD(Buffer.from(aad, 'utf8'));
+    d.setAuthTag(tagBuf);
     return Buffer.concat([d.update(Buffer.from(ct, 'base64url')), d.final()]).toString('utf8');
   }
 }
@@ -70,6 +84,7 @@ export class Signer {
   constructor(privatePem: string | undefined, readonly keyId: string, allowEphemeral: boolean) {
     if (privatePem) {
       this.key = createPrivateKey(privatePem.replace(/\\n/g, '\n'));
+      if (this.key.asymmetricKeyType !== 'ed25519') throw new Error('Signing key must be an Ed25519 private key');
     } else if (allowEphemeral) {
       this.key = generateKeyPairSync('ed25519').privateKey;
     } else {

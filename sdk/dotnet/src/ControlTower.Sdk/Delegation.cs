@@ -29,9 +29,9 @@ public sealed record Delegation(string ParentAgent, string? RootAgent, int Depth
         var parent = (get(ParentHeader) ?? "").Trim();
         if (parent.Length == 0) parent = chain.LastOrDefault() ?? "";
         if (parent.Length == 0) return null;
-        var depth = int.TryParse(get(DepthHeader), out var d) && d > 0 ? d : Math.Max(chain.Count, 1);
+        var depth = int.TryParse(get(DepthHeader)?.Trim(), out var d) && d > 0 && d < 256 ? d : Math.Max(chain.Count, 1);
         var root = get(RootHeader);
-        return new Delegation(parent, string.IsNullOrWhiteSpace(root) ? null : root, depth, chain);
+        return new Delegation(parent, string.IsNullOrWhiteSpace(root) ? null : root.Trim(), depth, chain);
     }
 
     /// <summary>Reads the delegation headers from a dictionary (case-insensitive names).</summary>

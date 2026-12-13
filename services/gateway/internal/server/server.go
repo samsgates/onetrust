@@ -46,7 +46,11 @@ type Server struct {
 
 func New(cfg *config.Config, eng *Engine, store *bundle.Store, f *fga.OpenFGA, log *slog.Logger) *Server {
 	s := &Server{Cfg: cfg, Engine: eng, Store: store, FGACache: f, Log: log, Registry: prometheus.NewRegistry(),
-		Upstream: &http.Client{Timeout: cfg.UpstreamTimeout, Transport: &http.Transport{Proxy: http.ProxyFromEnvironment, MaxIdleConnsPerHost: 256, IdleConnTimeout: 90 * time.Second, ResponseHeaderTimeout: cfg.UpstreamTimeout}}}
+		Upstream: &http.Client{
+			Timeout:       cfg.UpstreamTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+			Transport:     &http.Transport{Proxy: http.ProxyFromEnvironment, MaxIdleConnsPerHost: 256, IdleConnTimeout: 90 * time.Second, ResponseHeaderTimeout: cfg.UpstreamTimeout},
+		}}
 	s.decisions = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "gateway_decisions_total", Help: "Guardrail decisions by phase and result."}, []string{"phase", "decision"})
 	s.latency = prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "gateway_decision_seconds", Help: "Policy decision latency excluding upstream calls.",
 		Buckets: []float64{0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25}}, []string{"phase"})
@@ -128,7 +132,15 @@ func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		got := strings.TrimPrefix(r.Header.Get("authorization"), "Bearer ")
+		if s.Cfg.InternalToken == "" {
+			writeJSON(w, 401, map[string]any{"error": "unauthorized"})
+			return
+		}
+		raw := strings.TrimSpace(r.Header.Get("authorization"))
+		got := raw
+		if len(raw) >= 7 && strings.EqualFold(raw[:7], "Bearer ") {
+			got = strings.TrimSpace(raw[7:])
+		}
 		if subtle.ConstantTimeCompare([]byte(got), []byte(s.Cfg.InternalToken)) != 1 {
 			writeJSON(w, 401, map[string]any{"error": "unauthorized"})
 			return
@@ -142,8 +154,10 @@ func agentKey(r *http.Request) string {
 	if k := r.Header.Get("x-agent-key"); k != "" {
 		return k
 	}
-	if a := r.Header.Get("authorization"); strings.HasPrefix(a, "Bearer ak_") {
-		return strings.TrimPrefix(a, "Bearer ")
+	if a := strings.TrimSpace(r.Header.Get("authorization")); len(a) >= 7 && strings.EqualFold(a[:7], "Bearer ") {
+		if tok := strings.TrimSpace(a[7:]); strings.HasPrefix(tok, "ak_") {
+			return tok
+		}
 	}
 	if k := r.Header.Get("x-api-key"); strings.HasPrefix(k, "ak_") {
 		return k
@@ -205,6 +219,10 @@ func (s *Server) decide(w http.ResponseWriter, r *http.Request) {
 func (s *Server) holdStatus(w http.ResponseWriter, r *http.Request) {
 	t, _, ok := s.identify(w, r)
 	if !ok {
+		return
+	}
+	if s.Engine.Ctl == nil {
+		writeJSON(w, 503, errBody("approval status unavailable"))
 		return
 	}
 	st, err := s.Engine.Ctl.HoldStatus(r.Context(), t.Manifest.TenantID, r.PathValue("id"))

@@ -6,7 +6,7 @@ import { resolveMatch, startDiscovery } from './service.js';
 import { telemetry } from '../../services/clickhouse.js';
 
 export function discoveryRoutes(r: Router) {
-  r.route('POST', '/v1/discovery/runs', 'discovery:run', async (ctx) => ctx.tx((db) => startDiscovery(db, ctx.tenantId, 'manual', ctx.p.id)), { status: 202 });
+  r.route('POST', '/v1/discovery/runs', 'discovery:run', async (ctx) => ctx.tx((db) => startDiscovery(db, ctx.tenantId, 'manual', ctx.p.kind === 'user' ? ctx.p.id : null)), { status: 202 });
   r.route('GET', '/v1/discovery/runs', 'discovery:run', async (ctx) => ctx.tx(async (db) => ({ items: await many(db, `SELECT * FROM discovery_run ORDER BY created_at DESC LIMIT 50`) })));
   r.route('GET', '/v1/discovery/runs/:id', 'discovery:run', async (ctx) => ctx.tx(async (db) => {
     const run = await one(db, `SELECT * FROM discovery_run WHERE run_id = $1`, [ctx.params.id]);

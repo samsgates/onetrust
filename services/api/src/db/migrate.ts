@@ -20,7 +20,8 @@ export function migrationsDir(): string {
 }
 
 export async function migrate(databaseUrl: string, log: (m: string) => void = console.log): Promise<string[]> {
-  const client = new pg.Client({ connectionString: databaseUrl, ssl: process.env.DATABASE_SSL === 'true' ? { rejectUnauthorized: true } : undefined });
+  const sslEnabled = process.env.DATABASE_SSL === 'true' || process.env.DATABASE_SSL === '1';
+  const client = new pg.Client({ connectionString: databaseUrl, ssl: sslEnabled ? { rejectUnauthorized: true } : undefined });
   await client.connect();
   const applied: string[] = [];
   try {
@@ -46,7 +47,7 @@ export async function migrate(databaseUrl: string, log: (m: string) => void = co
         await client.query('COMMIT');
         applied.push(version);
       } catch (e) {
-        await client.query('ROLLBACK');
+        await client.query('ROLLBACK').catch(() => undefined);
         throw new Error(`Migration ${version} failed: ${(e as Error).message}`);
       }
     }

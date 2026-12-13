@@ -1,7 +1,9 @@
 import { z } from 'zod';
 import type { Router } from '../../http/app.js';
 import { many, one } from '../../db/pool.js';
-import { badRequest, conflict } from '../../lib/errors.js';
+import { badRequest, forbidden, notFound } from '../../lib/errors.js';
+import { assertSafeOutboundUrlSync } from '../../lib/outbound.js';
+import { isUuid } from '../../lib/uuid.js';
 import { hasRole } from '../../auth/rbac.js';
 import { enqueue } from '../../services/jobs.js';
 import { ADAPTERS, adapterFor } from './adapters/catalogue.js';
@@ -10,11 +12,23 @@ import { connectorHealth, getConnector, runConnector } from './service.js';
 const credRef = z.string().regex(/^(env|file|vault|azurekv|awssm|gcpsm):\/\/.+$/, 'credential_ref must be a vault or secret reference such as vault://kv/data/servicenow#password; secrets are never stored in configuration');
 const secretLike = /(secret|password|token|apikey|api_key|private_key)/i;
 
-function assertNoSecrets(config: Record<string, unknown>) {
-  for (const [k, v] of Object.entries(config)) {
+const URL_KEYS = new Set(['instance_url', 'base_url', 'dataverse_url', 'export_url', 'url', 'endpoint_url']);
+
+function assertNoSecrets(config: unknown, prefix = 'config'): void {
+  if (!config || typeof config !== 'object') return;
+  if (Array.isArray(config)) {
+    config.forEach((v, i) => assertNoSecrets(v, `${prefix}[${i}]`));
+    return;
+  }
+  for (const [k, v] of Object.entries(config as Record<string, unknown>)) {
+    const path = `${prefix}.${k}`;
     if (secretLike.test(k) && typeof v === 'string' && v && !/^(env|file|vault|azurekv|awssm|gcpsm):\/\//.test(v)) {
-      throw badRequest(`config.${k} looks like a secret. Store it in your vault and pass credential_ref instead.`);
+      throw badRequest(`${path} looks like a secret. Store it in your vault and pass credential_ref instead.`);
     }
+    if (URL_KEYS.has(k) && typeof v === 'string' && v.trim()) {
+      assertSafeOutboundUrlSync(v.trim());
+    }
+    if (v && typeof v === 'object') assertNoSecrets(v, path);
   }
 }
 
@@ -52,20 +66,31 @@ export function integrationRoutes(r: Router) {
   }));
 
   r.route('PATCH', '/v1/connectors/:id', 'connectors:write', async (ctx) => {
+    if (!isUuid(ctx.params.id)) throw badRequest('Connector id must be a valid UUID');
     const b = ctx.body(z.object({ config: z.record(z.string(), z.unknown()).optional(), credential_ref: credRef.optional(), enabled: z.boolean().optional(), schedule_seconds: z.number().int().min(300).optional(), pinned_version: z.string().nullable().optional() }));
     if (b.config) assertNoSecrets(b.config);
-    return ctx.tx(async (db) => one(db, `UPDATE connector SET config = coalesce($2, config), credential_ref = coalesce($3, credential_ref), enabled = coalesce($4, enabled),
-        schedule_seconds = coalesce($5, schedule_seconds), pinned_version = CASE WHEN $6::boolean THEN $7 ELSE pinned_version END,
-        status = CASE WHEN $4 = false THEN 'disabled' WHEN $4 = true AND status = 'disabled' THEN 'not_connected' ELSE status END
-      WHERE connector_id = $1 RETURNING *`, [ctx.params.id, b.config ?? null, b.credential_ref ?? null, b.enabled ?? null, b.schedule_seconds ?? null, b.pinned_version !== undefined, b.pinned_version ?? null]));
+    return ctx.tx(async (db) => {
+      const existing = await getConnector(db, ctx.params.id);
+      if (b.config) {
+        const a = adapterFor(existing.kind);
+        const missing = (a?.configFields ?? []).filter((f) => f.required && !b.config![f.key]).map((f) => f.key);
+        if (missing.length) throw badRequest(`Missing config: ${missing.join(', ')}`);
+      }
+      return one(db, `UPDATE connector SET config = coalesce($2, config), credential_ref = coalesce($3, credential_ref), enabled = coalesce($4, enabled),
+          schedule_seconds = coalesce($5, schedule_seconds), pinned_version = CASE WHEN $6::boolean THEN $7 ELSE pinned_version END,
+          status = CASE WHEN $4 = false THEN 'disabled' WHEN $4 = true AND status = 'disabled' THEN 'not_connected' ELSE status END
+        WHERE connector_id = $1 RETURNING *`, [ctx.params.id, b.config ?? null, b.credential_ref ?? null, b.enabled ?? null, b.schedule_seconds ?? null, b.pinned_version !== undefined, b.pinned_version ?? null]);
+    });
   });
 
   // Act scope is opt-in and needs a tenant admin (section 11).
   r.route('POST', '/v1/connectors/:id/act-scope', 'connectors:act_scope', async (ctx) => {
+    if (!isUuid(ctx.params.id)) throw badRequest('Connector id must be a valid UUID');
     const b = ctx.body(z.object({ enabled: z.boolean(), reason: z.string().min(5) }));
-    if (!hasRole(ctx.p, 'tenant_admin')) throw conflict('Only a tenant admin can change the act scope');
+    if (!hasRole(ctx.p, 'tenant_admin')) throw forbidden('Only a tenant admin can change the act scope');
     return ctx.tx(async (db) => {
       const c = await one(db, `UPDATE connector SET act_enabled = $2, act_approved_by = $3 WHERE connector_id = $1 RETURNING *`, [ctx.params.id, b.enabled, b.enabled ? ctx.p.id : null]);
+      if (!c) throw notFound('Connector');
       await ctx.audit(db, { action: b.enabled ? 'connector.act_enabled' : 'connector.act_disabled', subjectType: 'connector', subjectId: ctx.params.id, payload: { reason: b.reason } });
       return c;
     });
@@ -82,7 +107,8 @@ export function integrationRoutes(r: Router) {
     });
   });
   r.route('DELETE', '/v1/connectors/:id', 'connectors:write', async (ctx) => ctx.tx(async (db) => {
-    await db.query(`UPDATE connector SET enabled = false, status = 'disabled' WHERE connector_id = $1`, [ctx.params.id]);
+    const r = await db.query(`UPDATE connector SET enabled = false, status = 'disabled' WHERE connector_id = $1`, [ctx.params.id]);
+    if (!r.rowCount) throw notFound('Connector');
     await ctx.audit(db, { action: 'connector.disabled', subjectType: 'connector', subjectId: ctx.params.id });
   }));
 
@@ -90,7 +116,10 @@ export function integrationRoutes(r: Router) {
   r.route('PUT', '/v1/connectors/:id/mappings/:object', 'connectors:write', async (ctx) => {
     const b = ctx.body(z.object({ mappings: z.record(z.string(), z.union([z.string().min(1), z.object({ const: z.unknown() })])) }));
     for (const k of ['record_id', 'ts', 'event_type']) if (!(k in b.mappings)) throw badRequest(`Mapping must define ${k}`);
-    return ctx.tx((db) => one(db, `INSERT INTO field_mapping (tenant_id, connector_id, object, mappings) VALUES ($1,$2,$3,$4)
-      ON CONFLICT (connector_id, object) DO UPDATE SET mappings = EXCLUDED.mappings, updated_at = now() RETURNING *`, [ctx.tenantId, ctx.params.id, ctx.params.object, b.mappings]));
+    return ctx.tx(async (db) => {
+      await getConnector(db, ctx.params.id);
+      return one(db, `INSERT INTO field_mapping (tenant_id, connector_id, object, mappings) VALUES ($1,$2,$3,$4)
+        ON CONFLICT (connector_id, object) DO UPDATE SET mappings = EXCLUDED.mappings, updated_at = now() RETURNING *`, [ctx.tenantId, ctx.params.id, ctx.params.object, b.mappings]);
+    });
   });
 }

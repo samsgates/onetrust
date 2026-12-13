@@ -5,6 +5,10 @@
 # Put a TLS-terminating proxy or load balancer in front of web (WEB_PORT), gateway and ingest.
 name: agent-control-tower
 
+x-api-build: &api-build
+  context: .
+  dockerfile: services/api/Dockerfile
+
 x-api-env: &api-env
   NODE_ENV: production
   PORT: "8080"
@@ -29,6 +33,7 @@ x-api-env: &api-env
   OPENFGA_API_URL: ${OPENFGA_API_URL:-}
   OPENFGA_STORE_ID: ${OPENFGA_STORE_ID:-}
   OPENFGA_MODEL_ID: ${OPENFGA_MODEL_ID:-}
+  OPENFGA_API_TOKEN_FILE: /run/secrets/openfga_preshared_key
   LOCAL_AUTH_ENABLED: ${LOCAL_AUTH_ENABLED:-true}
   OIDC_ISSUER: ${OIDC_ISSUER:-}
   OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
@@ -48,6 +53,7 @@ x-api-secrets: &api-secrets
   - internal_service_token
   - signing_private_key.pem
   - clickhouse_password
+  - openfga_preshared_key
 
 services:
   postgres:
@@ -61,14 +67,14 @@ services:
       - pgdata:/var/lib/postgresql/data
       - ./deploy/postgres/10-app-role.sh:/docker-entrypoint-initdb.d/10-app-role.sh:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d platform"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d platform"]
       interval: 5s
       retries: 20
 
   clickhouse:
     image: clickhouse/clickhouse-server:25.8
     restart: unless-stopped
-    entrypoint: ["/bin/sh", "-c", "export CLICKHOUSE_PASSWORD=\"$$(cat /run/secrets/clickhouse_password)\"; exec /entrypoint.sh"]
+    entrypoint: ["/bin/sh", "-c", "IFS= read -r CLICKHOUSE_PASSWORD < /run/secrets/clickhouse_password; export CLICKHOUSE_PASSWORD; exec /entrypoint.sh"]
     environment:
       CLICKHOUSE_USER: platform
       CLICKHOUSE_DB: telemetry
@@ -82,7 +88,7 @@ services:
       retries: 30
 
   migrate:
-    build: { context: ., dockerfile: services/api/Dockerfile }
+    build: *api-build
     image: ${REGISTRY:-local}/platform-api:${TAG:-latest}
     command: ["sh", "-c", "node dist/src/db/migrate.js && node dist/src/db/seed.js"]
     environment:
@@ -94,12 +100,13 @@ services:
       SEED_DEMO: ${SEED_DEMO:-false}
       BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:-}
       BOOTSTRAP_ADMIN_PASSWORD_FILE: /run/secrets/bootstrap_admin_password
-    secrets: [database_url, auth_token_secret, data_encryption_key, internal_service_token, signing_private_key.pem, clickhouse_password, bootstrap_admin_password]
+    secrets: [database_url, auth_token_secret, data_encryption_key, internal_service_token, signing_private_key.pem, clickhouse_password, openfga_preshared_key, bootstrap_admin_password]
     volumes: [objects:/var/lib/platform/objects]
     depends_on: { postgres: { condition: service_healthy } }
     restart: "no"
 
   api:
+    build: *api-build
     image: ${REGISTRY:-local}/platform-api:${TAG:-latest}
     restart: unless-stopped
     environment: *api-env
@@ -110,6 +117,7 @@ services:
       clickhouse: { condition: service_healthy }
 
   worker:
+    build: *api-build
     image: ${REGISTRY:-local}/platform-api:${TAG:-latest}
     restart: unless-stopped
     command: ["node", "dist/src/worker.js"]
@@ -139,6 +147,7 @@ services:
       OPENFGA_API_URL: ${OPENFGA_API_URL:-}
       OPENFGA_STORE_ID: ${OPENFGA_STORE_ID:-}
       OPENFGA_MODEL_ID: ${OPENFGA_MODEL_ID:-}
+      OPENFGA_API_TOKEN_FILE: /run/secrets/openfga_preshared_key
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       MCP_SERVERS: ${MCP_SERVERS:-}
@@ -151,9 +160,11 @@ services:
       VAULT_TOKEN: ${VAULT_TOKEN:-}
       VAULT_PROVIDER_PATH: ${VAULT_PROVIDER_PATH:-agent-gateway/providers}
       LOG_LEVEL: ${LOG_LEVEL:-info}
-    secrets: [internal_service_token, signing_public_key.pem, clickhouse_password]
-    ports: ["${GATEWAY_PORT:-8443}:8443"]
-    depends_on: [api]
+    secrets: [internal_service_token, signing_public_key.pem, clickhouse_password, openfga_preshared_key]
+    ports: ["${BIND_ADDR:-127.0.0.1}:${GATEWAY_PORT:-8443}:8443"]
+    depends_on:
+      api: { condition: service_healthy }
+      clickhouse: { condition: service_healthy }
 
   ingest:
     build: { context: ., dockerfile: services/ingest/Dockerfile }
@@ -171,10 +182,10 @@ services:
       CLICKHOUSE_MIGRATE_ON_START: "true"
       LOG_LEVEL: ${LOG_LEVEL:-info}
     secrets: [internal_service_token, clickhouse_password]
-    ports: ["${INGEST_GRPC_PORT:-4317}:4317", "${INGEST_HTTP_PORT:-4318}:4318"]
+    ports: ["${BIND_ADDR:-127.0.0.1}:${INGEST_GRPC_PORT:-4317}:4317", "${BIND_ADDR:-127.0.0.1}:${INGEST_HTTP_PORT:-4318}:4318"]
     depends_on:
       clickhouse: { condition: service_healthy }
-      api: { condition: service_started }
+      api: { condition: service_healthy }
 
   intelligence:
     build: { context: ., dockerfile: services/intelligence/Dockerfile }
@@ -192,21 +203,30 @@ services:
     environment:
       API_UPSTREAM: http://api:8080
       CSP_CONNECT_EXTRA: ${CSP_CONNECT_EXTRA:-}
-    ports: ["${WEB_PORT:-8080}:8080"]
-    depends_on: [api]
+    ports: ["${BIND_ADDR:-127.0.0.1}:${WEB_PORT:-8080}:8080"]
+    depends_on:
+      api: { condition: service_healthy }
+
+  openfga-migrate:
+    profiles: ["fga"]
+    image: openfga/openfga:v1.10.2
+    entrypoint: ["/bin/sh", "-c", "IFS= read -r PW < /run/secrets/db_app_password; exec /openfga migrate --datastore-engine postgres --datastore-uri \"postgres://platform:$${PW}@postgres:5432/openfga?sslmode=disable\""]
+    secrets: [db_app_password]
+    depends_on: { postgres: { condition: service_healthy } }
+    restart: "no"
 
   openfga:
     profiles: ["fga"]
     image: openfga/openfga:v1.10.2
-    command: run
+    entrypoint: ["/bin/sh", "-c", "IFS= read -r PW < /run/secrets/db_app_password; IFS= read -r KEY < /run/secrets/openfga_preshared_key; export OPENFGA_DATASTORE_URI=\"postgres://platform:$${PW}@postgres:5432/openfga?sslmode=disable\" OPENFGA_AUTHN_PRESHARED_KEYS=\"$${KEY}\"; exec /openfga run"]
     restart: unless-stopped
     environment:
       OPENFGA_DATASTORE_ENGINE: postgres
-      OPENFGA_DATASTORE_URI: ${OPENFGA_DATASTORE_URI:-}
       OPENFGA_AUTHN_METHOD: preshared
-      OPENFGA_AUTHN_PRESHARED_KEYS: ${OPENFGA_PRESHARED_KEY:-}
       OPENFGA_PLAYGROUND_ENABLED: "false"
-    depends_on: { postgres: { condition: service_healthy } }
+    secrets: [db_app_password, openfga_preshared_key]
+    depends_on:
+      openfga-migrate: { condition: service_completed_successfully }
 
 volumes:
   pgdata: {}
@@ -221,6 +241,7 @@ secrets:
   data_encryption_key: { file: ./secrets/data_encryption_key }
   internal_service_token: { file: ./secrets/internal_service_token }
   clickhouse_password: { file: ./secrets/clickhouse_password }
+  openfga_preshared_key: { file: ./secrets/openfga_preshared_key }
   signing_private_key.pem: { file: ./secrets/signing_private_key.pem }
   signing_public_key.pem: { file: ./secrets/signing_public_key.pem }
   bootstrap_admin_password: { file: ./secrets/bootstrap_admin_password }

@@ -15,5 +15,6 @@ decisions contains {"result": "deny", "rule": "secret_in_prompt", "reason": "A c
 }
 
 decisions contains {"result": "deny", "rule": "prompt_injection", "reason": "Likely prompt injection in tool output or user input"} if {
-	input.detectors.injection.score >= 0.9
+	is_number(input.detectors.injection.score)
+	input.detectors.injection.score >= 0.75
 }

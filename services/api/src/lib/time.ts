@@ -13,14 +13,22 @@ export function monthRange(period: string): { from: string; to: string } {
   const to = new Date(Date.UTC(y, m, 0));
   return { from: isoDate(from), to: isoDate(to) };
 }
-export function* eachDay(from: string, to: string): Generator<string> {
-  for (let d = parseDate(from); d <= parseDate(to); d = addDays(d, 1)) yield isoDate(d);
+export function* eachDay(from: string, to: string, maxDays = 3660): Generator<string> {
+  const start = parseDate(from);
+  const end = parseDate(to);
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) throw new Error('Invalid date range');
+  let count = 0;
+  for (let d = start; d <= end; d = addDays(d, 1)) {
+    if (++count > maxDays) throw new Error(`Date range exceeds ${maxDays} days`);
+    yield isoDate(d);
+  }
 }
 /** Add business days (Mon-Fri) to a timestamp. */
 export function addBusinessDays(start: Date, days: number): Date {
   const d = new Date(start);
+  const target = Math.max(0, Math.trunc(days));
   let added = 0;
-  while (added < days) {
+  while (added < target) {
     d.setUTCDate(d.getUTCDate() + 1);
     const wd = d.getUTCDay();
     if (wd !== 0 && wd !== 6) added++;

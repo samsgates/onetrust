@@ -94,7 +94,10 @@ func (s *Queue[T]) Run(ctx context.Context) {
 		if len(buf) == 0 {
 			return
 		}
-		if err := s.insert(context.Background(), buf); err != nil {
+		fctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		err := s.insert(fctx, buf)
+		cancel()
+		if err != nil {
 			s.Failed.Add(int64(len(buf)))
 			s.log.Error("telemetry insert failed", "table", s.table, "rows", len(buf), "error", err)
 		} else {
@@ -116,6 +119,9 @@ func (s *Queue[T]) Run(ctx context.Context) {
 				select {
 				case r := <-s.q:
 					buf = append(buf, r)
+					if len(buf) >= 5000 {
+						flush()
+					}
 				default:
 					flush()
 					return

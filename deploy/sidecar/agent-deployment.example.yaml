@@ -8,7 +8,8 @@
 #   Node, curl/OpenSSL and Go trust it. For the JVM or .NET, import it into the trust store
 #   at start-up, or use the base URL mode (OPENAI_BASE_URL=http://127.0.0.1:15000/v1) instead.
 #
-# Create the key secret with:  onetrust-cli agents connect <agent> --k8s-secret agent-key | kubectl apply -f -
+# Create the key secret with:
+#   onetrust-cli agents connect <agent> --mode sidecar --format k8s --secret-name my-agent-gateway-key -n agents | kubectl apply -f -
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -23,14 +24,22 @@ spec:
     spec:
       initContainers:
         - name: redirect-443
-          image: registry.example.com/platform/platform-sidecar-init:1.0.0   # any image with iptables
-          command: ["sh", "-c", "iptables -t nat -A OUTPUT -p tcp --dport 443 -m owner ! --uid-owner 1337 -j REDIRECT --to-ports 15002"]
+          image: registry.example.com/platform/platform-sidecar-init:1.0.0   # any image with iptables & ip6tables
+          command:
+            - sh
+            - -c
+            - |
+              iptables -t nat -A OUTPUT -p tcp --dport 443 ! -d 127.0.0.0/8 -m owner ! --uid-owner 1337 -j REDIRECT --to-ports 15002
+              if command -v ip6tables >/dev/null 2>&1; then
+                ip6tables -t nat -A OUTPUT -p tcp --dport 443 ! -d ::1/128 -m owner ! --uid-owner 1337 -j REDIRECT --to-ports 15002 || true
+              fi
           securityContext: { capabilities: { add: ["NET_ADMIN"], drop: ["ALL"] }, runAsUser: 0, runAsNonRoot: false }
         - name: gateway-sidecar
           image: registry.example.com/platform/platform-sidecar:1.0.0
           restartPolicy: Always        # native sidecar (Kubernetes 1.29+): starts before the agent
           env:
-            - { name: CT_GATEWAY_URL, value: "https://gateway.agents.example.com" }
+            # Point directly to the in-cluster gateway Service so egressLock allows pod-to-pod traffic on :8443.
+            - { name: CT_GATEWAY_URL, value: "http://platform-gateway.platform.svc.cluster.local:8443" }
             - { name: CT_AGENT_KEY_FILE, value: /keys/agent-key }
             - { name: SIDECAR_TRANSPARENT_ADDR, value: "127.0.0.1:15002" }
             - { name: SIDECAR_CA_OUT, value: /sidecar/ca.pem }
@@ -38,23 +47,26 @@ spec:
           volumeMounts:
             - { name: agent-key, mountPath: /keys, readOnly: true }
             - { name: sidecar, mountPath: /sidecar }
-          readinessProbe: { httpGet: { path: /__sidecar/healthz, port: 15000, host: 127.0.0.1 } }
+          readinessProbe:
+            exec: { command: ["/sidecar", "healthcheck"] }
+            periodSeconds: 5
           securityContext: { runAsUser: 1337, runAsNonRoot: true, readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"] } }
       containers:
         - name: agent
           image: registry.example.com/my-agent:latest
+          securityContext: { runAsUser: 1000, runAsNonRoot: true, allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"] } }
           env:
             - { name: HTTPS_PROXY, value: "http://127.0.0.1:15001" }
             - { name: NO_PROXY, value: "localhost,127.0.0.1,.svc,.cluster.local" }
-            - { name: SSL_CERT_FILE, value: /sidecar/ca-bundle.pem }
-            - { name: REQUESTS_CA_BUNDLE, value: /sidecar/ca-bundle.pem }
+            - { name: SSL_CERT_FILE, value: /tmp/ca-bundle.pem }
+            - { name: REQUESTS_CA_BUNDLE, value: /tmp/ca-bundle.pem }
             - { name: NODE_EXTRA_CA_CERTS, value: /sidecar/ca.pem }
             # Provider SDKs refuse to start without a key; any placeholder works, the sidecar strips it.
             - { name: OPENAI_API_KEY, value: "sk-placeholder-sidecar" }
             - { name: ANTHROPIC_API_KEY, value: "sk-placeholder-sidecar" }
-          command: ["sh", "-c", "cat /etc/ssl/certs/ca-certificates.crt /sidecar/ca.pem > /sidecar/ca-bundle.pem && exec /app/start"]
+          command: ["sh", "-c", "cat /etc/ssl/certs/ca-certificates.crt /sidecar/ca.pem > /tmp/ca-bundle.pem && exec /app/start"]
           volumeMounts:
-            - { name: sidecar, mountPath: /sidecar }
+            - { name: sidecar, mountPath: /sidecar, readOnly: true }
       volumes:
         - name: agent-key
           secret: { secretName: my-agent-gateway-key }

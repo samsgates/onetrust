@@ -1,7 +1,7 @@
 import type { Db } from '../db/pool.js';
 import { one, many, getPool } from '../db/pool.js';
 import { buildBundle } from '../domain/governance/bundles.js';
-import { refreshGateways } from '../services/policy-engine.js';
+import { assertSafeOutboundUrl } from '../lib/outbound.js';
 import { computeContractRange, yesterday } from '../domain/ledger/service.js';
 import { reallocate } from '../domain/cost/service.js';
 import { runConnector } from '../domain/integrations/service.js';
@@ -26,7 +26,8 @@ export type Handler = (db: Db, tenantId: string, payload: any) => Promise<unknow
 
 /** Job handlers. Each runs inside a tenant-scoped transaction (row-level security applies). */
 export const HANDLERS: Record<string, Handler> = {
-  'policy.bundle_build': async (db, t) => { const r = await buildBundle(db, t); if (r.changed) await refreshGateways(); return r; },
+  // runJob() refreshes gateways after this transaction commits so gateways never observe stale revisions.
+  'policy.bundle_build': async (db, t) => { const r = await buildBundle(db, t); return { ...r, refresh_gateways: r.changed }; },
 
   'ledger.compute': async (db, t, p) => computeContractRange(db, t, p.contract_id, p.from ?? isoDate(addDays(new Date(), -(p.days ?? 2))), p.to ?? yesterday()),
   'ledger.compute_all': async (db, t, p) => {
@@ -89,15 +90,28 @@ export const HANDLERS: Record<string, Handler> = {
   // SLA timers for approvals (FR-GOV-06) and intake (FR-INTK-05): reminders, escalation, timeouts.
   'approvals.sla': async (db, t) => {
     const expired = await many(db, `SELECT * FROM approval_request WHERE status = 'pending' AND due_at IS NOT NULL AND due_at < now()`);
+    let escalatedReqs = 0;
     for (const r of expired) {
       if (r.on_timeout === 'deny' || r.subject_type === 'gateway_hold') await finalize(db, t, r.request_id, 'expired', { type: 'system', id: 'sla' });
       else if (r.on_timeout === 'approve') await finalize(db, t, r.request_id, 'approved', { type: 'system', id: 'sla' });
+      else if (r.on_timeout === 'escalate') {
+        const already = await one(db, `SELECT 1 FROM notification WHERE subject_type = 'approval_request' AND subject_id = $1 AND title LIKE 'Escalated:%' AND created_at > now() - interval '1 day'`, [r.request_id]);
+        if (!already) {
+          await notify(db, t, { kind: 'approval', title: `Escalated: ${r.title}`, body: 'The approval request passed its due date.', role: 'governance_lead', link: `/approvals/${r.request_id}`, subjectType: 'approval_request', subjectId: r.request_id, severity: 'high' });
+          escalatedReqs++;
+        }
+      }
     }
-    const late = await many(db, `SELECT s.*, r.title FROM approval_step s JOIN approval_request r ON r.request_id = s.request_id WHERE s.decision = 'pending' AND r.status = 'pending' AND s.due_at < now()`);
+    // Only remind/escalate steps that are actually active (for sequential approvals, the lowest pending step_order).
+    const late = await many(db, `SELECT s.*, r.title, r.mode FROM approval_step s
+      JOIN approval_request r ON r.request_id = s.request_id
+      WHERE s.decision = 'pending' AND r.status = 'pending' AND s.due_at < now()
+        AND (r.mode <> 'sequential' OR s.step_order = (SELECT min(s2.step_order) FROM approval_step s2 WHERE s2.request_id = s.request_id AND s2.decision = 'pending'))`);
     let reminded = 0, escalated = 0;
     for (const s of late) {
       if (!s.reminded_at) {
-        await notify(db, t, { kind: 'approval', title: `Reminder: ${s.title}`, userId: s.delegated_to ?? s.approver_user_id, role: s.approver_user_id ? null : s.approver_role, link: `/approvals/${s.request_id}`, severity: 'medium' });
+        const targetUser = s.delegated_to ?? s.approver_user_id;
+        await notify(db, t, { kind: 'approval', title: `Reminder: ${s.title}`, userId: targetUser, role: targetUser ? null : s.approver_role, link: `/approvals/${s.request_id}`, severity: 'medium' });
         await db.query(`UPDATE approval_step SET reminded_at = now() WHERE step_id = $1`, [s.step_id]); reminded++;
       } else if (!s.escalated_at && new Date(s.reminded_at).getTime() < Date.now() - 24 * 3600_000) {
         await notify(db, t, { kind: 'approval', title: `Escalated: ${s.title}`, body: 'The approver has not answered within the SLA.', role: 'governance_lead', link: `/approvals/${s.request_id}`, severity: 'high' });
@@ -106,38 +120,53 @@ export const HANDLERS: Record<string, Handler> = {
     }
     const intake = await many(db, `SELECT item_id, title, ref_no FROM intake_item WHERE status = 'open' AND sla_due_at < now()
       AND NOT EXISTS (SELECT 1 FROM notification n WHERE n.subject_id = intake_item.item_id::text AND n.kind = 'approval' AND n.title LIKE 'Intake SLA%' AND n.created_at > now() - interval '1 day')`);
-    for (const i of intake) await notify(db, t, { kind: 'approval', title: `Intake SLA breached: INT-${i.ref_no} ${i.title}`, role: 'governance_lead', link: `/intake/${i.item_id}`, subjectType: 'intake_item', subjectId: i.item_id, severity: 'high' });
-    return { expired: expired.length, reminded, escalated, intake_breaches: intake.length };
+    for (const i of intake) await notify(db, t, { kind: 'approval', title: `Intake SLA breached: INT-${i.ref_no} ${i.title}`, role: 'governance_lead', link: `/intake?item=${i.item_id}`, subjectType: 'intake_item', subjectId: i.item_id, severity: 'high' });
+    return { expired: expired.length, escalated_requests: escalatedReqs, reminded, escalated, intake_breaches: intake.length };
   },
 
   // Channel fan-out: Teams and Slack incoming webhooks; email through an HTTP relay.
-  'notification.fanout': async (db, _t, p) => {
+  'notification.fanout': async (db, t, p) => {
     const n = await one(db, `SELECT * FROM notification WHERE notification_id = $1`, [p.notification_id]);
     if (!n) return null;
     const channels = await many(db, `SELECT * FROM notification_channel WHERE active AND $1 = ANY(event_kinds)`, [n.kind]);
     const base = config().PUBLIC_BASE_URL ?? '';
     const link = n.link ? `${base}${n.link}` : base;
     const results: any[] = [];
+    let transientErrors = 0;
     for (const c of channels) {
       try {
         if (c.kind === 'teams') {
-          const url = await resolveCredential(c.target_ref);
+          const url = await resolveCredential(c.target_ref, t);
+          await assertSafeOutboundUrl(url, { resolveDns: true });
           const card = { type: 'message', attachments: [{ contentType: 'application/vnd.microsoft.card.adaptive', content: { $schema: 'http://adaptivecards.io/schemas/adaptive-card.json', type: 'AdaptiveCard', version: '1.4',
             body: [{ type: 'TextBlock', text: n.title, weight: 'Bolder', wrap: true }, ...(n.body ? [{ type: 'TextBlock', text: n.body, wrap: true }] : [])],
             actions: link ? [{ type: 'Action.OpenUrl', title: n.kind === 'approval' ? 'Review and decide' : 'Open', url: link }] : [] } }] };
-          const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(card), signal: AbortSignal.timeout(15_000) });
+          const res = await fetch(url, { method: 'POST', redirect: 'manual', headers: { 'content-type': 'application/json' }, body: JSON.stringify(card), signal: AbortSignal.timeout(15_000) });
+          await res.body?.cancel().catch(() => undefined);
+          if (res.status >= 500 || res.status === 429) transientErrors++;
           results.push({ channel: c.name, status: res.status });
         } else if (c.kind === 'slack') {
-          const url = await resolveCredential(c.target_ref);
-          const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(15_000),
+          const url = await resolveCredential(c.target_ref, t);
+          await assertSafeOutboundUrl(url, { resolveDns: true });
+          const res = await fetch(url, { method: 'POST', redirect: 'manual', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(15_000),
             body: JSON.stringify({ text: n.title, blocks: [{ type: 'section', text: { type: 'mrkdwn', text: `*${n.title}*${n.body ? `\n${n.body}` : ''}` } }, ...(link ? [{ type: 'actions', elements: [{ type: 'button', text: { type: 'plain_text', text: 'Open' }, url: link }] }] : [])] }) });
+          await res.body?.cancel().catch(() => undefined);
+          if (res.status >= 500 || res.status === 429) transientErrors++;
           results.push({ channel: c.name, status: res.status });
         } else if (c.kind === 'email' && config().EMAIL_RELAY_URL) {
-          const res = await fetch(config().EMAIL_RELAY_URL!, { method: 'POST', headers: { 'content-type': 'application/json', ...(config().EMAIL_RELAY_TOKEN ? { authorization: `Bearer ${config().EMAIL_RELAY_TOKEN}` } : {}) }, signal: AbortSignal.timeout(15_000),
+          const res = await fetch(config().EMAIL_RELAY_URL!, { method: 'POST', redirect: 'manual', headers: { 'content-type': 'application/json', ...(config().EMAIL_RELAY_TOKEN ? { authorization: `Bearer ${config().EMAIL_RELAY_TOKEN}` } : {}) }, signal: AbortSignal.timeout(15_000),
             body: JSON.stringify({ to: c.target_ref, subject: n.title, text: `${n.body ?? ''}\n\n${link}` }) });
+          await res.body?.cancel().catch(() => undefined);
+          if (res.status >= 500 || res.status === 429) transientErrors++;
           results.push({ channel: c.name, status: res.status });
         }
-      } catch (e: any) { results.push({ channel: c.name, error: e.message }); }
+      } catch (e: any) {
+        if (e?.status !== 400) transientErrors++;
+        results.push({ channel: c.name, error: String(e?.message ?? e).slice(0, 300) });
+      }
+    }
+    if (transientErrors > 0 && results.every((r) => r.error || (r.status && r.status >= 500))) {
+      throw new Error(`Notification fanout failed across channels: ${JSON.stringify(results).slice(0, 500)}`);
     }
     return results;
   },
@@ -156,13 +185,16 @@ export const HANDLERS: Record<string, Handler> = {
     return { seq: head.seq, location: loc };
   },
 
-  'maintenance.retention': async (db) => {
+  'maintenance.retention': async (db, t) => {
     const r1 = await db.query(`DELETE FROM idempotency_key WHERE created_at < now() - interval '24 hours'`);
     const r2 = await db.query(`DELETE FROM notification WHERE created_at < now() - interval '180 days'`);
     const r3 = await db.query(`DELETE FROM webhook_delivery WHERE created_at < now() - interval '30 days' AND status IN ('delivered','abandoned')`);
-    const r4 = await db.query(`DELETE FROM outbox_event WHERE dispatched_at < now() - interval '7 days'`);
+    const r4 = await db.query(`DELETE FROM outbox_event e WHERE e.dispatched_at < now() - interval '7 days'
+      AND NOT EXISTS (SELECT 1 FROM webhook_delivery d WHERE d.event_id = e.event_id AND d.status IN ('pending','failed'))`);
     const r5 = await db.query(`UPDATE elevation SET status = 'expired' WHERE status = 'active' AND expires_at < now()`);
-    return { idempotency: r1.rowCount, notifications: r2.rowCount, deliveries: r3.rowCount, outbox: r4.rowCount, elevations: r5.rowCount };
+    const r6 = await db.query(`DELETE FROM refresh_token WHERE expires_at < now() - interval '7 days' OR (revoked_at IS NOT NULL AND revoked_at < now() - interval '7 days')`);
+    const r7 = await db.query(`DELETE FROM job WHERE tenant_id = $1 AND status IN ('succeeded','dead') AND finished_at < now() - interval '14 days'`, [t]);
+    return { idempotency: r1.rowCount, notifications: r2.rowCount, deliveries: r3.rowCount, outbox: r4.rowCount, elevations: r5.rowCount, refresh_tokens: r6.rowCount, jobs: r7.rowCount };
   },
 
   // Connector schedules: run cost and evidence functions when due.
@@ -175,9 +207,9 @@ export const HANDLERS: Record<string, Handler> = {
       if (!a || a.maturity === 'planned') continue;
       for (const fn of ['cost', 'evidence'] as const) {
         if (!a.functions.includes(fn)) continue;
-        await db.query(`INSERT INTO job (tenant_id, kind, payload, dedupe_key) VALUES ($1,'connector.run',$2,$3) ON CONFLICT (dedupe_key) WHERE dedupe_key IS NOT NULL AND status IN ('queued','running') DO NOTHING`,
+        const ins = await db.query(`INSERT INTO job (tenant_id, kind, payload, dedupe_key) VALUES ($1,'connector.run',$2,$3) ON CONFLICT (dedupe_key) WHERE dedupe_key IS NOT NULL AND status = 'queued' DO NOTHING`,
           [t, { connector_id: c.connector_id, function: fn }, `conn:${c.connector_id}:${fn}`]);
-        queued++;
+        queued += ins.rowCount ?? 0;
       }
     }
     return { queued };

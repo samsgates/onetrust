@@ -1,5 +1,13 @@
 import { parse } from 'yaml';
 
+function isPlainObject(v: unknown): v is Record<string, any> {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+function nonEmptyString(v: unknown): v is string {
+  return typeof v === 'string' && v.trim().length > 0;
+}
+
 /**
  * Agent manifest, kept next to the agent's code:
  *
@@ -15,14 +23,16 @@ import { parse } from 'yaml';
  */
 export function parseManifest(text: string, apiVersion: string): Record<string, unknown> {
   const doc = parse(text);
-  if (!doc || typeof doc !== 'object') throw new Error('Manifest is empty');
+  if (!isPlainObject(doc)) throw new Error('Manifest is empty');
   if (doc.apiVersion !== apiVersion) throw new Error(`apiVersion must be ${apiVersion}`);
   if (doc.kind !== 'Agent') throw new Error('kind must be Agent');
-  const name = doc.metadata?.name;
-  if (!name) throw new Error('metadata.name is required');
-  const spec = doc.spec ?? {};
-  if (!spec.category || !spec.platform) throw new Error('spec.category and spec.platform are required');
-  return { name, ...(doc.metadata.slug ? { slug: doc.metadata.slug } : {}), ...spec, intake_channel: 'developer_registration' };
+  if (!isPlainObject(doc.metadata) || !nonEmptyString(doc.metadata.name)) throw new Error('metadata.name is required');
+  const name = doc.metadata.name.trim();
+  const slug = nonEmptyString(doc.metadata.slug) ? doc.metadata.slug.trim() : undefined;
+  const spec = doc.spec === undefined ? {} : doc.spec;
+  if (!isPlainObject(spec)) throw new Error('spec must be a YAML mapping');
+  if (!nonEmptyString(spec.category) || !nonEmptyString(spec.platform)) throw new Error('spec.category and spec.platform are required');
+  return { ...spec, name, ...(slug ? { slug } : {}), intake_channel: 'developer_registration' };
 }
 
 /**
@@ -38,13 +48,18 @@ export function parseManifest(text: string, apiVersion: string): Record<string, 
  */
 export function parseMcpManifest(text: string, apiVersion: string): Record<string, any> {
   const doc = parse(text);
-  if (!doc || typeof doc !== 'object') throw new Error('Manifest is empty');
+  if (!isPlainObject(doc)) throw new Error('Manifest is empty');
   if (doc.apiVersion !== apiVersion) throw new Error(`apiVersion must be ${apiVersion}`);
   if (doc.kind !== 'McpServer') throw new Error('kind must be McpServer');
-  const name = doc.metadata?.name;
-  if (!name) throw new Error('metadata.name is required');
-  const spec = doc.spec ?? {};
-  const tools = Array.isArray(spec.tools) ? spec.tools.map((t: unknown) => (typeof t === 'string' ? { name: t } : t)) : [];
-  for (const t of tools) if (!t || typeof t !== 'object' || !(t as any).name) throw new Error('every spec.tools entry needs a name');
-  return { name, ...(doc.metadata.slug ? { slug: doc.metadata.slug } : {}), ...spec, tools };
+  if (!isPlainObject(doc.metadata) || !nonEmptyString(doc.metadata.name)) throw new Error('metadata.name is required');
+  const name = doc.metadata.name.trim();
+  const slug = nonEmptyString(doc.metadata.slug) ? doc.metadata.slug.trim() : undefined;
+  const spec = doc.spec === undefined ? {} : doc.spec;
+  if (!isPlainObject(spec)) throw new Error('spec must be a YAML mapping');
+  if (spec.tools !== undefined && !Array.isArray(spec.tools)) throw new Error('spec.tools must be a list');
+  const tools = (spec.tools ?? []).map((t: unknown) => (typeof t === 'string' ? { name: t } : t));
+  for (const t of tools) {
+    if (!isPlainObject(t) || !nonEmptyString(t.name)) throw new Error('every spec.tools entry needs a non-empty string name');
+  }
+  return { ...spec, name, ...(slug ? { slug } : {}), tools };
 }

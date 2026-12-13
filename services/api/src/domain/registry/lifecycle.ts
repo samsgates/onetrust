@@ -16,6 +16,7 @@ export interface TransitionFacts {
   hasApprovedContract: boolean;
   policiesBound: boolean;
   actorIsApproverOrSecurity: boolean;
+  actorIsGovernanceApprover?: boolean;
   rootCauseRecorded: boolean;
   identityRevoked: boolean;
   ledgerClosed: boolean;
@@ -33,6 +34,7 @@ export const RULES: Rule[] = [
   {
     from: ['Registered'], event: 'approval_granted', to: 'Approved',
     guard: (f) => [
+      ...((f.actorIsGovernanceApprover ?? f.actorIsApproverOrSecurity) ? [] : ['governance or security role']),
       ...(f.riskTier <= 2 && !f.hasApprovedContract ? ['approved intent contract (required for tier 1 and 2)'] : []),
       ...(f.policiesBound ? [] : ['policy bundle'])
     ]

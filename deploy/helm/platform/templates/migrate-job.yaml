@@ -23,6 +23,9 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["sh", "-c", "node dist/src/db/migrate.js && node dist/src/db/seed.js"]
           securityContext: {{ toJson .Values.containerSecurityContext }}
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits: { cpu: 500m, memory: 512Mi }
           env:
             {{- include "platform.apiEnv" . | nindent 12 }}
             - { name: SEED_TENANT_SLUG, value: {{ .Values.seed.tenantSlug | quote }} }

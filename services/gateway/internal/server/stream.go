@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"strings"
+	"unicode/utf8"
 
 	"platform/gateway/internal/detect"
 )
@@ -21,7 +23,10 @@ import (
 // event; on redact the window's text is rewritten before it leaves the gateway. Mode
 // "buffer" checks the whole response once before releasing anything; "off" relays as before.
 
-const streamHoldback = 64
+const (
+	streamHoldback   = 64
+	maxSSEEventBytes = 16 << 20
+)
 
 // chunk is one unit of a stream that can carry generated text.
 type chunk interface {
@@ -31,26 +36,37 @@ type chunk interface {
 }
 
 type streamGuard struct {
-	window  int // 0: check only at the end (buffer mode); negative: no checks (off)
-	decide  func(text string) Outcome
-	write   func([]byte) error
-	onBlock func(o Outcome) []byte
-	pending []chunk
-	blocked bool
-	last    Outcome
-	checked bool
+	window       int // 0: check only at the end (buffer mode); negative: no checks (off)
+	decide       func(text string) Outcome
+	write        func([]byte) error
+	onBlock      func(o Outcome) []byte
+	pending      []chunk
+	pendingChars int
+	pendingTextN int
+	blocked      bool
+	last         Outcome
+	checked      bool
 }
 
 func (g *streamGuard) pendingText() (string, bool) {
+	if g.pendingTextN == 0 {
+		return "", false
+	}
 	var b strings.Builder
-	any := false
+	b.Grow(g.pendingChars)
 	for _, c := range g.pending {
 		if t, ok := c.Text(); ok {
 			b.WriteString(t)
-			any = true
 		}
 	}
-	return b.String(), any
+	return b.String(), true
+}
+
+func (g *streamGuard) holdback() int {
+	if g.window <= 0 {
+		return 0
+	}
+	return min(streamHoldback, max(g.window/2, 1))
 }
 
 // Push adds a chunk. It returns false once the stream has been blocked or the client left.
@@ -62,18 +78,20 @@ func (g *streamGuard) Push(c chunk) bool {
 		g.pending = append(g.pending, c)
 		return g.emit(len(g.pending))
 	}
-	if _, isText := c.Text(); !isText {
-		if _, anyText := g.pendingText(); !anyText {
+	t, isText := c.Text()
+	if !isText {
+		if g.pendingTextN == 0 {
 			// Nothing generated is waiting: metadata chunks go straight out.
 			g.pending = append(g.pending, c)
 			return g.emit(len(g.pending))
 		}
+	} else {
+		g.pendingChars += len(t)
+		g.pendingTextN++
 	}
 	g.pending = append(g.pending, c)
-	if g.window > 0 {
-		if t, _ := g.pendingText(); len(t) >= g.window {
-			return g.check(false)
-		}
+	if g.window > 0 && g.pendingChars >= g.window {
+		return g.check(false)
 	}
 	return true
 }
@@ -92,9 +110,31 @@ func (g *streamGuard) emit(n int) bool {
 			g.blocked = true
 			return false
 		}
+		if t, ok := c.Text(); ok {
+			g.pendingChars -= len(t)
+			g.pendingTextN--
+		}
 	}
 	g.pending = append(g.pending[:0], g.pending[n:]...)
+	if len(g.pending) == 0 {
+		g.pendingChars = 0
+		g.pendingTextN = 0
+	}
 	return true
+}
+
+// utf8Cut returns the largest valid UTF-8 boundary <= maxIdx in s.
+func utf8Cut(s string, maxIdx int) int {
+	if maxIdx <= 0 {
+		return 0
+	}
+	if maxIdx >= len(s) {
+		return len(s)
+	}
+	for maxIdx > 0 && !utf8.RuneStart(s[maxIdx]) {
+		maxIdx--
+	}
+	return maxIdx
 }
 
 func (g *streamGuard) check(final bool) bool {
@@ -109,28 +149,64 @@ func (g *streamGuard) check(final bool) bool {
 		g.blocked = true
 		_ = g.write(g.onBlock(o))
 		g.pending = nil
+		g.pendingChars = 0
+		g.pendingTextN = 0
 		return false
 	case len(o.RedactEntities) > 0:
-		// Collapse the window's text into its first text chunk, redacted; empty the others.
-		first := true
-		for _, c := range g.pending {
+		redacted := detect.Redact(text, o.RedactEntities)
+		hb := g.holdback()
+		firstIdx, lastIdx := -1, -1
+		for i, c := range g.pending {
+			if _, ok := c.Text(); ok {
+				if firstIdx == -1 {
+					firstIdx = i
+				}
+				lastIdx = i
+			}
+		}
+		if final || hb <= 0 || firstIdx == lastIdx {
+			// Collapse all pending text into the first text chunk and emit everything (or keep
+			// single-chunk tail held if not final and still under holdback).
+			for i, c := range g.pending {
+				if _, ok := c.Text(); !ok {
+					continue
+				}
+				if i == firstIdx {
+					c.SetText(redacted)
+				} else {
+					c.SetText("")
+				}
+			}
+			g.pendingChars = len(redacted)
+			if !final && hb > 0 && len(redacted) <= hb {
+				return true
+			}
+			return g.emit(len(g.pending))
+		}
+		// Keep a rune-safe holdback tail in the last text chunk so patterns spanning window
+		// boundaries are still checked on the next window.
+		cut := utf8Cut(redacted, len(redacted)-hb)
+		for i, c := range g.pending {
 			if _, ok := c.Text(); !ok {
 				continue
 			}
-			if first {
-				c.SetText(detect.Redact(text, o.RedactEntities))
-				first = false
-			} else {
+			switch i {
+			case firstIdx:
+				c.SetText(redacted[:cut])
+			case lastIdx:
+				c.SetText(redacted[cut:])
+			default:
 				c.SetText("")
 			}
 		}
-		return g.emit(len(g.pending))
+		g.pendingChars = len(redacted)
+		return g.emit(lastIdx)
 	}
 	if final {
 		return g.emit(len(g.pending))
 	}
-	// Release everything except the chunks that hold the last streamHoldback characters.
-	limit := len(text) - streamHoldback
+	// Release everything except the chunks that hold the last holdback characters.
+	limit := len(text) - g.holdback()
 	n, cum := 0, 0
 	for i, c := range g.pending {
 		t, _ := c.Text()
@@ -159,12 +235,32 @@ type sseEvent struct {
 	dirty bool
 }
 
+// readBoundedLine reads up to limit bytes until '\n' so an upstream cannot OOM the gateway
+// with an unbounded line.
+func readBoundedLine(br *bufio.Reader, limit int) ([]byte, error) {
+	var line []byte
+	for {
+		frag, err := br.ReadSlice('\n')
+		if len(line)+len(frag) > limit {
+			return nil, errors.New("sse event exceeds maximum size")
+		}
+		line = append(line, frag...)
+		if err != bufio.ErrBufferFull {
+			return line, err
+		}
+	}
+}
+
 // readSSE returns the next event including its terminating blank line, or io.EOF.
 func readSSE(br *bufio.Reader) (*sseEvent, error) {
 	ev := &sseEvent{}
 	var dataLines [][]byte
 	for {
-		line, err := br.ReadBytes('\n')
+		remaining := maxSSEEventBytes - len(ev.raw)
+		if remaining <= 0 {
+			return nil, errors.New("sse event exceeds maximum size")
+		}
+		line, err := readBoundedLine(br, remaining)
 		if len(line) > 0 {
 			ev.raw = append(ev.raw, line...)
 			trimmed := bytes.TrimRight(line, "\r\n")
@@ -180,7 +276,7 @@ func readSSE(br *bufio.Reader) (*sseEvent, error) {
 			}
 		}
 		if err != nil {
-			if len(ev.raw) > 0 {
+			if len(ev.raw) > 0 && errors.Is(err, io.EOF) {
 				ev.data = bytes.Join(dataLines, []byte("\n"))
 				return ev, nil
 			}
@@ -238,13 +334,25 @@ func streamText(m map[string]any) (string, func(string), bool) {
 				if s, ok := d["content"].(string); ok {
 					return s, func(v string) { d["content"] = v }, true
 				}
+				if s, ok := d["reasoning_content"].(string); ok {
+					return s, func(v string) { d["reasoning_content"] = v }, true
+				}
+				if tcs, ok := d["tool_calls"].([]any); ok && len(tcs) > 0 {
+					if tc0, ok := tcs[0].(map[string]any); ok {
+						if fn, ok := tc0["function"].(map[string]any); ok {
+							if s, ok := fn["arguments"].(string); ok {
+								return s, func(v string) { fn["arguments"] = v }, true
+							}
+						}
+					}
+				}
 			}
 			if s, ok := c0["text"].(string); ok { // legacy completions
 				return s, func(v string) { c0["text"] = v }, true
 			}
 		}
 	}
-	if t, _ := m["type"].(string); t == "response.output_text.delta" {
+	if t, _ := m["type"].(string); t == "response.output_text.delta" || t == "response.function_call_arguments.delta" {
 		if s, ok := m["delta"].(string); ok {
 			return s, func(v string) { m["delta"] = v }, true
 		}
@@ -253,11 +361,22 @@ func streamText(m map[string]any) (string, func(string), bool) {
 		if s, ok := d["text"].(string); ok {
 			return s, func(v string) { d["text"] = v }, true
 		}
+		if s, ok := d["thinking"].(string); ok {
+			return s, func(v string) { d["thinking"] = v }, true
+		}
+		if s, ok := d["partial_json"].(string); ok {
+			return s, func(v string) { d["partial_json"] = v }, true
+		}
 	}
 	if cb, ok := m["contentBlockDelta"].(map[string]any); ok {
 		if d, ok := cb["delta"].(map[string]any); ok {
 			if s, ok := d["text"].(string); ok {
 				return s, func(v string) { d["text"] = v }, true
+			}
+			if tu, ok := d["toolUse"].(map[string]any); ok {
+				if s, ok := tu["input"].(string); ok {
+					return s, func(v string) { tu["input"] = v }, true
+				}
 			}
 		}
 	}

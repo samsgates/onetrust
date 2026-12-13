@@ -20,6 +20,27 @@ import (
 
 const PackagePrefix = "platform.policies."
 
+var blockedBuiltins = map[string]bool{
+	"http.send":          true,
+	"net.lookup_ip_addr": true,
+	"opa.runtime":        true,
+}
+
+// restrictedCapabilities strips network and runtime-env builtins so tenant Rego policies
+// cannot perform SSRF or exfiltrate gateway environment variables/secrets.
+var safeCapabilities = func() *ast.Capabilities {
+	base := ast.CapabilitiesForThisVersion()
+	filtered := make([]*ast.Builtin, 0, len(base.Builtins))
+	for _, b := range base.Builtins {
+		if !blockedBuiltins[b.Name] {
+			filtered = append(filtered, b)
+		}
+	}
+	out := *base
+	out.Builtins = filtered
+	return &out
+}()
+
 // Results in order of precedence, strongest first.
 var Precedence = []string{"deny", "require_approval", "throttle", "route", "redact", "transform", "allow"}
 
@@ -161,7 +182,7 @@ func Compile(src string) CompileResult {
 	if !hasDecisions {
 		errs = append(errs, "the module must define a decisions set (decisions contains {...} if {...})")
 	}
-	c := ast.NewCompiler().WithDefaultRegoVersion(ast.RegoV1)
+	c := ast.NewCompiler().WithDefaultRegoVersion(ast.RegoV1).WithCapabilities(safeCapabilities)
 	c.Compile(map[string]*ast.Module{"policy.rego": m})
 	if c.Failed() {
 		errs = append(errs, splitErrors(c.Errors)...)
@@ -211,6 +232,12 @@ func Test(ctx context.Context, src, testsSrc string) (TestResult, error) {
 	tm, err := ast.ParseModuleWithOpts("policy_test.rego", testsSrc, opts)
 	if err != nil {
 		return TestResult{}, err
+	}
+	// Verify both policy and test modules against restricted capabilities before running tests.
+	cc := ast.NewCompiler().WithDefaultRegoVersion(ast.RegoV1).WithCapabilities(safeCapabilities)
+	cc.Compile(map[string]*ast.Module{"policy.rego": pm, "policy_test.rego": tm})
+	if cc.Failed() {
+		return TestResult{}, cc.Errors
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -268,10 +295,15 @@ func NewSet(ctx context.Context, mods []Module) *Set {
 			s.Errors[m.Key] = err.Error()
 			continue
 		}
+		if !strings.HasPrefix(pkg, PackagePrefix) {
+			s.Errors[m.Key] = fmt.Sprintf("package must start with %s (found %s)", PackagePrefix, pkg)
+			continue
+		}
 		q, err := rego.New(
 			rego.Query("data."+pkg+".decisions"),
 			rego.Module(m.Key+".rego", m.Rego),
 			rego.SetRegoVersion(ast.RegoV1),
+			rego.Capabilities(safeCapabilities),
 			rego.StrictBuiltinErrors(false),
 		).PrepareForEval(ctx)
 		if err != nil {
@@ -338,6 +370,13 @@ func EvaluateMany(ctx context.Context, src string, inputs []any) ([][]Decision, 
 	out := make([][]Decision, len(inputs))
 	var errs []string
 	for i, in := range inputs {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, fmt.Sprintf("cancelled after %d/%d inputs: %v", i, len(inputs), err))
+			for j := i; j < len(inputs); j++ {
+				out[j] = []Decision{}
+			}
+			break
+		}
 		ds, err := set.Eval(ctx, "candidate", in)
 		if err != nil {
 			errs = append(errs, fmt.Sprintf("input %d: %v", i, err))

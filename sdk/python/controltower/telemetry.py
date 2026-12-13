@@ -10,10 +10,10 @@ import os
 from contextlib import contextmanager
 from typing import Any, Iterator
 
-_SLUG = os.environ.get("CT_BRAND_SLUG", "onetrust")
+_SLUG = (os.environ.get("CT_BRAND_SLUG", "onetrust") or "").strip() or "onetrust"
 AGENT_ID_ATTR = f"{_SLUG}.agent.id"
 PARENT_AGENT_ATTR = f"{_SLUG}.agent.parent.id"
-OUTCOME_REF_ATTR = os.environ.get("CT_OUTCOME_REF_ATTRIBUTE", f"{_SLUG}.outcome.ref")
+OUTCOME_REF_ATTR = (os.environ.get("CT_OUTCOME_REF_ATTRIBUTE", f"{_SLUG}.outcome.ref") or "").strip() or f"{_SLUG}.outcome.ref"
 
 
 def configure(service_name: str, agent_id: str, endpoint: str | None = None, headers: dict[str, str] | None = None) -> Any:
@@ -24,9 +24,11 @@ def configure(service_name: str, agent_id: str, endpoint: str | None = None, hea
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
-    ep = (endpoint or os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318")).rstrip("/")
+    ep = (endpoint or os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT", "") or "http://localhost:4318").strip().rstrip("/")
+    traces_url = ep if ep.endswith("/v1/traces") else f"{ep}/v1/traces"
     provider = TracerProvider(resource=Resource.create({"service.name": service_name, AGENT_ID_ATTR: agent_id, "gen_ai.agent.id": agent_id}))
-    provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=f"{ep}/v1/traces", headers=headers or {})))
+    # Pass headers as None when omitted so OTLPSpanExporter honors OTEL_EXPORTER_OTLP_HEADERS.
+    provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=traces_url, headers=headers)))
     trace.set_tracer_provider(provider)
     return provider
 
