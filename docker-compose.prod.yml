@@ -1,0 +1,46 @@
+# Production override for co-locating on the existing elevate server without duplicating
+# Docker images already present on the host:
+#   - postgres:19.0-trixie      (reused; PGDATA nested for Postgres 18+/19 volume layout)
+#   - nginx:1.30.8-alpine       (reused via NGINX_IMAGE build arg for web)
+#   - openfga/openfga:v1.23.0   (reused when --profile fga is enabled)
+#
+# Usage on the production server:
+#   1. cp .env.prod.example .env && edit (set BOOTSTRAP_ADMIN_EMAIL, etc.)
+#   2. ./scripts/generate-secrets.sh
+#   3. docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+#
+# The web container publishes 127.0.0.1:8088 -> 8080 AND joins the existing reverse-proxy
+# network (${PROXY_NETWORK:-elevate-one_default}) under alias `controltower-web` so the
+# existing nginx container (elevate-one-gateway-1) can proxy https://ontrust.explainara.com
+# directly to http://controltower-web:8080.
+
+services:
+  postgres:
+    image: postgres:19.0-trixie
+    environment:
+      PGDATA: /var/lib/postgresql/data/pgdata
+
+  web:
+    build:
+      context: .
+      dockerfile: services/web/Dockerfile
+      args:
+        NGINX_IMAGE: nginx:1.30.8-alpine
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:${WEB_PORT:-8088}:8080"
+    networks:
+      default: {}
+      proxy_net:
+        aliases:
+          - controltower-web
+
+  openfga-migrate:
+    image: openfga/openfga:v1.23.0
+
+  openfga:
+    image: openfga/openfga:v1.23.0
+
+networks:
+  proxy_net:
+    external: true
+    name: ${PROXY_NETWORK:-elevate-one_default}
