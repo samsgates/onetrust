@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -94,9 +96,54 @@ func (c *Client) Tenants(ctx context.Context) ([]TenantRef, error) {
 type ModelPrice struct {
 	Provider    string  `json:"provider"`
 	Name        string  `json:"name"`
-	InputPer1K  float64 `json:"input_price_per_1k,string"`
-	OutputPer1K float64 `json:"output_price_per_1k,string"`
+	InputPer1K  float64 `json:"input_price_per_1k"`
+	OutputPer1K float64 `json:"output_price_per_1k"`
 	Currency    string  `json:"currency"`
+}
+
+func (m *ModelPrice) UnmarshalJSON(b []byte) error {
+	var raw struct {
+		Provider    string          `json:"provider"`
+		Name        string          `json:"name"`
+		InputPer1K  json.RawMessage `json:"input_price_per_1k"`
+		OutputPer1K json.RawMessage `json:"output_price_per_1k"`
+		Currency    string          `json:"currency"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	in, err := parseFlexFloat(raw.InputPer1K)
+	if err != nil {
+		return err
+	}
+	out, err := parseFlexFloat(raw.OutputPer1K)
+	if err != nil {
+		return err
+	}
+	m.Provider = raw.Provider
+	m.Name = raw.Name
+	m.InputPer1K = in
+	m.OutputPer1K = out
+	m.Currency = raw.Currency
+	return nil
+}
+
+func parseFlexFloat(b json.RawMessage) (float64, error) {
+	s := strings.TrimSpace(string(b))
+	if s == "" || s == "null" || s == `""` {
+		return 0, nil
+	}
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		var str string
+		if err := json.Unmarshal(b, &str); err != nil {
+			return 0, err
+		}
+		if str == "" {
+			return 0, nil
+		}
+		return strconv.ParseFloat(str, 64)
+	}
+	return strconv.ParseFloat(s, 64)
 }
 
 // Hold is an inline approval request (PRD 7.3).

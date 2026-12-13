@@ -44,10 +44,10 @@ DROP TRIGGER IF EXISTS ledger_entry_no_truncate ON ledger_entry;
 CREATE TRIGGER ledger_entry_no_truncate BEFORE TRUNCATE ON ledger_entry FOR EACH STATEMENT EXECUTE FUNCTION forbid_mutation();
 
 -- Serialize partition creation with an advisory lock and avoid unnecessary DISABLE TRIGGER USER when no rows move.
-CREATE OR REPLACE FUNCTION ensure_ledger_partition(for_month date) RETURNS void LANGUAGE plpgsql AS $$
+CREATE OR REPLACE FUNCTION ensure_ledger_partition(p_month date) RETURNS void LANGUAGE plpgsql AS $$
 DECLARE
-  start_d date := date_trunc('month', for_month)::date;
-  end_d   date := (date_trunc('month', for_month) + interval '1 month')::date;
+  start_d date := date_trunc('month', p_month)::date;
+  end_d   date := (date_trunc('month', p_month) + interval '1 month')::date;
   part    text := 'ledger_entry_' || to_char(start_d, 'YYYYMM');
   has_def boolean := false;
 BEGIN

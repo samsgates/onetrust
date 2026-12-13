@@ -7,5 +7,5 @@ RUN pip install --no-cache-dir -r requirements.txt && useradd --system --uid 100
 COPY services/intelligence/app ./app
 USER 10001
 EXPOSE 8090
-HEALTHCHECK --interval=15s --timeout=3s CMD sh -c 'python -c "import os,urllib.request,sys; sys.exit(0 if urllib.request.urlopen(f\"http://127.0.0.1:{os.environ.get(\x27PORT\x27,\x278090\x27)}/healthz\").status==200 else 1)"'
+HEALTHCHECK --interval=15s --timeout=3s CMD ["python", "-c", "import os, urllib.request, sys; p = os.environ.get('PORT', '8090'); sys.exit(0 if urllib.request.urlopen(f'http://127.0.0.1:{p}/healthz').status == 200 else 1)"]
 CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port \"${PORT:-8090}\" --workers 1 --no-server-header"]

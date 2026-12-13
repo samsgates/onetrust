@@ -66,9 +66,9 @@ export function telemetryRoutes(r: Router) {
   r.route('GET', '/v1/guardrails/decisions', 'telemetry:read', async (ctx) => {
     const q = ctx.query(windowSchema.extend({
       blocked_only: z.enum(['true', 'false']).default('false'),
-      decision: z.enum(['allow', 'deny', 'throttle', 'redact', 'require_approval', 'reroute']).optional(),
-      phase: z.enum(['request', 'tool_call', 'response', 'delegate']).optional(),
-      mode: z.enum(['enforce', 'shadow', 'all']).default('enforce'),
+      decision: z.enum(['allow', 'deny', 'throttle', 'redact', 'require_approval', 'route', 'reroute']).optional(),
+      phase: z.enum(['model_call', 'tool_call', 'output', 'delegate', 'request', 'response']).optional(),
+      mode: z.enum(['enforce', 'monitor', 'shadow', 'all']).default('enforce'),
       policy: z.string().max(120).optional(),
       limit: z.coerce.number().int().min(1).max(500).default(100)
     }));
@@ -82,10 +82,10 @@ export function telemetryRoutes(r: Router) {
     if (q.decision) innerWhere.push(`decision = {decision:String}`);
     if (q.phase) innerWhere.push(`phase = {phase:String}`);
     if (q.policy) innerWhere.push(`policy = {policy:String}`);
-    const rows = await telemetry().query<any>(`SELECT decision_id, max(ts) AS ts, any(agent_id) AS agent_id, any(agent_slug) AS agent_slug, any(phase) AS phase, any(decision) AS decision,
-        argMax(policy, (rule_decision NOT IN ('allow', ''), ts)) AS policy, argMax(rule_id, (rule_decision NOT IN ('allow', ''), ts)) AS rule, argMax(reason, (rule_decision NOT IN ('allow', ''), ts)) AS reason,
-        any(model) AS model, any(tool) AS tool, any(latency_us) AS latency_us, any(trace_id) AS trace_id
-      FROM (SELECT * FROM guardrail_events WHERE ${innerWhere.join(' AND ')}${agentFilter(ids)})
+    const rows = await telemetry().query<any>(`SELECT decision_id, max(e.ts) AS ts, any(e.agent_id) AS agent_id, any(e.agent_slug) AS agent_slug, any(e.phase) AS phase, any(e.decision) AS decision,
+        argMax(e.policy, (e.rule_decision NOT IN ('allow', ''), e.ts)) AS policy, argMax(e.rule_id, (e.rule_decision NOT IN ('allow', ''), e.ts)) AS rule, argMax(e.reason, (e.rule_decision NOT IN ('allow', ''), e.ts)) AS reason,
+        any(e.model) AS model, any(e.tool) AS tool, any(e.latency_us) AS latency_us, any(e.trace_id) AS trace_id
+      FROM (SELECT * FROM guardrail_events WHERE ${innerWhere.join(' AND ')}${agentFilter(ids)}) AS e
       GROUP BY decision_id ORDER BY ts DESC LIMIT {lim:UInt32}`,
       { tenant_id: ctx.tenantId, hours: q.hours, agent_ids: ids ?? [], mode: q.mode, decision: q.decision ?? '', phase: q.phase ?? '', policy: q.policy ?? '', lim: q.limit });
     const names = await ctx.tx((db) => many(db, `SELECT agent_id, name FROM agent WHERE agent_id = ANY($1::uuid[])`, [[...new Set(rows.map((x) => x.agent_id))]]));

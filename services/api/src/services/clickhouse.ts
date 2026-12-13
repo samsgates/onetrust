@@ -35,13 +35,11 @@ class ClickHouseStore implements TelemetryStore {
     u.searchParams.set('default_format', 'JSONEachRow');
     u.searchParams.set('max_execution_time', '30');
     u.searchParams.set('readonly', '1');
-    const form = new URLSearchParams();
-    form.set('query', sql);
-    for (const [k, v] of Object.entries(params)) form.set(`param_${k}`, formatClickHouseParam(v));
+    for (const [k, v] of Object.entries(params)) u.searchParams.set(`param_${k}`, formatClickHouseParam(v));
     const res = await fetch(u, {
-      method: 'POST', body: form.toString(),
+      method: 'POST', body: sql,
       headers: {
-        'content-type': 'application/x-www-form-urlencoded',
+        'content-type': 'text/plain; charset=utf-8',
         'X-ClickHouse-User': cfg.CLICKHOUSE_USER,
         'X-ClickHouse-Key': cfg.CLICKHOUSE_PASSWORD
       },
