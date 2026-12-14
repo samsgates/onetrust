@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { LineChart } from '../components/charts';
+import { ConnectEndpoints } from '../components/ConnectEndpoints';
 import { Page } from '../components/Layout';
 import { TraceView } from '../components/TraceView';
 import { Bar, Card, Combobox, Confirm, CopyButton, Empty, ErrorBox, Field, Loading, Modal, MultiSelect, Pill, StatusPill, Tabs, type SelectOption } from '../components/ui';
@@ -571,6 +572,7 @@ function GuardrailsTab({ ag }: { ag: any }) {
           ))}
         </Card>
       </div>
+      <ConnectEndpoints agentSlug={ag.slug} agentKey={issued ?? undefined} />
     </div>
   );
 }

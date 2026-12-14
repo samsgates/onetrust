@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { ConnectEndpoints } from '../components/ConnectEndpoints';
 import { Card, Combobox, Confirm, CopyButton, Empty, ErrorBox, Field, Loading, Modal, MultiSelect, Pill, SecretRefInput, StatusPill, Tabs, type SelectOption } from '../components/ui';
 import { Page } from '../components/Layout';
 import { del, download, patch, post, put } from '../lib/api';
@@ -144,27 +145,30 @@ function Tenant() {
   const set = (k: string, v: unknown) => setDraft({ ...(draft ?? {}), [k]: v });
   const n = (k: string, label: string, hint?: string) => <Field label={label} hint={hint}><input className="input" type="number" value={s[k] ?? ''} onChange={(e) => set(k, e.target.value === '' ? undefined : Number(e.target.value))} /></Field>;
   return (
-    <Card title={t.data.name} actions={<span className="muted small">{t.data.slug} · {t.data.region} · {t.data.reporting_currency}</span>}>
-      <div className="grid g3">
-        <Field label="Default theme for new users"><select className="input" value={s.default_theme ?? 'system'} onChange={(e) => set('default_theme', e.target.value)}><option value="system">Follow the device</option><option value="light">Light</option><option value="dark">Dark</option></select></Field>
-        {n('audit_retention_years', 'Audit retention, years', 'At least 7')}
-        {n('telemetry_retention_days', 'Telemetry retention, days')}
-        {n('platform_cost_monthly', `Platform cost per month (${t.data.reporting_currency})`, 'Shared across agents in the ledger')}
-        {n('bundle_staleness_hours', 'Policy bundle staleness limit, hours', 'Tier 1 agents fail closed after this')}
-        {n('gateway_hold_timeout_minutes', 'Approval hold timeout, minutes')}
-        <Field label="MCP servers" hint="Enforce: agents may call only approved MCP servers and tools. Monitor: allow, but record and discover what would be refused"><select className="input" value={String(s.mcp_enforcement ?? 'enforce')} onChange={(e) => set('mcp_enforcement', e.target.value)}><option value="enforce">Enforce the registry</option><option value="monitor">Monitor only</option><option value="off">Off</option></select></Field>
-        <Field label="Agent-supplied provider keys" hint="Off: agents hold only their gateway key; provider keys come from the gateway's vault"><select className="input" value={String(s.gateway_provider_passthrough ?? false)} onChange={(e) => set('gateway_provider_passthrough', e.target.value === 'true')}><option value="false">Blocked</option><option value="true">Allowed when the gateway holds none</option></select></Field>
-        <Field label="Two-person rule for enforcing policies"><select className="input" value={String(s.two_person_policy_enforce ?? true)} onChange={(e) => set('two_person_policy_enforce', e.target.value === 'true')}><option value="true">Required</option><option value="false">Not required</option></select></Field>
-        <Field label="Content capture"><select className="input" value={String(s.content_capture_allowed ?? false)} onChange={(e) => set('content_capture_allowed', e.target.value === 'true')}><option value="false">Off</option><option value="true">Allowed, redacted</option></select></Field>
-        {n('content_retention_days_max', 'Captured content kept for, days', '1 to 30')}
-      </div>
-      <div className="row" style={{ marginTop: 16 }}>
-        <button className="btn primary" disabled={!draft} onClick={async () => {
-          try { await patch('/v1/admin/tenant', { settings: draft }); toast('Settings saved'); setDraft(null); t.reload(); } catch (e) { toast((e as Error).message, true); }
-        }}>Save settings</button>
-        {draft && <button className="btn ghost" onClick={() => setDraft(null)}>Discard</button>}
-      </div>
-    </Card>
+    <div className="stack lg">
+      <Card title={t.data.name} actions={<span className="muted small">{t.data.slug} · {t.data.region} · {t.data.reporting_currency}</span>}>
+        <div className="grid g3">
+          <Field label="Default theme for new users"><select className="input" value={s.default_theme ?? 'system'} onChange={(e) => set('default_theme', e.target.value)}><option value="system">Follow the device</option><option value="light">Light</option><option value="dark">Dark</option></select></Field>
+          {n('audit_retention_years', 'Audit retention, years', 'At least 7')}
+          {n('telemetry_retention_days', 'Telemetry retention, days')}
+          {n('platform_cost_monthly', `Platform cost per month (${t.data.reporting_currency})`, 'Shared across agents in the ledger')}
+          {n('bundle_staleness_hours', 'Policy bundle staleness limit, hours', 'Tier 1 agents fail closed after this')}
+          {n('gateway_hold_timeout_minutes', 'Approval hold timeout, minutes')}
+          <Field label="MCP servers" hint="Enforce: agents may call only approved MCP servers and tools. Monitor: allow, but record and discover what would be refused"><select className="input" value={String(s.mcp_enforcement ?? 'enforce')} onChange={(e) => set('mcp_enforcement', e.target.value)}><option value="enforce">Enforce the registry</option><option value="monitor">Monitor only</option><option value="off">Off</option></select></Field>
+          <Field label="Agent-supplied provider keys" hint="Off: agents hold only their gateway key; provider keys come from the gateway's vault"><select className="input" value={String(s.gateway_provider_passthrough ?? false)} onChange={(e) => set('gateway_provider_passthrough', e.target.value === 'true')}><option value="false">Blocked</option><option value="true">Allowed when the gateway holds none</option></select></Field>
+          <Field label="Two-person rule for enforcing policies"><select className="input" value={String(s.two_person_policy_enforce ?? true)} onChange={(e) => set('two_person_policy_enforce', e.target.value === 'true')}><option value="true">Required</option><option value="false">Not required</option></select></Field>
+          <Field label="Content capture"><select className="input" value={String(s.content_capture_allowed ?? false)} onChange={(e) => set('content_capture_allowed', e.target.value === 'true')}><option value="false">Off</option><option value="true">Allowed, redacted</option></select></Field>
+          {n('content_retention_days_max', 'Captured content kept for, days', '1 to 30')}
+        </div>
+        <div className="row" style={{ marginTop: 16 }}>
+          <button className="btn primary" disabled={!draft} onClick={async () => {
+            try { await patch('/v1/admin/tenant', { settings: draft }); toast('Settings saved'); setDraft(null); t.reload(); } catch (e) { toast((e as Error).message, true); }
+          }}>Save settings</button>
+          {draft && <button className="btn ghost" onClick={() => setDraft(null)}>Discard</button>}
+        </div>
+      </Card>
+      <ConnectEndpoints />
+    </div>
   );
 }
 

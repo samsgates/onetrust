@@ -35,6 +35,20 @@ services:
         aliases:
           - controltower-web
 
+  gateway:
+    networks:
+      default: {}
+      proxy_net:
+        aliases:
+          - controltower-gateway
+
+  ingest:
+    networks:
+      default: {}
+      proxy_net:
+        aliases:
+          - controltower-ingest
+
   openfga-migrate:
     image: openfga/openfga:v1.23.0
 
