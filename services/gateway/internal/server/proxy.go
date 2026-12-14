@@ -164,23 +164,49 @@ func (s *Server) gate(w http.ResponseWriter, r *http.Request, t *bundle.Tenant, 
 	return true
 }
 
-func (s *Server) upstreamFor(r *http.Request, def string) (config.Upstream, bool) {
+func (s *Server) upstreamFor(r *http.Request, t *bundle.Tenant, def string) (config.Upstream, bool) {
 	name := r.Header.Get("x-upstream")
 	if name == "" {
 		name = def
 	}
 	u, ok := s.Cfg.Upstreams[name]
+	if t != nil && s.Creds != nil {
+		if cp, found, err := s.Creds.LookupControlPlane(r.Context(), t.Manifest.TenantID, name); err == nil && found {
+			if !ok {
+				u = config.Upstream{Name: name}
+			}
+			if cp.Style != "" {
+				u.Style = cp.Style
+			}
+			if cp.BaseURL != "" {
+				u.BaseURL = strings.TrimRight(cp.BaseURL, "/")
+			}
+			if cp.Region != "" {
+				u.Region = cp.Region
+			}
+			if cp.AuthHeader != "" {
+				u.AuthHeader = cp.AuthHeader
+			}
+			if u.AuthHeader == "" {
+				u.AuthHeader = "authorization"
+			}
+			if u.BaseURL != "" && config.ValidStyle(u.Style) {
+				ok = true
+			}
+		}
+	}
 	return u, ok
 }
 
 var forwardHeaders = []string{"content-type", "accept", "anthropic-version", "anthropic-beta", "openai-organization", "openai-project", "openai-beta", "user-agent", "traceparent", "tracestate", "idempotency-key",
 	"x-amzn-bedrock-guardrailidentifier", "x-amzn-bedrock-guardrailversion", "x-amzn-bedrock-trace", "x-goog-user-project"}
 
-// authorize sets the upstream credential on out. Agents never supply it: it comes from Vault
-// or the gateway's environment, and the caller's x-provider-authorization header is used only
-// when passthrough is enabled for both the gateway and the tenant.
+// authorize sets the upstream credential on out. Agents never supply it: it comes from the
+// tenant's encrypted Model API Key Manager, Vault, or optional env, and the caller's
+// x-provider-authorization header is used only when passthrough is enabled for both the gateway
+// and the tenant.
 func (s *Server) authorize(ctx context.Context, out *http.Request, in *http.Request, body []byte, t *bundle.Tenant, u config.Upstream) (creds.Source, error) {
-	key, src, err := s.Creds.Resolve(ctx, creds.Request{TenantSlug: t.Manifest.TenantSlug, Name: u.Name, EnvVar: u.APIKeyEnv,
+	key, src, err := s.Creds.Resolve(ctx, creds.Request{TenantID: t.Manifest.TenantID, TenantSlug: t.Manifest.TenantSlug, Name: u.Name, EnvVar: u.APIKeyEnv,
 		CallerCredential: in.Header.Get("x-provider-authorization"), TenantAllowsPassthrough: t.Manifest.ProviderPassthrough})
 	if err != nil {
 		if errors.Is(err, creds.ErrNoCredential) && u.NoAuth {
@@ -245,9 +271,10 @@ func (s *Server) sendUpstream(r *http.Request, t *bundle.Tenant, u config.Upstre
 		if err != nil {
 			return nil, err
 		}
-		if (res.StatusCode == 401 || res.StatusCode == 403) && attempt == 0 && (src == creds.SourceVault || src == creds.SourceEnv) {
+		if (res.StatusCode == 401 || res.StatusCode == 403) && attempt == 0 && (src == creds.SourceControlPlane || src == creds.SourceVault || src == creds.SourceEnv) {
 			_ = res.Body.Close()
 			s.Creds.Invalidate(t.Manifest.TenantSlug, u.Name)
+			s.Creds.Invalidate(t.Manifest.TenantID, u.Name)
 			s.Google.Forget()
 			continue
 		}
@@ -317,7 +344,7 @@ func (s *Server) proxyModel(def string) http.HandlerFunc {
 		if !ok {
 			return
 		}
-		up, ok := s.upstreamFor(r, def)
+		up, ok := s.upstreamFor(r, t, def)
 		if !ok || (up.Style != "openai" && up.Style != "anthropic") {
 			writeJSON(w, 400, errBody("unknown upstream"))
 			return
@@ -358,9 +385,9 @@ func (s *Server) proxyBedrock(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 404, errBody("unsupported Bedrock operation "+op))
 		return
 	}
-	up, ok := s.upstreamFor(r, "bedrock")
+	up, ok := s.upstreamFor(r, t, "bedrock")
 	if !ok || up.Style != "bedrock" {
-		writeJSON(w, 400, errBody("no bedrock upstream is configured (GATEWAY_UPSTREAMS_JSON style bedrock)"))
+		writeJSON(w, 400, errBody("no bedrock upstream is configured (add a Bedrock key in Admin -> Model API keys or set GATEWAY_UPSTREAMS_JSON)"))
 		return
 	}
 	m, ok := s.readObject(w, r)
@@ -389,9 +416,9 @@ func (s *Server) proxyVertex(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 404, errBody("unsupported Vertex method "+method))
 		return
 	}
-	up, ok := s.upstreamFor(r, "vertex")
+	up, ok := s.upstreamFor(r, t, "vertex")
 	if !ok || up.Style != "vertex" {
-		writeJSON(w, 400, errBody("no vertex upstream is configured (GATEWAY_UPSTREAMS_JSON style vertex)"))
+		writeJSON(w, 400, errBody("no vertex upstream is configured (add a Vertex AI key in Admin -> Model API keys or set GATEWAY_UPSTREAMS_JSON)"))
 		return
 	}
 	m, ok := s.readObject(w, r)

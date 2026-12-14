@@ -84,6 +84,7 @@ func main() {
 		}
 		srv.Creds = creds.NewResolver(v, cfg.Vault.Path, cfg.Vault.CacheTTL, cfg.ProviderPassthrough)
 	}
+	srv.Creds.SetControlPlane(controlPlaneCreds{ctl: ctl}, 60*time.Second)
 	if cfg.ProviderPassthrough {
 		log.Warn("PROVIDER_PASSTHROUGH=true: tenants that opt in may send their own provider keys; agents then hold provider credentials")
 	}
@@ -110,7 +111,7 @@ func main() {
 	go func() { errc <- serve(public, certFile, keyFile) }()
 	go func() { errc <- internal.ListenAndServe() }()
 	log.Info("gateway listening", "public", cfg.ListenAddr, "internal", cfg.InternalListenAddr, "events", sink.Enabled(), "fga", f.Configured(), "fga_required", cfg.OpenFGARequired,
-		"vault", cfg.Vault.Addr != "", "provider_passthrough", cfg.ProviderPassthrough, "stream_output_check", cfg.StreamOutputCheck)
+		"model_key_manager", true, "vault", cfg.Vault.Addr != "", "provider_passthrough", cfg.ProviderPassthrough, "stream_output_check", cfg.StreamOutputCheck)
 	select {
 	case <-ctx.Done():
 	case err := <-errc:
@@ -134,4 +135,26 @@ func serve(s *http.Server, cert, key string) error {
 		return s.ListenAndServeTLS(cert, key)
 	}
 	return s.ListenAndServe()
+}
+
+type controlPlaneCreds struct{ ctl *control.Client }
+
+func (c controlPlaneCreds) Fetch(ctx context.Context, tenantID string) ([]creds.ControlPlaneCred, error) {
+	items, err := c.ctl.ProviderCredentials(ctx, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]creds.ControlPlaneCred, 0, len(items))
+	for _, it := range items {
+		out = append(out, creds.ControlPlaneCred{
+			Provider:     it.Provider,
+			UpstreamName: it.UpstreamName,
+			APIKey:       it.APIKey,
+			Style:        it.Style,
+			BaseURL:      it.BaseURL,
+			Region:       it.Region,
+			AuthHeader:   it.AuthHeader,
+		})
+	}
+	return out, nil
 }

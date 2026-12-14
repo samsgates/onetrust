@@ -10,7 +10,7 @@ import { generateRecommendations } from '../domain/change/playbooks.js';
 import { checkExperiments, executeAction, verifyAction } from '../domain/change/actions.js';
 import { generatePack } from '../domain/evidence/pack.js';
 import { importAgents } from '../domain/registry/import.js';
-import { objectStore } from '../services/storage.js';
+import { objectStoreForTenant } from '../services/storage.js';
 import { notify } from '../services/notifications.js';
 import { finalize } from '../services/approvals.js';
 import { resolveCredential } from '../domain/integrations/credentials.js';
@@ -76,7 +76,8 @@ export const HANDLERS: Record<string, Handler> = {
   'experiments.guard': async (db, t) => checkExperiments(db, t),
   'evidence.pack': async (db, t, p) => generatePack(db, t, p.pack_id),
   'registry.import': async (db, t, p) => {
-    const rows = JSON.parse((await objectStore().get(p.ref)).toString('utf8'));
+    const store = await objectStoreForTenant(t, db);
+    const rows = JSON.parse((await store.get(p.ref)).toString('utf8'));
     return importAgents(db, t, rows, p.mode, p.actor);
   },
   'governance.recertification_scan': async (db, t) => {
@@ -180,7 +181,8 @@ export const HANDLERS: Record<string, Handler> = {
     if (!head) return null;
     const exists = await one(db, `SELECT 1 FROM audit_anchor WHERE seq = $1`, [head.seq]);
     if (exists) return { seq: head.seq, skipped: true };
-    const loc = await objectStore().put(`tenants/${t}/audit-anchors/${String(head.seq).padStart(12, '0')}.json`, JSON.stringify({ tenant_id: t, seq: head.seq, hash: head.hash, at: new Date().toISOString() }), 'application/json', { retainDays: 365 * 7 });
+    const store = await objectStoreForTenant(t, db);
+    const loc = await store.put(`tenants/${t}/audit-anchors/${String(head.seq).padStart(12, '0')}.json`, JSON.stringify({ tenant_id: t, seq: head.seq, hash: head.hash, at: new Date().toISOString() }), 'application/json', { retainDays: 365 * 7 });
     await db.query(`INSERT INTO audit_anchor (tenant_id, seq, hash, location) VALUES ($1,$2,$3,$4)`, [t, head.seq, head.hash, loc]);
     return { seq: head.seq, location: loc };
   },

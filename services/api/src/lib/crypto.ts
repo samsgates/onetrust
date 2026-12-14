@@ -77,6 +77,37 @@ export class FieldCipher {
   }
 }
 
+/**
+ * Produce a safe, non-reversible preview hint of a secret for UI display (never leaks the secret).
+ * Handles plain API keys, AWS AKIA:secret pairs, and Google service account JSON blobs.
+ */
+export function maskSecret(raw: string): string {
+  const s = raw.trim();
+  if (!s) return '••••';
+  if (s.startsWith('{')) {
+    try {
+      const obj = JSON.parse(s) as Record<string, unknown>;
+      if (typeof obj.client_email === 'string' && obj.client_email.includes('@')) {
+        const [local, domain] = obj.client_email.split('@');
+        return `sa:${local.slice(0, 6)}…@${domain.slice(0, 14)}`;
+      }
+      if (typeof obj.access_key_id === 'string' && obj.access_key_id.length >= 6) {
+        return `${obj.access_key_id.slice(0, 4)}…${obj.access_key_id.slice(-4)}`;
+      }
+      return 'json:••••';
+    } catch {
+      return '••••';
+    }
+  }
+  if (s.includes(':') && /^(AKIA|ASIA|AROA)[A-Z0-9]{12,}:/.test(s)) {
+    const id = s.split(':')[0];
+    return `${id.slice(0, 4)}…${id.slice(-4)}`;
+  }
+  if (s.length <= 8) return `${s.slice(0, 2)}••••`;
+  if (s.length <= 14) return `${s.slice(0, 3)}…${s.slice(-2)}`;
+  return `${s.slice(0, 4)}…${s.slice(-4)}`;
+}
+
 // Ed25519 signing for policy bundles and evidence packs.
 export class Signer {
   readonly publicKeyPem: string;

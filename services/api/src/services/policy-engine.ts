@@ -44,3 +44,16 @@ export async function refreshGateways(): Promise<boolean> {
     return false;
   }
 }
+
+/** Ask every gateway replica to drop cached provider credentials now (model API key created/rotated/deleted). */
+export async function refreshGatewayCredentials(): Promise<boolean> {
+  try {
+    const res = await fetch(`${config().GATEWAY_INTERNAL_URL}/internal/credentials/refresh`, {
+      method: 'POST', headers: { authorization: `Bearer ${config().INTERNAL_SERVICE_TOKEN}` }, signal: AbortSignal.timeout(5_000)
+    });
+    await res.body?.cancel().catch(() => undefined);
+    return res.ok;
+  } catch {
+    return false;
+  }
+}

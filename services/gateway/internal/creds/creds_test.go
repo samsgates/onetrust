@@ -163,3 +163,64 @@ func TestGoogleTokenPassthroughForAccessTokens(t *testing.T) {
 		t.Fatalf("expected error, got %v", err)
 	}
 }
+
+type mapCPFetcher struct {
+	data  map[string][]ControlPlaneCred
+	calls atomic.Int32
+	err   error
+}
+
+func (m *mapCPFetcher) Fetch(_ context.Context, tenantID string) ([]ControlPlaneCred, error) {
+	m.calls.Add(1)
+	if m.err != nil {
+		return nil, m.err
+	}
+	return m.data[tenantID], nil
+}
+
+func TestControlPlanePrecedenceCacheAndRotation(t *testing.T) {
+	cp := &mapCPFetcher{data: map[string][]ControlPlaneCred{
+		"tid-1": {{Provider: "openai", UpstreamName: "openai", APIKey: "sk-db-v1", Style: "openai", BaseURL: "https://api.openai.com", AuthHeader: "authorization"}},
+	}}
+	vf := &mapFetcher{data: map[string]map[string]string{
+		"p/acme/openai":    {"api_key": "sk-vault"},
+		"p/acme/anthropic": {"api_key": "sk-vault-anth"},
+	}}
+	r := NewResolver(vf, "p", time.Hour, false)
+	r.SetControlPlane(cp, time.Hour)
+	r.Getenv = func(string) string { return "sk-env" }
+	ctx := context.Background()
+
+	// Control plane key takes precedence over Vault and env.
+	v, src, err := r.Resolve(ctx, Request{TenantID: "tid-1", TenantSlug: "acme", Name: "openai", EnvVar: "OPENAI_API_KEY"})
+	if err != nil || v != "sk-db-v1" || src != SourceControlPlane {
+		t.Fatalf("expected control_plane key, got %q %s %v", v, src, err)
+	}
+	// Cached hit: second lookup does not re-fetch.
+	_, _, _ = r.Resolve(ctx, Request{TenantID: "tid-1", TenantSlug: "acme", Name: "openai"})
+	if cp.calls.Load() != 1 {
+		t.Fatalf("expected 1 control plane fetch, got %d", cp.calls.Load())
+	}
+	// Missing upstream in control plane falls through to Vault.
+	v2, src2, err2 := r.Resolve(ctx, Request{TenantID: "tid-1", TenantSlug: "acme", Name: "anthropic"})
+	if err2 != nil || v2 != "sk-vault-anth" || src2 != SourceVault {
+		t.Fatalf("expected vault fallback, got %q %s %v", v2, src2, err2)
+	}
+	// Rotate and invalidate.
+	cp.data["tid-1"][0].APIKey = "sk-db-v2"
+	r.Invalidate("tid-1", "openai")
+	v3, src3, err3 := r.Resolve(ctx, Request{TenantID: "tid-1", TenantSlug: "acme", Name: "openai"})
+	if err3 != nil || v3 != "sk-db-v2" || src3 != SourceControlPlane {
+		t.Fatalf("expected rotated key, got %q %s %v", v3, src3, err3)
+	}
+}
+
+func TestControlPlaneOutageDoesNotFallBackToCaller(t *testing.T) {
+	cp := &mapCPFetcher{err: errors.New("api unreachable")}
+	r := NewResolver(nil, "", time.Minute, true)
+	r.SetControlPlane(cp, time.Minute)
+	r.Getenv = func(string) string { return "" }
+	if _, _, err := r.Resolve(context.Background(), Request{TenantID: "tid-1", TenantSlug: "acme", Name: "openai", CallerCredential: "sk-caller", TenantAllowsPassthrough: true}); err == nil || errors.Is(err, ErrNoCredential) {
+		t.Fatalf("expected control plane store error, got %v", err)
+	}
+}

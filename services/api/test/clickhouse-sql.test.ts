@@ -87,7 +87,7 @@ describe('ClickHouse queries', () => {
   it('finds the telemetry queries, including the live decisions feed', () => {
     const qs = telemetryQueries();
     expect(qs.length).toBeGreaterThan(30);
-    expect(qs.some((q) => q.loc.startsWith('domain/telemetry/routes.ts') && q.sql.includes('FROM guardrail_events') && q.sql.includes('max(ts) AS ts'))).toBe(true);
+    expect(qs.some((q) => q.loc.startsWith('domain/telemetry/routes.ts') && q.sql.includes('FROM guardrail_events') && /max\((?:e\.)?ts\) AS ts/.test(q.sql))).toBe(true);
   });
 
   it('has no SELECT alias that shadows a name used in the same WHERE', () => {

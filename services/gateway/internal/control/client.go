@@ -226,3 +226,22 @@ func (c *Client) MCPToolsSeen(ctx context.Context, tenantID, server string, tool
 	_, err := c.Do(ctx, http.MethodPost, "/internal/mcp/tools-seen", tenantID, map[string]any{"server": server, "tools": tools}, nil)
 	return err
 }
+
+// ProviderCredential is one tenant-configured model provider API key decrypted by the control plane.
+type ProviderCredential struct {
+	Provider     string `json:"provider"`
+	UpstreamName string `json:"upstream_name"`
+	APIKey       string `json:"api_key"`
+	Style        string `json:"style"`
+	BaseURL      string `json:"base_url,omitempty"`
+	Region       string `json:"region,omitempty"`
+	AuthHeader   string `json:"auth_header,omitempty"`
+}
+
+func (c *Client) ProviderCredentials(ctx context.Context, tenantID string) ([]ProviderCredential, error) {
+	var out struct {
+		Items []ProviderCredential `json:"items"`
+	}
+	_, err := c.Do(ctx, http.MethodGet, "/internal/provider-credentials", tenantID, nil, &out)
+	return out.Items, err
+}

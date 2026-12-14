@@ -5,6 +5,7 @@ import { badRequest, notFound } from '../lib/errors.js';
 import { isUuid } from '../lib/uuid.js';
 import { ROLES } from '../auth/rbac.js';
 import { canonicalJson } from '../lib/canonical.js';
+import { FieldCipher } from '../lib/crypto.js';
 import { finalize, requestApproval, getApproval } from '../services/approvals.js';
 import { buildBundle } from '../domain/governance/bundles.js';
 import { raiseFinding } from '../domain/change/findings.js';
@@ -190,4 +191,29 @@ export function internalRoutes(r: Router) {
     if (!['deny', 'redact', 'require_approval', 'throttle'].includes(b.decision)) throw badRequest('Only blocking decisions are relayed');
     return ctx.tx(async (db) => { await emit(db, ctx.tenantId, 'guardrail.blocked', `agents/${b.agent_id}`, b); return { ok: true }; });
   }, { status: 202 });
+
+  // Tenant-configured encrypted model API keys, decrypted over the internal cluster network for the gateway.
+  r.route('GET', '/internal/provider-credentials', null, async (ctx) => {
+    requireTenantHeader(ctx.tenantId);
+    ctx.reply.header('cache-control', 'no-store');
+    const cipher = FieldCipher.fromConfig();
+    return ctx.tx(async (db) => {
+      const rows = await many(db, `
+        SELECT provider, upstream_name, api_key_enc, style, base_url, region, auth_header, updated_at
+          FROM tenant_provider_key
+         WHERE enabled = true
+         ORDER BY upstream_name`);
+      const items = rows.map((row) => ({
+        provider: row.provider,
+        upstream_name: row.upstream_name,
+        api_key: cipher.decrypt(row.api_key_enc, `provider_key:${ctx.tenantId}:${row.upstream_name}`),
+        style: row.style,
+        base_url: row.base_url,
+        region: row.region,
+        auth_header: row.auth_header,
+        updated_at: row.updated_at
+      }));
+      return { items };
+    });
+  });
 }

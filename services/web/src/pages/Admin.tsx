@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { ModelKeysManager, SsoSettings, StorageSettings } from '../components/AdminConfigs';
 import { ConnectEndpoints } from '../components/ConnectEndpoints';
 import { Card, Combobox, Confirm, CopyButton, Empty, ErrorBox, Field, Loading, Modal, MultiSelect, Pill, SecretRefInput, StatusPill, Tabs, type SelectOption } from '../components/ui';
 import { Page } from '../components/Layout';
@@ -22,28 +23,42 @@ const AUDIT_ACTIONS: SelectOption[] = [
   { value: 'business_unit.', label: 'business_unit.* (Org units)' },
   { value: 'user.', label: 'user.* (Users & roles)' },
   { value: 'tenant.', label: 'tenant.* (Tenant settings)' },
+  { value: 'sso.', label: 'sso.* (Single Sign-On)' },
+  { value: 'storage.', label: 'storage.* (Object storage S3)' },
+  { value: 'model_key.', label: 'model_key.* (Model API keys)' },
   { value: 'webhook.', label: 'webhook.* (Webhooks)' },
   { value: 'channel.', label: 'channel.* (Notification channels)' },
 ];
 
-type TabKey = 'users' | 'roles' | 'tenant' | 'units' | 'audit' | 'clients' | 'webhooks' | 'channels';
+type TabKey = 'users' | 'roles' | 'tenant' | 'sso' | 'storage' | 'model_keys' | 'units' | 'audit' | 'clients' | 'webhooks' | 'channels';
 
 export default function Admin() {
   const { can } = useSession();
   const all: { key: TabKey; label: string; perm: string }[] = [
-    { key: 'users', label: 'Users', perm: 'admin:users' }, { key: 'roles', label: 'Roles', perm: 'admin:users' }, { key: 'tenant', label: 'Tenant settings', perm: 'admin:tenant' },
-    { key: 'units', label: 'Business units', perm: 'admin:tenant' }, { key: 'audit', label: 'Audit log', perm: 'audit:read' }, { key: 'clients', label: 'API clients', perm: 'admin:clients' },
-    { key: 'webhooks', label: 'Webhooks', perm: 'admin:webhooks' }, { key: 'channels', label: 'Channels', perm: 'admin:tenant' },
+    { key: 'users', label: 'Users', perm: 'admin:users' },
+    { key: 'roles', label: 'Roles', perm: 'admin:users' },
+    { key: 'tenant', label: 'Tenant settings', perm: 'admin:tenant' },
+    { key: 'sso', label: 'SSO', perm: 'admin:tenant' },
+    { key: 'storage', label: 'Storage (S3)', perm: 'admin:tenant' },
+    { key: 'model_keys', label: 'Model API keys', perm: 'admin:tenant' },
+    { key: 'units', label: 'Business units', perm: 'admin:tenant' },
+    { key: 'audit', label: 'Audit log', perm: 'audit:read' },
+    { key: 'clients', label: 'API clients', perm: 'admin:clients' },
+    { key: 'webhooks', label: 'Webhooks', perm: 'admin:webhooks' },
+    { key: 'channels', label: 'Channels', perm: 'admin:tenant' },
   ];
   const tabs = all.filter((t) => can(t.perm));
   const [tab, setTab] = useState<TabKey>(tabs[0]?.key ?? 'audit');
   return (
-    <Page title="Admin" sub="Users and roles, tenant settings, audit log and integrations for other systems">
+    <Page title="Admin" sub="Users and roles, tenant settings, SSO, S3 storage, model API keys, audit log and integrations">
       {tabs.length === 0 ? <Card><Empty>You do not have administration rights.</Empty></Card> : <>
         <Tabs value={tab} onChange={setTab} tabs={tabs} />
         {tab === 'users' && <Users />}
         {tab === 'roles' && <Roles />}
         {tab === 'tenant' && <Tenant />}
+        {tab === 'sso' && <SsoSettings />}
+        {tab === 'storage' && <StorageSettings />}
+        {tab === 'model_keys' && <ModelKeysManager />}
         {tab === 'units' && <Units />}
         {tab === 'audit' && <Audit />}
         {tab === 'clients' && <Clients />}
@@ -155,7 +170,7 @@ function Tenant() {
           {n('bundle_staleness_hours', 'Policy bundle staleness limit, hours', 'Tier 1 agents fail closed after this')}
           {n('gateway_hold_timeout_minutes', 'Approval hold timeout, minutes')}
           <Field label="MCP servers" hint="Enforce: agents may call only approved MCP servers and tools. Monitor: allow, but record and discover what would be refused"><select className="input" value={String(s.mcp_enforcement ?? 'enforce')} onChange={(e) => set('mcp_enforcement', e.target.value)}><option value="enforce">Enforce the registry</option><option value="monitor">Monitor only</option><option value="off">Off</option></select></Field>
-          <Field label="Agent-supplied provider keys" hint="Off: agents hold only their gateway key; provider keys come from the gateway's vault"><select className="input" value={String(s.gateway_provider_passthrough ?? false)} onChange={(e) => set('gateway_provider_passthrough', e.target.value === 'true')}><option value="false">Blocked</option><option value="true">Allowed when the gateway holds none</option></select></Field>
+          <Field label="Agent-supplied provider keys" hint="Off: agents hold only their gateway key; provider keys come from Admin → Model API keys (or Vault)"><select className="input" value={String(s.gateway_provider_passthrough ?? false)} onChange={(e) => set('gateway_provider_passthrough', e.target.value === 'true')}><option value="false">Blocked</option><option value="true">Allowed when the gateway holds none</option></select></Field>
           <Field label="Two-person rule for enforcing policies"><select className="input" value={String(s.two_person_policy_enforce ?? true)} onChange={(e) => set('two_person_policy_enforce', e.target.value === 'true')}><option value="true">Required</option><option value="false">Not required</option></select></Field>
           <Field label="Content capture"><select className="input" value={String(s.content_capture_allowed ?? false)} onChange={(e) => set('content_capture_allowed', e.target.value === 'true')}><option value="false">Off</option><option value="true">Allowed, redacted</option></select></Field>
           {n('content_retention_days_max', 'Captured content kept for, days', '1 to 30')}

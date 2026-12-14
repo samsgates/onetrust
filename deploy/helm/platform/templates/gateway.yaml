@@ -70,8 +70,6 @@ spec:
             {{- include "platform.secretEnv" (dict "root" . "env" "BUNDLE_PUBLIC_KEY_PEM" "key" "signing-public-key.pem") | nindent 12 }}
             {{- include "platform.secretEnv" (dict "root" . "env" "CLICKHOUSE_PASSWORD" "key" "clickhouse-password") | nindent 12 }}
             {{- include "platform.secretEnv" (dict "root" . "env" "OPENFGA_API_TOKEN" "key" "openfga-api-token" "optional" true) | nindent 12 }}
-            {{- include "platform.secretEnv" (dict "root" . "env" "OPENAI_API_KEY" "key" "openai-api-key" "optional" true) | nindent 12 }}
-            {{- include "platform.secretEnv" (dict "root" . "env" "ANTHROPIC_API_KEY" "key" "anthropic-api-key" "optional" true) | nindent 12 }}
           securityContext: {{ toJson .Values.containerSecurityContext }}
           resources: {{ toJson $v.resources }}
           readinessProbe: { httpGet: { path: /readyz, port: http }, periodSeconds: 3 }

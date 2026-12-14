@@ -34,17 +34,8 @@ app.kubernetes.io/component: {{ .component }}
 - { name: OPENFGA_API_URL, value: {{ .Values.openfga.apiUrl | quote }} }
 - { name: OPENFGA_STORE_ID, value: {{ .Values.openfga.storeId | quote }} }
 - { name: OPENFGA_MODEL_ID, value: {{ .Values.openfga.modelId | quote }} }
-- { name: LOCAL_AUTH_ENABLED, value: {{ .Values.auth.localAuthEnabled | quote }} }
-- { name: OIDC_ISSUER, value: {{ .Values.auth.oidc.issuer | quote }} }
-- { name: OIDC_CLIENT_ID, value: {{ .Values.auth.oidc.clientId | quote }} }
-- { name: OIDC_AUDIENCE, value: {{ .Values.auth.oidc.audience | quote }} }
-- { name: OIDC_DEFAULT_ROLE, value: {{ .Values.auth.oidc.defaultRole | quote }} }
 - { name: DEFAULT_TENANT_SLUG, value: {{ .Values.seed.tenantSlug | quote }} }
-- { name: STORAGE_DRIVER, value: {{ .Values.storage.driver | quote }} }
 - { name: STORAGE_LOCAL_DIR, value: /var/lib/platform/objects }
-- { name: S3_BUCKET, value: {{ .Values.storage.s3.bucket | quote }} }
-- { name: S3_REGION, value: {{ .Values.storage.s3.region | quote }} }
-- { name: S3_ENDPOINT, value: {{ .Values.storage.s3.endpoint | quote }} }
 {{ include "platform.secretEnv" (dict "root" . "env" "DATABASE_URL" "key" "database-url") }}
 {{ include "platform.secretEnv" (dict "root" . "env" "AUTH_TOKEN_SECRET" "key" "auth-token-secret") }}
 {{ include "platform.secretEnv" (dict "root" . "env" "DATA_ENCRYPTION_KEY" "key" "data-encryption-key") }}

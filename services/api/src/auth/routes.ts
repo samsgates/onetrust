@@ -2,12 +2,12 @@ import { z } from 'zod';
 import type { Router } from '../http/app.js';
 import { config } from '../config.js';
 import { withTenant, withTx, one, many, type Db } from '../db/pool.js';
-import { hashPassword, randomToken, sha256, verifyPassword, safeEqual } from '../lib/crypto.js';
+import { FieldCipher, hashPassword, randomToken, sha256, verifyPassword, safeEqual } from '../lib/crypto.js';
 import { badRequest, forbidden, unauthorized, notFound } from '../lib/errors.js';
 import { isUuid, uuidv7 } from '../lib/uuid.js';
 import { parse } from '../http/context.js';
 import { audit } from '../services/audit.js';
-import { issueAccessToken, verifyIdpToken } from './tokens.js';
+import { discoverOidc, exchangeOidcCode, issueAccessToken, verifyIdpToken } from './tokens.js';
 import { ROLES, type RoleGrant, type Role, permissionsOf } from './rbac.js';
 import { brand } from '../brand.js';
 
@@ -18,12 +18,60 @@ let dummyHashPromise: Promise<string> | undefined;
 const dummyHash = () => (dummyHashPromise ??= hashPassword('dummy-timing-equalisation-password'));
 const cookieSecure = () => config().COOKIE_SECURE === 'true' || (config().COOKIE_SECURE !== 'false' && config().NODE_ENV === 'production');
 
+export interface TenantSsoRow {
+  tenant_id: string;
+  enabled: boolean;
+  provider: string;
+  issuer: string | null;
+  client_id: string | null;
+  client_secret_enc: string | null;
+  audience: string | null;
+  jwks_uri: string | null;
+  scopes: string;
+  default_role: Role;
+  allowed_domains: string[];
+  tenant_claim: string | null;
+  local_auth_enabled: boolean;
+  updated_by: string | null;
+  updated_at: string | null;
+}
+
+export async function loadTenantSso(db: Db, tenantId: string): Promise<TenantSsoRow> {
+  const row = await one(db, `SELECT * FROM tenant_sso_config WHERE tenant_id = $1`, [tenantId]);
+  if (row) return row as TenantSsoRow;
+  return {
+    tenant_id: tenantId,
+    enabled: false,
+    provider: 'custom',
+    issuer: null,
+    client_id: null,
+    client_secret_enc: null,
+    audience: null,
+    jwks_uri: null,
+    scopes: 'openid profile email',
+    default_role: 'viewer',
+    allowed_domains: [],
+    tenant_claim: null,
+    local_auth_enabled: true,
+    updated_by: null,
+    updated_at: null
+  };
+}
+
 async function tenantBySlug(slug: string | undefined) {
   const s = slug ?? config().DEFAULT_TENANT_SLUG;
   if (!s) throw badRequest('tenant is required');
   const t = await withTx((db) => one(db, `SELECT tenant_id, slug, name, region, status FROM tenant WHERE slug = $1`, [s]));
   if (!t || t.status !== 'active') throw unauthorized('Unknown or suspended tenant');
   return t;
+}
+
+function allowedRedirectUris(): string[] {
+  const cfg = config();
+  const uris = new Set<string>();
+  if (cfg.PUBLIC_BASE_URL) uris.add(`${cfg.PUBLIC_BASE_URL.replace(/\/+$/, '')}/signin`);
+  if (cfg.CONSOLE_ORIGIN) uris.add(`${cfg.CONSOLE_ORIGIN.replace(/\/+$/, '')}/signin`);
+  return [...uris];
 }
 
 export async function rolesOf(db: Db, userId: string): Promise<RoleGrant[]> {
@@ -56,27 +104,54 @@ function publicUser(u: any, roles: RoleGrant[]) {
 }
 
 export function authRoutes(r: Router) {
-  // Sign-in screen metadata: tenant, region, which sign-in methods are enabled.
+  // Sign-in screen metadata: tenant, region, and tenant-configured sign-in methods.
   r.route('GET', '/v1/auth/config', null, async (ctx) => {
     const q = parse(z.object({ tenant: z.string().optional() }), ctx.req.query, 'query');
-    const cfg = config();
     let tenant: any = null;
     try { tenant = await tenantBySlug(q.tenant); } catch { tenant = null; }
+    if (!tenant) {
+      return { brand, tenant: null, sso: null, local_auth: true };
+    }
+    const ssoCfg = await withTenant(tenant.tenant_id, (db) => loadTenantSso(db, tenant.tenant_id));
+    let sso: Record<string, unknown> | null = null;
+    if (ssoCfg.enabled && ssoCfg.issuer && ssoCfg.client_id) {
+      let authorizationEndpoint: string | null = null;
+      let discoveryError: string | undefined;
+      try {
+        const doc = await discoverOidc(ssoCfg.issuer);
+        authorizationEndpoint = doc.authorization_endpoint;
+      } catch (e) {
+        discoveryError = (e as Error).message;
+      }
+      sso = {
+        provider: ssoCfg.provider,
+        issuer: ssoCfg.issuer,
+        client_id: ssoCfg.client_id,
+        audience: ssoCfg.audience ?? ssoCfg.client_id,
+        scopes: ssoCfg.scopes || 'openid profile email',
+        authorization_endpoint: authorizationEndpoint,
+        ...(discoveryError ? { discovery_error: discoveryError } : {})
+      };
+    }
     return {
-      brand, tenant: tenant && { slug: tenant.slug, name: tenant.name, region: tenant.region },
-      sso: cfg.OIDC_ISSUER ? { issuer: cfg.OIDC_ISSUER, client_id: cfg.OIDC_CLIENT_ID, audience: cfg.OIDC_AUDIENCE ?? cfg.OIDC_CLIENT_ID } : null,
-      local_auth: !!cfg.LOCAL_AUTH_ENABLED
+      brand,
+      tenant: { slug: tenant.slug, name: tenant.name, region: tenant.region },
+      sso,
+      local_auth: ssoCfg.local_auth_enabled
     };
   }, { public: true });
 
-  // Break-glass / local login (disabled unless LOCAL_AUTH_ENABLED=true).
+  // Break-glass / local login (controlled per tenant in Admin -> SSO settings).
   r.route('POST', '/v1/auth/login', null, async (ctx) => {
-    if (!config().LOCAL_AUTH_ENABLED) throw forbidden('Local sign-in is disabled; use single sign-on');
     const b = parse(z.object({ tenant: z.string().optional(), email: z.string().email(), password: z.string().min(1).max(512) }), ctx.req.body, 'body');
     const t = await tenantBySlug(b.tenant);
     // Return a result object instead of throwing inside withTenant so failed-login counters
     // and audit events actually commit rather than getting rolled back.
     const outcome = await withTenant(t.tenant_id, async (db) => {
+      const ssoCfg = await loadTenantSso(db, t.tenant_id);
+      if (!ssoCfg.local_auth_enabled) {
+        return { ok: false as const, err: forbidden('Local password sign-in is disabled for this tenant; use single sign-on') };
+      }
       const u = await one(db, `SELECT * FROM app_user WHERE tenant_id = $1 AND lower(email) = lower($2) AND auth_provider = 'local'`, [t.tenant_id, b.email]);
       const recordFail = async () => {
         if (u) await db.query(`UPDATE app_user SET failed_logins = failed_logins + 1,
@@ -102,19 +177,70 @@ export function authRoutes(r: Router) {
     return outcome.session;
   }, { public: true });
 
-  // Exchange an IdP token (OIDC authorization code + PKCE done in the console) for a session.
+  // Exchange either an OIDC authorization code (+ PKCE, exchanged server-side) or a direct id_token for a session.
   r.route('POST', '/v1/auth/oidc/exchange', null, async (ctx) => {
-    const b = parse(z.object({ tenant: z.string().optional(), id_token: z.string().min(20) }), ctx.req.body, 'body');
+    const b = parse(z.union([
+      z.object({
+        tenant: z.string().optional(),
+        code: z.string().min(1).max(4096),
+        code_verifier: z.string().min(32).max(256),
+        redirect_uri: z.string().url(),
+        nonce: z.string().min(8).max(256).optional()
+      }),
+      z.object({
+        tenant: z.string().optional(),
+        id_token: z.string().min(20),
+        nonce: z.string().min(8).max(256).optional()
+      })
+    ]), ctx.req.body, 'body');
     const t = await tenantBySlug(b.tenant);
-    const tenantMeta = await withTx((db) => one(db, `SELECT oidc_issuer, oidc_tenant_claim FROM tenant WHERE tenant_id = $1`, [t.tenant_id]));
-    const claims = await verifyIdpToken(b.id_token, tenantMeta?.oidc_issuer || undefined);
+    const ssoCfg = await withTenant(t.tenant_id, (db) => loadTenantSso(db, t.tenant_id));
+    if (!ssoCfg.enabled || !ssoCfg.issuer || !ssoCfg.client_id) {
+      throw unauthorized('Single sign-on is not enabled for this tenant');
+    }
+
+    let idToken: string;
+    if ('code' in b) {
+      const allowed = allowedRedirectUris();
+      if (!allowed.includes(b.redirect_uri)) {
+        throw badRequest('Invalid OIDC redirect_uri');
+      }
+      const clientSecret = ssoCfg.client_secret_enc
+        ? FieldCipher.fromConfig().decrypt(ssoCfg.client_secret_enc, `sso:${t.tenant_id}:client_secret`)
+        : null;
+      const exchanged = await exchangeOidcCode({
+        issuer: ssoCfg.issuer,
+        clientId: ssoCfg.client_id,
+        clientSecret,
+        code: b.code,
+        codeVerifier: b.code_verifier,
+        redirectUri: b.redirect_uri
+      });
+      idToken = exchanged.id_token;
+    } else {
+      idToken = b.id_token;
+    }
+
+    const claims = await verifyIdpToken(idToken, {
+      issuer: ssoCfg.issuer,
+      audience: ssoCfg.audience || ssoCfg.client_id,
+      jwksUri: ssoCfg.jwks_uri,
+      expectedNonce: b.nonce
+    });
     const email = String(claims.email ?? claims.preferred_username ?? claims.upn ?? '').trim().toLowerCase();
     if (!email) throw unauthorized('Identity token has no email claim');
+    if (ssoCfg.allowed_domains.length > 0) {
+      const domain = email.split('@')[1]?.toLowerCase() ?? '';
+      const permitted = ssoCfg.allowed_domains.map((d) => d.trim().toLowerCase().replace(/^@/, '')).filter(Boolean);
+      if (permitted.length > 0 && !permitted.includes(domain)) {
+        throw forbidden(`Email domain '${domain || 'unknown'}' is not allowed for this tenant`);
+      }
+    }
     const rawSub = claims.oid ?? claims.sub;
     if (typeof rawSub !== 'string' || !rawSub.trim()) throw unauthorized('Identity token has no subject claim');
     const sub = rawSub.trim();
     return withTenant(t.tenant_id, async (db) => {
-      if (tenantMeta?.oidc_tenant_claim && claims.tid !== tenantMeta.oidc_tenant_claim) throw unauthorized('Identity belongs to another directory');
+      if (ssoCfg.tenant_claim && claims.tid !== ssoCfg.tenant_claim) throw unauthorized('Identity belongs to another directory');
       // First look up by immutable external_id; only fall back to email matching for verified
       // non-local, non-break-glass accounts so SSO cannot hijack local break-glass admins.
       let u = await one(db, `SELECT * FROM app_user WHERE tenant_id = $1 AND external_id = $2`, [t.tenant_id, sub]);
@@ -122,10 +248,10 @@ export function authRoutes(r: Router) {
         u = await one(db, `SELECT * FROM app_user WHERE tenant_id = $1 AND lower(email) = lower($2) AND auth_provider <> 'local' AND is_break_glass = false`, [t.tenant_id, email]);
       }
       if (!u) {
-        // Just-in-time provisioning with the default role (SCIM is the managed path).
+        // Just-in-time provisioning with the tenant's configured default role (SCIM is the managed path).
         u = await one(db, `INSERT INTO app_user (tenant_id, email, display_name, auth_provider, external_id) VALUES ($1,$2,$3,'oidc',$4) RETURNING *`,
           [t.tenant_id, email, String(claims.name ?? email), sub]);
-        await db.query(`INSERT INTO user_role (tenant_id, user_id, role) VALUES ($1,$2,$3)`, [t.tenant_id, u.user_id, config().OIDC_DEFAULT_ROLE]);
+        await db.query(`INSERT INTO user_role (tenant_id, user_id, role) VALUES ($1,$2,$3)`, [t.tenant_id, u.user_id, ssoCfg.default_role || 'viewer']);
         const person = await one(db, `SELECT person_id FROM person WHERE tenant_id = $1 AND lower(email) = lower($2)`, [t.tenant_id, email]);
         if (person) await db.query(`UPDATE app_user SET person_id = $2 WHERE user_id = $1`, [u.user_id, person.person_id]);
       } else if (!u.external_id) {
@@ -133,7 +259,7 @@ export function authRoutes(r: Router) {
       }
       if (u.status !== 'active') throw forbidden('Your account is disabled');
       await db.query(`UPDATE app_user SET last_login_at = now() WHERE user_id = $1`, [u.user_id]);
-      await audit(db, t.tenant_id, { type: 'user', id: u.user_id, name: u.display_name }, { action: 'auth.sso_login', ip: ctx.req.ip });
+      await audit(db, t.tenant_id, { type: 'user', id: u.user_id, name: u.display_name }, { action: 'auth.sso_login', payload: { provider: ssoCfg.provider }, ip: ctx.req.ip });
       u = await one(db, `SELECT * FROM app_user WHERE user_id = $1`, [u.user_id]);
       return issueSession(db, t.tenant_id, u, ctx.reply);
     });

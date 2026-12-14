@@ -1,6 +1,6 @@
 import type { Db } from '../../db/pool.js';
 import { one } from '../../db/pool.js';
-import { objectStore } from '../../services/storage.js';
+import { objectStoreForTenant } from '../../services/storage.js';
 import { uuidv7 } from '../../lib/uuid.js';
 import type { Actor } from '../../services/audit.js';
 import { agentInput, createAgent, updateAgent, CATEGORIES, slugify } from './service.js';
@@ -74,8 +74,8 @@ export async function importAgents(db: Db, tenantId: string, rows: Record<string
   return res;
 }
 
-export async function storeImportPayload(tenantId: string, rows: unknown[]): Promise<string> {
+export async function storeImportPayload(tenantId: string, rows: unknown[], db?: Db): Promise<string> {
   const key = `${tenantId}/imports/${uuidv7()}.json`;
-  await objectStore().put(key, JSON.stringify(rows), 'application/json');
-  return key;
+  const store = await objectStoreForTenant(tenantId, db);
+  return store.put(key, JSON.stringify(rows), 'application/json');
 }

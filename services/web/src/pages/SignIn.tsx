@@ -4,12 +4,20 @@ import { Icon } from '../components/icons';
 import { Field } from '../components/ui';
 import { get, qs } from '../lib/api';
 import { brand } from '../lib/brand';
-import { finishSso, startSso, type SsoConfig } from '../lib/oidc';
+import { readSsoCallback, startSso, type SsoConfig } from '../lib/oidc';
 import { useSession } from '../lib/session';
 import { useTheme } from '../lib/theme';
 import { useDebouncedValue } from '../lib/useApi';
 
 interface AuthConfig { tenant: { slug: string; name: string; region: string } | null; sso: SsoConfig | null; local_auth: boolean }
+
+const PROVIDER_LABELS: Record<string, string> = {
+  okta: 'Okta',
+  entra_id: 'Microsoft Entra ID',
+  google: 'Google Workspace',
+  auth0: 'Auth0',
+  keycloak: 'Keycloak',
+};
 
 function safeNext(raw: string | null | undefined): string {
   if (!raw || !raw.startsWith('/') || raw.startsWith('//') || raw.includes('\\')) return '/';
@@ -17,7 +25,7 @@ function safeNext(raw: string | null | undefined): string {
 }
 
 export function SignIn() {
-  const { me, signIn, signInWithIdToken } = useSession();
+  const { me, signIn, signInWithOidcCode } = useSession();
   const { dark, toggle } = useTheme();
   const [params] = useSearchParams();
   const nav = useNavigate();
@@ -37,14 +45,31 @@ export function SignIn() {
       .catch(() => { if (!controller.signal.aborted) setCfg({ tenant: null, sso: null, local_auth: false }); });
     return () => controller.abort();
   }, [debouncedTenant]);
+
   useEffect(() => {
-    if (!cfg?.sso || !params.get('code')) return;
+    if (!params.get('code') && !params.get('error')) return;
+    let cb;
+    try {
+      cb = readSsoCallback();
+    } catch (e) {
+      setError((e as Error).message);
+      return;
+    }
+    if (!cb) return;
     setBusy(true);
-    finishSso(cfg.sso)
-      .then(async (r) => { if (r) { await signInWithIdToken(r.tenant, r.idToken); nav(safeNext(r.next), { replace: true }); } })
-      .catch((e) => setError(e.message))
+    signInWithOidcCode(cb.tenant, {
+      code: cb.code,
+      code_verifier: cb.codeVerifier,
+      redirect_uri: cb.redirectUri,
+      nonce: cb.nonce
+    })
+      .then(() => {
+        if (cb.tenant) localStorage.setItem('tenant', cb.tenant);
+        nav(safeNext(cb.next), { replace: true });
+      })
+      .catch((e) => setError((e as Error).message))
       .finally(() => setBusy(false));
-  }, [cfg, params, signInWithIdToken, nav]);
+  }, [params, signInWithOidcCode, nav]);
 
   if (me) return <Navigate to={next} replace />;
 
@@ -59,6 +84,10 @@ export function SignIn() {
       setError((err as Error).message);
     } finally { setBusy(false); }
   };
+
+  const ssoLabel = cfg?.sso?.provider && PROVIDER_LABELS[cfg.sso.provider]
+    ? `Continue with ${PROVIDER_LABELS[cfg.sso.provider]}`
+    : 'Continue with single sign-on';
 
   return (
     <div className="signin">
@@ -79,7 +108,12 @@ export function SignIn() {
           <div className="row between"><h2 style={{ fontSize: 24 }}>Sign in</h2><button className="btn sm" onClick={toggle} aria-label="Switch theme"><Icon name={dark ? 'sun' : 'moon'} />{dark ? 'Light' : 'Dark'}</button></div>
           <p className="muted">Use your organisation account.{cfg?.sso ? ` ${brand.name} never sees your password.` : ''}</p>
           <Field label="Organisation"><input className="input" value={tenant} onChange={(e) => setTenant(e.target.value.trim())} placeholder="Your tenant (leave blank for the default)" autoComplete="organization" /></Field>
-          {cfg?.sso && <button className="btn primary" disabled={busy} onClick={() => startSso(cfg.sso!, tenant, next).catch((e) => setError(e.message))}>Continue with single sign-on</button>}
+          {cfg?.sso && (
+            <button className="btn primary" disabled={busy || !cfg.sso.authorization_endpoint} onClick={() => startSso(cfg.sso!, tenant, next).catch((e) => setError(e.message))}>
+              {busy ? 'Redirecting…' : ssoLabel}
+            </button>
+          )}
+          {cfg?.sso?.discovery_error && <div className="banner warn small">SSO discovery warning: {cfg.sso.discovery_error}</div>}
           {cfg?.sso && cfg.local_auth && <div className="row" style={{ justifyContent: 'center' }}><span className="muted small">or break-glass account</span></div>}
           {cfg?.local_auth && (
             <form className="stack lg" onSubmit={submit}>
@@ -88,7 +122,7 @@ export function SignIn() {
               <button className={`btn ${cfg?.sso ? '' : 'primary'}`} type="submit" disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</button>
             </form>
           )}
-          {cfg && !cfg.sso && !cfg.local_auth && <div className="banner warn">No sign-in method is configured. Set OIDC_ISSUER and OIDC_CLIENT_ID on the API.</div>}
+          {cfg && !cfg.sso && !cfg.local_auth && <div className="banner warn">No sign-in method is enabled for this tenant. Contact a tenant administrator to configure SSO.</div>}
           {error && <div className="banner neg" role="alert">{error}</div>}
           {cfg?.tenant && <span className="muted small">{cfg.tenant.name} · Region {cfg.tenant.region}</span>}
         </div>

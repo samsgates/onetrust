@@ -8,8 +8,9 @@ imagePullSecrets: []
 # Secret holding every credential (created by you or by External Secrets / Vault).
 # Required keys: database-url, auth-token-secret, data-encryption-key, internal-service-token,
 # signing-private-key.pem, signing-public-key.pem, clickhouse-password.
-# Optional keys: openai-api-key, anthropic-api-key, openfga-api-token, bootstrap-admin-password,
+# Optional keys: openfga-api-token, bootstrap-admin-password,
 # vault-token (when Vault uses token auth), mcp-auth-<server> (gateway-held MCP server credentials).
+# SSO (OIDC), S3 object storage, and encrypted Model API keys are configured in Tenant Admin.
 existingSecret: platform-secrets
 
 publicBaseUrl: https://agents.example.com
@@ -17,13 +18,8 @@ consoleOrigin: https://agents.example.com
 logLevel: info
 
 auth:
-  localAuthEnabled: false        # break-glass only; production sign-in is OIDC
-  oidc:
-    issuer: ""
-    clientId: ""
-    audience: ""
-    defaultRole: viewer
-  cspConnectExtra: ""            # your OIDC issuer origin, for the browser PKCE exchange
+  # SSO (OIDC) and local password policy are configured per tenant in Admin -> SSO.
+  cspConnectExtra: ""            # optional extra connect-src origins (not needed for SSO)
 
 seed:
   tenantSlug: default
@@ -43,9 +39,7 @@ openfga:
   modelId: ""
   required: false                # true: tool checks need OpenFGA and fail closed for every tier
 
-storage:
-  driver: s3                     # local is single-replica only
-  s3: { bucket: "", region: "", endpoint: "" }
+# S3 object storage is configured per tenant in Admin -> Storage (S3).
 
 gateway:
   mcpServers: ""                 # name=url,name=url; credentials from Vault (mcp-<name>) or secret key mcp-auth-<name>

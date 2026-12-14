@@ -3,7 +3,7 @@ import type { Db } from '../../db/pool.js';
 import { one, many } from '../../db/pool.js';
 import { sha256 } from '../../lib/crypto.js';
 import { canonicalJson } from '../../lib/canonical.js';
-import { objectStore } from '../../services/storage.js';
+import { objectStoreForTenant } from '../../services/storage.js';
 import { signer } from '../../services/signing.js';
 import { telemetry } from '../../services/clickhouse.js';
 import { agentCompliance } from '../governance/compliance.js';
@@ -96,11 +96,12 @@ export async function generatePack(db: Db, tenantId: string, packId: string) {
     const t = await one(db, `SELECT settings->>'audit_retention_years' AS yrs FROM tenant WHERE tenant_id = $1`, [tenantId]);
     const retainYears = Math.max(7, Math.min(30, Number(t?.yrs ?? 7) || 7));
     const retainDays = 365 * retainYears;
+    const store = await objectStoreForTenant(tenantId, db);
     const refs = {
-      json: await objectStore().put(`${prefix}/evidence.json`, json, 'application/json', { retainDays }),
-      pdf: await objectStore().put(`${prefix}/evidence.pdf`, pdf, 'application/pdf', { retainDays }),
-      manifest: await objectStore().put(`${prefix}/manifest.json`, manifestBytes, 'application/json', { retainDays }),
-      signature: await objectStore().put(`${prefix}/manifest.sig`, sig, 'text/plain', { retainDays })
+      json: await store.put(`${prefix}/evidence.json`, json, 'application/json', { retainDays }),
+      pdf: await store.put(`${prefix}/evidence.pdf`, pdf, 'application/pdf', { retainDays }),
+      manifest: await store.put(`${prefix}/manifest.json`, manifestBytes, 'application/json', { retainDays }),
+      signature: await store.put(`${prefix}/manifest.sig`, sig, 'text/plain', { retainDays })
     };
     await db.query(`UPDATE evidence_pack SET status = 'completed', manifest = $2, signature = $3, key_id = $4, storage_refs = $5, completed_at = now(), error = NULL WHERE pack_id = $1`,
       [packId, manifest, sig, signer().keyId, refs]);

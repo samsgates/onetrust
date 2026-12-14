@@ -14,7 +14,7 @@ import { scopeClause } from '../registry/routes.js';
 import { builderSchema, builderToRego, packageOf } from './builder.js';
 import { classify, signalsFromAnswers } from './risk.js';
 import { agentCompliance, agentComplianceBatch } from './compliance.js';
-import { objectStore } from '../../services/storage.js';
+import { objectStoreForTenant } from '../../services/storage.js';
 import type { Actor } from '../../services/audit.js';
 import { audit } from '../../services/audit.js';
 
@@ -481,7 +481,8 @@ export function governanceRoutes(r: Router) {
     const key = p.storage_refs && Object.hasOwn(p.storage_refs, f) ? p.storage_refs[f] : null;
     if (!key) throw notFound('File');
     ctx.reply.header('content-type', EVIDENCE_FILES[f]).header('content-disposition', `attachment; filename="evidence-${p.pack_id}.${f === 'manifest' ? 'manifest.json' : f === 'signature' ? 'sig' : f}"`);
-    return ctx.reply.send(await objectStore().get(key));
+    const store = await objectStoreForTenant(ctx.tenantId);
+    return ctx.reply.send(await store.get(key));
   });
 
   // ---- Approvals (S17) ----

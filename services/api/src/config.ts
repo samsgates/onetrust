@@ -26,19 +26,10 @@ const schema = z.object({
   CLICKHOUSE_PASSWORD: z.string().default(''),
   CLICKHOUSE_DATABASE: z.string().default('telemetry'),
 
-  // Auth
+  // Auth (SSO/OIDC and local sign-in policy are configured per tenant in Tenant Admin settings)
   AUTH_TOKEN_SECRET: z.string().min(32, 'AUTH_TOKEN_SECRET must be at least 32 characters'),
   AUTH_ACCESS_TTL_SECONDS: z.coerce.number().int().positive().default(900),
   AUTH_REFRESH_TTL_SECONDS: z.coerce.number().int().positive().default(60 * 60 * 12),
-  LOCAL_AUTH_ENABLED: bool,
-  OIDC_ISSUER: z.string().optional(),
-  OIDC_AUDIENCE: z.string().optional(),
-  OIDC_CLIENT_ID: z.string().optional(),
-  OIDC_JWKS_URI: z.string().optional(),
-  OIDC_DEFAULT_ROLE: z.enum([
-    'tenant_admin', 'governance_lead', 'security_analyst', 'business_owner',
-    'agent_owner', 'finops_analyst', 'platform_engineer', 'auditor', 'viewer'
-  ]).default('viewer'),
   DEFAULT_TENANT_SLUG: z.string().optional(),
   COOKIE_SECURE: z.string().optional(),
 
@@ -61,13 +52,8 @@ const schema = z.object({
   OPENFGA_MODEL_ID: z.string().optional(),
   OPENFGA_API_TOKEN: z.string().optional(),
 
-  // Object storage for evidence packs and audit anchors
-  STORAGE_DRIVER: z.enum(['local', 's3']).default('local'),
+  // Local object storage directory fallback (S3-compatible storage is configured per tenant in Tenant Admin)
   STORAGE_LOCAL_DIR: z.string().default('/var/lib/platform/objects'),
-  S3_BUCKET: z.string().optional(),
-  S3_REGION: z.string().default('us-east-1'),
-  S3_ENDPOINT: z.string().optional(),
-  S3_FORCE_PATH_STYLE: bool,
 
   // Vault for connector credentials (optional)
   VAULT_ADDR: z.string().optional(),
@@ -102,13 +88,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     throw new Error(`Invalid configuration: ${issues}`);
   }
   const cfg = parsed.data;
-  if (cfg.OIDC_ISSUER && !cfg.OIDC_AUDIENCE && !cfg.OIDC_CLIENT_ID) {
-    throw new Error('Invalid configuration: set OIDC_AUDIENCE or OIDC_CLIENT_ID when OIDC_ISSUER is set');
-  }
   if (cfg.NODE_ENV === 'production') {
-    if (!cfg.OIDC_ISSUER && !cfg.LOCAL_AUTH_ENABLED) {
-      throw new Error('Invalid configuration: set OIDC_ISSUER or LOCAL_AUTH_ENABLED=true (break-glass only)');
-    }
     if (!cfg.SIGNING_PRIVATE_KEY_PEM) {
       throw new Error('Invalid configuration: SIGNING_PRIVATE_KEY_PEM is required in production (policy bundles and evidence packs are signed)');
     }

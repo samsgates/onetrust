@@ -55,7 +55,7 @@ func New(cfg *config.Config, eng *Engine, store *bundle.Store, f *fga.OpenFGA, l
 	s.latency = prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "gateway_decision_seconds", Help: "Policy decision latency excluding upstream calls.",
 		Buckets: []float64{0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25}}, []string{"phase"})
 	s.upstreams = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "gateway_upstream_requests_total", Help: "Upstream calls by provider and status class."}, []string{"upstream", "status"})
-	s.credentials = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "gateway_upstream_credentials_total", Help: "Upstream calls by credential source (vault, env, passthrough, none, missing)."}, []string{"upstream", "source"})
+	s.credentials = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "gateway_upstream_credentials_total", Help: "Upstream calls by credential source (control_plane, vault, env, passthrough, none, missing)."}, []string{"upstream", "source"})
 	s.Creds = creds.NewResolver(nil, "", 0, cfg.ProviderPassthrough)
 	s.Google = creds.NewGoogleTokens()
 	s.Registry.MustRegister(s.credentials, s.decisions, s.latency, s.upstreams, prometheus.NewGoCollector(), prometheus.NewProcessCollector(prometheus.ProcessCollectorOpts{}))
@@ -105,7 +105,7 @@ func (s *Server) Internal() http.Handler {
 		writeJSON(w, 202, map[string]any{"refreshing": true})
 	}))
 	mux.HandleFunc("POST /internal/credentials/refresh", s.auth(func(w http.ResponseWriter, r *http.Request) {
-		// Called after a key is rotated in Vault so every replica stops using the old one now.
+		// Called after a model API key is created, rotated or deleted in Tenant Admin (or Vault) so every replica picks up the change immediately.
 		s.Creds.Invalidate("", "")
 		s.Google.Forget()
 		writeJSON(w, 202, map[string]any{"refreshing": true})

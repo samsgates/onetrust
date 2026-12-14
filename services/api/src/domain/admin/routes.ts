@@ -3,7 +3,7 @@ import type { Router } from '../../http/app.js';
 import { many, one } from '../../db/pool.js';
 import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js';
 import { ROLES, type Role, hasRole } from '../../auth/rbac.js';
-import { createLocalUser } from '../../auth/routes.js';
+import { createLocalUser, loadTenantSso } from '../../auth/routes.js';
 import { randomToken, sha256, FieldCipher } from '../../lib/crypto.js';
 import { escapeLike } from '../../lib/csv.js';
 import { assertSafeOutboundUrlSync } from '../../lib/outbound.js';
@@ -11,8 +11,8 @@ import { verifyChain } from '../../services/audit.js';
 import { EVENT_TYPES } from '../../services/outbox.js';
 import { NOTIFICATION_KINDS } from '../../services/notifications.js';
 import { enqueue } from '../../services/jobs.js';
-import { config } from '../../config.js';
 import { onApprovalDecided } from '../../services/approvals.js';
+import { tenantConfigRoutes } from './tenant-config.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -85,8 +85,11 @@ export function adminRoutes(r: Router) {
   }));
   r.route('POST', '/v1/admin/users', 'admin:users', async (ctx) => {
     const b = ctx.body(z.object({ email: z.string().email(), display_name: z.string().min(1), roles: z.array(roleGrant).min(1), password: z.string().min(14).optional(), break_glass: z.boolean().default(false) }));
-    if (!config().LOCAL_AUTH_ENABLED && b.password) throw badRequest('Local passwords are disabled; users sign in with SSO');
     return ctx.tx(async (db) => {
+      if (b.password) {
+        const ssoCfg = await loadTenantSso(db, ctx.tenantId);
+        if (!ssoCfg.local_auth_enabled) throw badRequest('Local passwords are disabled for this tenant; users sign in with SSO');
+      }
       const u = b.password ? await createLocalUser(db, ctx.tenantId, b.email, b.display_name, b.password, [], b.break_glass)
         : await one(db, `INSERT INTO app_user (tenant_id, email, display_name, auth_provider) VALUES ($1,$2,$3,'oidc') RETURNING *`, [ctx.tenantId, b.email.toLowerCase(), b.display_name]);
       const grantedBy = ctx.p.kind === 'user' ? ctx.p.id : null;
@@ -290,6 +293,8 @@ export function adminRoutes(r: Router) {
       return e;
     });
   }, { status: 201 });
+
+  tenantConfigRoutes(r);
 }
 
 export function isAdmin(p: any) { return hasRole(p, 'tenant_admin'); }
