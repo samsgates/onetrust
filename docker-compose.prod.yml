@@ -17,8 +17,9 @@
 services:
   postgres:
     image: postgres:19.0-trixie
-    environment:
-      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes: !override
+      - pgdata:/var/lib/postgresql
+      - ./deploy/postgres/10-app-role.sh:/docker-entrypoint-initdb.d/10-app-role.sh:ro
 
   web:
     build:
