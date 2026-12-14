@@ -11,7 +11,7 @@
 #
 # The web container publishes 127.0.0.1:8088 -> 8080 AND joins the existing reverse-proxy
 # network (${PROXY_NETWORK:-elevate-one_default}) under alias `controltower-web` so the
-# existing nginx container (elevate-one-gateway-1) can proxy https://ontrust.explainara.com
+# existing nginx container (elevate-one-gateway-1) can proxy https://onetrust.explainara.com
 # directly to http://controltower-web:8080.
 
 services:
