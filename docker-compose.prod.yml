@@ -10,7 +10,7 @@
 #   3. docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
 #
 # The web container publishes 127.0.0.1:8088 -> 8080 AND joins the existing reverse-proxy
-# network (${PROXY_NETWORK:-elevate-one_default}) under alias `controltower-web` so the
+# network (${PROXY_NETWORK:-elevate-one_application}) under alias `controltower-web` so the
 # existing nginx container (elevate-one-gateway-1) can proxy https://onetrust.explainara.com
 # directly to http://controltower-web:8080.
 
@@ -43,4 +43,4 @@ services:
 networks:
   proxy_net:
     external: true
-    name: ${PROXY_NETWORK:-elevate-one_default}
+    name: ${PROXY_NETWORK:-elevate-one_application}
