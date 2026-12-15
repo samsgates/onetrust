@@ -5,6 +5,7 @@ import { ConnectEndpoints } from '../components/ConnectEndpoints';
 import { Page } from '../components/Layout';
 import { TraceView } from '../components/TraceView';
 import { SessionsTable } from '../components/SessionView';
+import { QualityGateCard } from '../components/Datasets';
 import { Bar, Card, Combobox, Confirm, CopyButton, Empty, ErrorBox, Field, Loading, Modal, MultiSelect, Pill, StatusPill, Tabs, type SelectOption } from '../components/ui';
 import { del, get, patch, post, qs } from '../lib/api';
 import { categoryLabel, compact, currentPeriod, date, dateTime, money, monthLabel, ms, num, pct, platformLabel, signedMoney, time } from '../lib/format';
@@ -618,10 +619,13 @@ function ChangesTab({ ag }: { ag: any }) {
 function VersionsTab({ ag }: { ag: any }) {
   const v = useApi<any>(`/v1/agents/${ag.agent_id}/versions`);
   return (
+    <div className="stack lg">
+    <QualityGateCard ag={ag} />
     <Card flush title="Versions">
       <div className="table-wrap"><table className="t"><thead><tr><th>Version</th><th>From</th><th>To</th><th>Models</th><th>Tools</th><th>Reason</th><th>By</th></tr></thead>
         <tbody>{(v.data?.items ?? []).map((x: any) => <tr key={x.agent_version_id}><td>v{x.version_no}</td><td>{dateTime(x.valid_from)}</td><td>{x.valid_to ? dateTime(x.valid_to) : <Pill tone="pos">Current</Pill>}</td><td>{(x.model_refs ?? []).join(', ')}</td><td className="small">{(x.tools ?? []).join(', ')}</td><td>{x.change_reason}</td><td>{x.created_by}</td></tr>)}</tbody></table></div>
     </Card>
+    </div>
   );
 }
 

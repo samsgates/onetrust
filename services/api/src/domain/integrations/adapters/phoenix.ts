@@ -4,8 +4,8 @@ import type { Adapter, AdapterContext, ExternalEvaluation } from '../types.js';
 /**
  * Arize Phoenix evaluations import (TEL-09). Reads span annotations (LLM, code and human
  * evaluations) from the customer's own Phoenix, self-hosted or Phoenix Cloud, through its REST
- * API, and stores them as OneTrust annotations on the same traces. Phoenix is licensed under the
- * Elastic License 2.0, so OneTrust connects to a Phoenix the customer runs and never bundles it.
+ * API, and stores them as annotations on the same traces. Phoenix is licensed under the
+ * Elastic License 2.0, so the platform connects to a Phoenix the customer runs and never bundles it.
  *
  * Agents must export the same traces to both (for example through an OpenTelemetry Collector
  * with two exporters) so the trace ids match. Each run rescans the lookback window, because
@@ -44,7 +44,7 @@ export const phoenix: Adapter = {
     { key: 'auth', label: 'Authentication (api_key or none)', required: false, example: 'api_key' },
     { key: 'lookback_hours', label: 'Hours of spans to rescan each run', required: false, example: '24' },
     { key: 'annotation_names', label: 'Only these annotation names (comma separated)', required: false, example: 'correctness,hallucination' },
-    { key: 'agent_id', label: 'Agent for traces OneTrust has not seen (optional)', required: false }
+    { key: 'agent_id', label: 'Agent for traces the platform has not seen (optional)', required: false }
   ],
   async test(ctx) {
     const h = await headers(ctx);

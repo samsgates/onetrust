@@ -134,6 +134,7 @@ export async function agentComplianceBatch(db: Db, agents: any[]): Promise<Map<s
   const changed = new Set((await many(db, `SELECT DISTINCT agent_id FROM change_action WHERE agent_id = ANY($1::uuid[])`, [ids])).map((r: any) => r.agent_id));
   const hitl = new Set((await many(db, `SELECT DISTINCT agent_id FROM hitl_record WHERE agent_id = ANY($1::uuid[]) AND occurred_at > now() - interval '90 days'`, [ids])).map((r: any) => r.agent_id));
   const evaluated = new Set((await many(db, `SELECT DISTINCT agent_id FROM annotation WHERE agent_id = ANY($1::uuid[]) AND source IN ('evaluator','human','import') AND updated_at > now() - interval '90 days'`, [ids])).map((r: any) => r.agent_id));
+  const experimented = new Set((await many(db, `SELECT DISTINCT x.agent_id FROM dataset_experiment x JOIN agent a ON a.agent_id = x.agent_id AND a.current_version_id = x.agent_version_id WHERE x.agent_id = ANY($1::uuid[]) AND x.passed`, [ids])).map((r: any) => r.agent_id));
   const today = isoDate(new Date());
 
   for (const agent of agents) {
@@ -145,6 +146,7 @@ export async function agentComplianceBatch(db: Db, agents: any[]): Promise<Map<s
       change: changed.has(agent.agent_id),
       hitl: hitl.has(agent.agent_id),
       evaluated: evaluated.has(agent.agent_id),
+      experimentPassed: experimented.has(agent.agent_id),
       effectivePolicies: eff
     }, today));
   }

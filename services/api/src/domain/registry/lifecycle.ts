@@ -21,11 +21,15 @@ export interface TransitionFacts {
   identityRevoked: boolean;
   ledgerClosed: boolean;
   reason?: string;
+  /** Quality gate (datasets and experiments): required for this agent, and passed for its current version. */
+  qualityGateRequired?: boolean;
+  qualityGatePassed?: boolean;
 }
 
 interface Rule { from: State[] | '*'; event: TransitionEvent; to: State; guard: (f: TransitionFacts) => string[] }
 
-const none = () => [] as string[];
+const QUALITY_GATE = 'passing experiment for the current version on the regression dataset (quality gate)';
+const qualityGate = (f: TransitionFacts) => (f.qualityGateRequired && !f.qualityGatePassed ? [QUALITY_GATE] : []);
 const needReason = (f: TransitionFacts) => (f.reason && f.reason.trim() ? [] : ['reason']);
 
 export const RULES: Rule[] = [
@@ -36,10 +40,11 @@ export const RULES: Rule[] = [
     guard: (f) => [
       ...((f.actorIsGovernanceApprover ?? f.actorIsApproverOrSecurity) ? [] : ['governance or security role']),
       ...(f.riskTier <= 2 && !f.hasApprovedContract ? ['approved intent contract (required for tier 1 and 2)'] : []),
-      ...(f.policiesBound ? [] : ['policy bundle'])
+      ...(f.policiesBound ? [] : ['policy bundle']),
+      ...qualityGate(f)
     ]
   },
-  { from: ['Approved'], event: 'first_production_run', to: 'Active', guard: none },
+  { from: ['Approved'], event: 'first_production_run', to: 'Active', guard: qualityGate },
   { from: ['Active'], event: 'restrict', to: 'Restricted', guard: needReason },
   { from: ['Restricted'], event: 'lift_restriction', to: 'Active', guard: needReason },
   {

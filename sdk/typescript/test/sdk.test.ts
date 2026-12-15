@@ -66,6 +66,27 @@ describe('ControlPlane', () => {
     expect(JSON.parse(f.mock.calls[0][1].body)).toEqual({ name: 'user_feedback', trace_id: 'ab'.repeat(16), label: 'thumbs_up', user_id: 'u-1' });
     await expect(cp.feedback({ positive: false })).rejects.toThrow(/traceId or sessionId/);
   });
+
+  it('runs an experiment over a dataset and submits outputs in batches', async () => {
+    const examples = [0, 1, 2].map((i) => ({ example_id: `e${i}`, input: `q${i}`, expected_output: 'ok', metadata: {} }));
+    const f = vi.fn()
+      .mockResolvedValueOnce(res({ experiment_id: 'x1', examples }, 201))
+      .mockResolvedValueOnce(res({ recorded: 2 }))
+      .mockResolvedValueOnce(res({ recorded: 1 }))
+      .mockResolvedValueOnce(res({ experiment_id: 'x1', status: 'completed', passed: false }));
+    const cp = new ControlPlane({ url: 'https://api', apiKey: 'sk.c.s', fetch: f });
+    const done = await cp.runExperiment({
+      dataset: 'vpn regression', name: 'v2', agentId: 'a1', evaluators: ['contains_expected', { evaluator: 'pii' }], batch: 2,
+      task: async (ex) => { if (ex.input === 'q1') throw new Error('model timeout'); return ex.input === 'q2' ? { answer: 'ok' } : 'ok'; }
+    });
+    expect(done.passed).toBe(false);
+    expect(f.mock.calls[0][0]).toBe('https://api/v1/datasets/vpn%20regression/experiments');
+    expect(JSON.parse(f.mock.calls[0][1].body)).toMatchObject({ name: 'v2', agent_id: 'a1', source: 'sdk', evaluators: [{ template: 'contains_expected' }, { evaluator: 'pii' }] });
+    const b1 = JSON.parse(f.mock.calls[1][1].body).results;
+    expect(b1.map((r: any) => r.output ?? r.error)).toEqual(['ok', 'Error: model timeout']);
+    expect(JSON.parse(f.mock.calls[2][1].body).results[0].output).toBe('{"answer":"ok"}');
+    expect(f.mock.calls[3][0]).toBe('https://api/v1/dataset-experiments/x1/complete');
+  });
 });
 
 describe('multi-agent delegation', () => {
