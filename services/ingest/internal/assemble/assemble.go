@@ -416,6 +416,11 @@ func (a *Assembler) finalize(t *trace) {
 		sub["sampled"] = sampledFlag
 	}
 	run["root_agent_id"], run["root_run_id"] = agent.AgentID, runID
+	// Every run in the trace belongs to the trace's conversation (session), if it names one.
+	sess, user := traceSession(t.spans)
+	for _, r := range append(append([]map[string]any{run}, subRuns...), standaloneRuns...) {
+		r["session_id"], r["user_id"] = sess, user
+	}
 	run["delegated_cost"], run["sub_agent_runs"] = round6(delegated), len(subRuns)
 	// Record finalized metadata for late-arriving spans.
 	a.mu.Lock()
@@ -735,7 +740,29 @@ func (a *Assembler) buildRun(t *trace, dir *directory.Tenant, agent *directory.A
 		"end_ts_time":     safeTime(end, now),
 		"parent_agent_id": "", "root_agent_id": "", "root_run_id": "", "delegation_depth": 0, "delegated_cost": 0.0, "sub_agent_runs": 0,
 	}
+	run["session_id"], run["user_id"] = traceSession(spans)
 	return run
+}
+
+// traceSession returns the conversation (session) id and end-user id of a trace: the root
+// span's values when it has them, otherwise the first span that names one.
+func traceSession(spans []mapper.Span) (string, string) {
+	byID := make(map[string]bool, len(spans))
+	for i := range spans {
+		byID[spans[i].SpanID] = true
+	}
+	sess, user := "", ""
+	for pass := 0; pass < 2; pass++ {
+		for i := range spans {
+			isRoot := spans[i].ParentSpanID == "" || !byID[spans[i].ParentSpanID]
+			if (pass == 0) != isRoot {
+				continue
+			}
+			sess = firstNonEmpty(sess, spans[i].SessionRef)
+			user = firstNonEmpty(user, spans[i].UserRef)
+		}
+	}
+	return sess, user
 }
 
 // mergeSemconv reports "mixed" when a run uses both legacy and current GenAI names.
@@ -819,6 +846,7 @@ func (a *Assembler) spanRows(tenantID string, agent *directory.Agent, dir *direc
 func (a *Assembler) spanRowsFor(tenantID string, owners []*directory.Agent, runs []string, dir *directory.Tenant, spans []mapper.Span) []any {
 	now := a.Now().UTC()
 	rows := make([]any, 0, len(spans))
+	sess, _ := traceSession(spans)
 	for i, s := range spans {
 		agent, runID := owners[i], runs[i]
 		cost := 0.0
@@ -830,7 +858,7 @@ func (a *Assembler) spanRowsFor(tenantID string, owners []*directory.Agent, runs
 			dur = (s.EndNano - s.StartNano) / 1000
 		}
 		row := map[string]any{"tenant_id": tenantID, "agent_id": agent.AgentID, "trace_id": s.TraceID, "span_id": s.SpanID, "parent_span_id": s.ParentSpanID,
-			"run_id": runID, "name": s.Name, "kind": s.Kind, "operation": s.Operation, "start_ts": ts6(s.StartNano, now), "duration_us": dur,
+			"run_id": runID, "session_id": firstNonEmpty(sess, s.SessionRef), "name": s.Name, "kind": s.Kind, "operation": s.Operation, "start_ts": ts6(s.StartNano, now), "duration_us": dur,
 			"status": s.Status, "status_message": s.StatusMessage, "provider": s.Provider, "model": s.Model, "tool_name": s.Tool,
 			"input_tokens": s.InputTokens, "output_tokens": s.OutputTokens, "cost": round6(cost), "attributes": trimAttrs(s.Attributes, 128),
 			"content_in": "", "content_out": ""}

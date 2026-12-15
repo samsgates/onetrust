@@ -1,9 +1,10 @@
 import { useMemo, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { Bar, Card, Chips, Combobox, Empty, ErrorBox, Loading, Modal, Stat, StatusPill, type SelectOption } from '../components/ui';
 import { LineChart } from '../components/charts';
 import { Page } from '../components/Layout';
-import { TraceView } from '../components/TraceView';
+import { SessionsTable } from '../components/SessionView';
+import { TraceView, traceUrl } from '../components/TraceView';
 import { qs } from '../lib/api';
 import { compact, money, ms, num, pct, platformLabel, time } from '../lib/format';
 import { useApi } from '../lib/useApi';
@@ -15,6 +16,8 @@ export default function Observe() {
   const [agentId, setAgentId] = useState('');
   const [status, setStatus] = useState('');
   const [trace, setTrace] = useState<string | null>(null);
+  const [params, setParams] = useSearchParams();
+  const view = params.get('view') === 'sessions' ? 'sessions' : 'runs';
   const bucket = Number(hours) > 48 ? 'day' : 'hour';
   const allAgents = useApi<any>('/v1/agents?limit=200&sort=name');
   const s = useApi<any>(`/v1/telemetry/summary${qs({ hours, agent_id: agentId || undefined })}`, [hours, agentId]);
@@ -71,18 +74,20 @@ export default function Observe() {
           </table></div>
         )}
       </Card>
-      <Card flush title="Recent runs" actions={<Chips value={status} onChange={setStatus} options={[{ key: '', label: 'All' }, { key: 'ok', label: 'OK' }, { key: 'error', label: 'Errors' }]} />}>
+      <div className="row"><Chips value={view} onChange={(v) => setParams(v === 'runs' ? {} : { view: v })} options={[{ key: 'runs', label: 'Runs' }, { key: 'sessions', label: 'Sessions' }]} /></div>
+      {view === 'sessions' && <SessionsTable hours={hours} agentId={agentId || undefined} />}
+      {view === 'runs' && <Card flush title="Recent runs" actions={<Chips value={status} onChange={setStatus} options={[{ key: '', label: 'All' }, { key: 'ok', label: 'OK' }, { key: 'error', label: 'Errors' }]} />}>
         {!runs.data ? <div style={{ padding: 20 }}><Loading /></div> : runs.data.items.length === 0 ? <Empty>No runs.</Empty> : (
           <div className="table-wrap"><table className="t">
-            <thead><tr><th>Start</th><th>Status</th><th>Model</th><th className="right">Duration</th><th className="right">Tokens</th><th className="right">Tool calls</th><th className="right">Cost</th><th>Outcome</th></tr></thead>
+            <thead><tr><th>Start</th><th>Status</th><th>Model</th><th className="right">Duration</th><th className="right">Tokens</th><th className="right">Tool calls</th><th className="right">Cost</th><th>Outcome</th><th>Session</th></tr></thead>
             <tbody>{runs.data.items.map((r: any) => (
               <tr key={r.run_id} className="clickable" onClick={() => setTrace(r.trace_id)}><td className="mono small">{time(r.start_ts)}</td><td><StatusPill status={r.status === 'ok' ? 'healthy' : 'error'} label={r.status === 'ok' ? 'OK' : r.error_type || 'Error'} /></td>
-                <td className="mono small">{r.model || '—'}</td><td className="right num">{ms(r.duration_ms)}</td><td className="right num">{compact(r.total_tokens)}</td><td className="right num">{num(r.tool_calls)}</td><td className="right num">{money(r.cost, 'USD')}</td><td className="mono small">{r.outcome_ref || '—'}</td></tr>
+                <td className="mono small">{r.model || '—'}</td><td className="right num">{ms(r.duration_ms)}</td><td className="right num">{compact(r.total_tokens)}</td><td className="right num">{num(r.tool_calls)}</td><td className="right num">{money(r.cost, 'USD')}</td><td className="mono small">{r.outcome_ref || '—'}</td><td className="mono small" title={r.session_id || undefined}>{r.session_id ? r.session_id.slice(0, 12) : '—'}</td></tr>
             ))}</tbody>
           </table></div>
         )}
-      </Card>
-      {trace && <Modal wide title="Trace" onClose={() => setTrace(null)}><TraceView traceId={trace} /></Modal>}
+      </Card>}
+      {trace && <Modal wide title="Trace" onClose={() => setTrace(null)}><TraceView traceId={trace} /><div className="row" style={{ marginTop: 8 }}><Link className="btn sm" to={traceUrl(trace)}>Open as page</Link></div></Modal>}
     </Page>
   );
 }

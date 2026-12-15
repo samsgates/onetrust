@@ -50,6 +50,8 @@ Legend: ✅ built and tested · 🟡 built, partial or not load-tested · ⛔ no
 - ✅ TEL-05 attribution or an unattributed bucket; TEL-06 content off by default, redacted capture with expiry when enabled; TEL-07 hourly aggregates via ClickHouse materialized views; TEL-08 deterministic sampling with error runs always kept, aggregates computed before sampling
 - ✅ TEL-03 FOCUS CSV cost import (Azure, AWS, GCP exports), allocation rules, licences; TEL-04 business events API and connectors
 - 🟡 TEL-02 platform activity data where OTLP is absent: the connector framework supports it; only the Microsoft and ServiceNow adapters pull activity.
+- ✅ Span inspector: clicking a span in a trace shows its input and output messages (OpenTelemetry GenAI, OpenAI-style and OpenInference shapes), tool calls, retrieved documents, attributes and the gateway decisions made in the trace. Traces and sessions have shareable pages (`/observe/traces/:id?span=`, `/observe/sessions/:id`) and a JSON download.
+- ✅ Sessions (multi-turn conversations): `session.id`, `gen_ai.conversation.id` and `{brand}.session.id` set `session_id` on runs and spans; each turn stays its own run (the conversation id is no longer used as the run id). `telemetry.sessions` rolls up turns, errors, tokens, cost and quality per session. API `GET /v1/telemetry/sessions`, `GET /v1/telemetry/sessions/:id`, `session_id` filter on `/v1/telemetry/runs`; console Sessions view in Observe and on the agent Telemetry tab.
 - ⛔ TEL-09 evaluation ingestion from Arize, LangSmith, Langfuse (R2).
 
 ### Governance and policy (GOV)
