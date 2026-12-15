@@ -27,6 +27,8 @@ const Inbox = lazy(() => import('./pages/Inbox'));
 const Admin = lazy(() => import('./pages/Admin'));
 const McpServers = lazy(() => import('./pages/McpServers'));
 const McpServerDetail = lazy(() => import('./pages/McpServerDetail'));
+const TraceDetail = lazy(() => import('./pages/TraceDetail').then((m) => ({ default: m.TraceDetail })));
+const SessionDetail = lazy(() => import('./pages/TraceDetail').then((m) => ({ default: m.SessionDetail })));
 
 function Guarded() {
   const { me, ready } = useSession();
@@ -56,6 +58,8 @@ function Routed() {
           <Route path="compliance" element={<Compliance />} />
           <Route path="guardrails" element={<Guardrails />} />
           <Route path="observe" element={<Observe />} />
+          <Route path="observe/traces/:traceId" element={<TraceDetail />} />
+          <Route path="observe/sessions/:sessionId" element={<SessionDetail />} />
           <Route path="cost" element={<Cost />} />
           <Route path="change" element={<Change />} />
           <Route path="portfolio" element={<Portfolio />} />

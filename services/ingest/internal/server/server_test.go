@@ -222,3 +222,56 @@ func TestJSONEncodingAndLateSpans(t *testing.T) {
 		t.Fatalf("runs=%d spans=%d", len(sink.rows["runs"]), len(sink.rows["spans"]))
 	}
 }
+
+// Multi-turn conversations: each turn (trace) is its own run; gen_ai.conversation.id and
+// session.id group the turns into a session instead of collapsing them into one run.
+func TestConversationTurnsAreSeparateRunsInOneSession(t *testing.T) {
+	s, sink, asm, w := setup(t)
+	key := map[string]string{"x-agent-key": "ak_abc12345." + secret}
+	post(t, s.HTTP(), runRequest(11, []*commonpb.KeyValue{str("gen_ai.conversation.id", "conv-42"), str("user.id", "u-7")}, false), key)
+	post(t, s.HTTP(), runRequest(12, []*commonpb.KeyValue{str("gen_ai.conversation.id", "conv-42")}, true), key)
+	post(t, s.HTTP(), runRequest(13, []*commonpb.KeyValue{str("session.id", "other")}, false), key)
+	post(t, s.HTTP(), runRequest(14, nil, false), key)
+	flush(asm, w)
+	runs := sink.rows["runs"]
+	if len(runs) != 4 {
+		t.Fatalf("runs = %d, want one per turn", len(runs))
+	}
+	ids, sess := map[string]bool{}, map[string]int{}
+	for _, r := range runs {
+		ids[r["run_id"].(string)] = true
+		sess[r["session_id"].(string)]++
+		if r["run_id"] == "conv-42" {
+			t.Fatal("conversation id used as run id")
+		}
+		if r["session_id"] == "conv-42" && r["trace_id"] == hex.EncodeToString(id(11, 16)) && r["user_id"] != "u-7" {
+			t.Fatalf("user id = %v", r["user_id"])
+		}
+	}
+	if len(ids) != 4 || sess["conv-42"] != 2 || sess["other"] != 1 || sess[""] != 1 {
+		t.Fatalf("run ids %v sessions %v", ids, sess)
+	}
+	// The error turn keeps its spans, each tagged with the session.
+	n := 0
+	for _, sp := range sink.rows["spans"] {
+		if sp["trace_id"] == hex.EncodeToString(id(12, 16)) {
+			n++
+			if sp["session_id"] != "conv-42" {
+				t.Fatalf("span session = %v", sp["session_id"])
+			}
+		}
+	}
+	if n != 3 {
+		t.Fatalf("spans of error turn = %d", n)
+	}
+}
+
+// An explicit run id still wins over the trace id.
+func TestExplicitRunIDKept(t *testing.T) {
+	s, sink, asm, w := setup(t)
+	post(t, s.HTTP(), runRequest(15, []*commonpb.KeyValue{str("onetrust.run.id", "job-9"), str("gen_ai.conversation.id", "c1")}, false), map[string]string{"x-agent-key": "ak_abc12345." + secret})
+	flush(asm, w)
+	if r := sink.rows["runs"][0]; r["run_id"] != "job-9" || r["session_id"] != "c1" {
+		t.Fatalf("run = %v session = %v", r["run_id"], r["session_id"])
+	}
+}

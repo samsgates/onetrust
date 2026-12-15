@@ -149,3 +149,52 @@ def test_guard_mcp_tool_and_control_plane_registry():
     m, path, body = seen[0]
     assert (m, path) == ("POST", "/v1/mcp-servers")
     assert body["tools"] == [{"name": "search"}, {"name": "create_issue", "operation": "write"}] and body["submit"] is True
+
+
+def test_feedback_sends_thumbs_and_needs_a_target():
+    import json
+    seen = []
+    def h(req):
+        seen.append((req.url.path, json.loads(req.read())))
+        return httpx.Response(201, json={"annotation_id": "a1", "name": "user_feedback", "label": "thumbs_down", "score": 0})
+    cp = ControlPlane("https://api.test", "sk.c.s", client=httpx.Client(transport=httpx.MockTransport(h)))
+    r = cp.feedback(trace_id="ab" * 16, positive=False, comment="wrong account", user_id="u-1")
+    assert r["score"] == 0
+    assert seen[0] == ("/v1/feedback", {"name": "user_feedback", "trace_id": "ab" * 16, "label": "thumbs_down", "comment": "wrong account", "user_id": "u-1"})
+    cp.feedback(session_id="conv-1", score=0.8, name="helpfulness")
+    assert seen[1][1] == {"name": "helpfulness", "session_id": "conv-1", "score": 0.8}
+    with pytest.raises(ValueError):
+        cp.feedback(positive=True)
+
+
+def test_run_experiment_runs_the_task_and_submits_outputs_in_batches():
+    import json
+    seen = []
+    def h(req):
+        body = json.loads(req.read()) if req.content else None
+        seen.append((req.url.path, body))
+        if req.url.path.endswith("/experiments"):
+            return httpx.Response(201, json={"experiment_id": "x1", "examples": [
+                {"example_id": f"e{i}", "input": f"q{i}", "expected_output": "ok", "metadata": {}} for i in range(3)]})
+        if req.url.path.endswith("/results"):
+            return httpx.Response(200, json={"recorded": len(body["results"]), "passed": 0, "results": []})
+        return httpx.Response(200, json={"experiment_id": "x1", "status": "completed", "passed": True, "summary": {"pass_rate": 1}})
+    cp = ControlPlane("https://api.test", "sk.c.s", client=httpx.Client(transport=httpx.MockTransport(h)))
+
+    def task(ex):
+        if ex["input"] == "q1":
+            raise RuntimeError("model timeout")
+        return {"answer": "ok"} if ex["input"] == "q2" else "ok"
+
+    done = cp.run_experiment("vpn regression", task, name="v2", evaluators=["contains_expected", {"evaluator": "pii"}],
+                             agent_id="a1", batch=2)
+    assert done["passed"] is True
+    assert seen[0][0] == "/v1/datasets/vpn regression/experiments"
+    assert seen[0][1]["evaluators"] == [{"template": "contains_expected"}, {"evaluator": "pii"}]
+    assert seen[0][1]["agent_id"] == "a1" and seen[0][1]["source"] == "sdk"
+    batches = [b["results"] for p, b in seen if p.endswith("/results")]
+    assert [len(b) for b in batches] == [2, 1]
+    assert batches[0][0]["output"] == "ok"
+    assert batches[0][1]["error"] == "RuntimeError: model timeout"
+    assert batches[1][0]["output"] == '{"answer": "ok"}'
+    assert seen[-1][0] == "/v1/dataset-experiments/x1/complete"

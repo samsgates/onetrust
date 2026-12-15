@@ -110,6 +110,27 @@ public final class ControlPlane {
         sendEvents(List.of(e));
     }
 
+    /**
+     * End-user feedback on a trace (thumbs up or down). The trace id is the OpenTelemetry trace id (32 hex characters).
+     * With a user id, a user's later vote on the same trace replaces their earlier one.
+     */
+    public Map<String, Object> feedback(String traceId, boolean positive, String comment, String userId) {
+        Map<String, Object> f = new LinkedHashMap<>();
+        f.put("trace_id", traceId);
+        f.put("label", positive ? "thumbs_up" : "thumbs_down");
+        if (comment != null) f.put("comment", comment);
+        if (userId != null) f.put("user_id", userId);
+        return feedback(f);
+    }
+
+    /** Feedback with any fields of POST /v1/feedback: trace_id, span_id, session_id, name, label, score, comment, user_id, agent_id. */
+    public Map<String, Object> feedback(Map<String, Object> body) {
+        if (body == null || (body.get("trace_id") == null && body.get("session_id") == null)) throw new IllegalArgumentException("trace_id or session_id is required");
+        Map<String, Object> b = new LinkedHashMap<>(body);
+        b.putIfAbsent("name", "user_feedback");
+        return parseObject(post("/v1/feedback", b));
+    }
+
     /** Human-in-the-loop time: kind is approval, correction, takeover or review. */
     public void hitl(String personId, String agentId, String kind, double minutes) {
         Map<String, Object> r = new LinkedHashMap<>();

@@ -40,7 +40,10 @@ CREATE TABLE IF NOT EXISTS telemetry.runs
     root_run_id      String DEFAULT '',
     delegation_depth UInt8 DEFAULT 0,                  -- 0 top-level, 1 direct sub-agent, ...
     delegated_cost   Float64 DEFAULT 0,                -- on the root run: cost of all sub-agent runs in the trace
-    sub_agent_runs   UInt16 DEFAULT 0                  -- on the root run: number of sub-agent runs in the trace
+    sub_agent_runs   UInt16 DEFAULT 0,                 -- on the root run: number of sub-agent runs in the trace
+    -- Multi-turn conversations: every turn is its own run; runs of one conversation share a session.
+    session_id       String DEFAULT '',                -- session.id / gen_ai.conversation.id; '' when the agent sends none
+    user_id          String DEFAULT ''                 -- end user (user.id / enduser.id), when the agent sends it
 )
 ENGINE = ReplacingMergeTree(ingested_at)
 PARTITION BY toYYYYMM(start_ts)
@@ -54,6 +57,9 @@ ALTER TABLE telemetry.runs ADD COLUMN IF NOT EXISTS root_run_id String DEFAULT '
 ALTER TABLE telemetry.runs ADD COLUMN IF NOT EXISTS delegation_depth UInt8 DEFAULT 0;
 ALTER TABLE telemetry.runs ADD COLUMN IF NOT EXISTS delegated_cost Float64 DEFAULT 0;
 ALTER TABLE telemetry.runs ADD COLUMN IF NOT EXISTS sub_agent_runs UInt16 DEFAULT 0;
+ALTER TABLE telemetry.runs ADD COLUMN IF NOT EXISTS session_id String DEFAULT '';
+ALTER TABLE telemetry.runs ADD COLUMN IF NOT EXISTS user_id String DEFAULT '';
+ALTER TABLE telemetry.runs ADD INDEX IF NOT EXISTS runs_session_idx session_id TYPE bloom_filter(0.01) GRANULARITY 4;
 
 -- Spans (sampled per agent sampling_rate; error runs are always kept).
 CREATE TABLE IF NOT EXISTS telemetry.spans
@@ -80,12 +86,15 @@ CREATE TABLE IF NOT EXISTS telemetry.spans
     attributes      Map(String, String),
     content_in      String TTL content_expires,        -- only when content capture is enabled for the agent
     content_out     String TTL content_expires,
-    content_expires DateTime('UTC') DEFAULT toDateTime(0)
+    content_expires DateTime('UTC') DEFAULT toDateTime(0),
+    session_id      String DEFAULT ''
 )
 ENGINE = MergeTree
 PARTITION BY toYYYYMMDD(start_ts)
 ORDER BY (tenant_id, agent_id, trace_id, start_ts)
 TTL toDateTime(start_ts) + INTERVAL 30 DAY;
+
+ALTER TABLE telemetry.spans ADD COLUMN IF NOT EXISTS session_id String DEFAULT '';
 
 -- Gateway decisions: one row per (decision, policy) so per-rule statistics are cheap.
 CREATE TABLE IF NOT EXISTS telemetry.guardrail_events
@@ -181,6 +190,36 @@ SELECT tenant_id, root_agent_id, parent_agent_id, agent_id, toStartOfHour(start_
        count() AS runs, countIf(status = 'error') AS errors, sum(total_tokens) AS tokens, sum(cost) AS cost,
        sum(duration_ms) AS duration_sum, max(delegation_depth) AS max_depth
 FROM telemetry.runs WHERE parent_agent_id != '' GROUP BY tenant_id, root_agent_id, parent_agent_id, agent_id, hour;
+
+-- Sessions (multi-turn conversations): one row per (session, agent), rolled up from runs that
+-- carry a session id. Feeds the Sessions views; the turns themselves are the runs.
+CREATE TABLE IF NOT EXISTS telemetry.sessions
+(
+    tenant_id     UUID,
+    agent_id      UUID,
+    session_id    String,
+    first_ts      SimpleAggregateFunction(min, DateTime64(3, 'UTC')),
+    last_ts       SimpleAggregateFunction(max, DateTime64(3, 'UTC')),
+    turns         SimpleAggregateFunction(sum, UInt64),
+    errors        SimpleAggregateFunction(sum, UInt64),
+    tokens        SimpleAggregateFunction(sum, UInt64),
+    cost          SimpleAggregateFunction(sum, Float64),
+    duration_sum  SimpleAggregateFunction(sum, UInt64),
+    quality_sum   SimpleAggregateFunction(sum, Float64),
+    quality_n     SimpleAggregateFunction(sum, UInt64),
+    user_id       SimpleAggregateFunction(max, String)
+)
+ENGINE = AggregatingMergeTree
+PARTITION BY toYYYYMM(first_ts)
+ORDER BY (tenant_id, agent_id, session_id)
+TTL toDateTime(first_ts) + INTERVAL 400 DAY;
+
+CREATE MATERIALIZED VIEW IF NOT EXISTS telemetry.sessions_mv TO telemetry.sessions AS
+SELECT tenant_id, agent_id, session_id, min(start_ts) AS first_ts, max(end_ts) AS last_ts,
+       count() AS turns, countIf(status = 'error') AS errors, sum(total_tokens) AS tokens, sum(cost + delegated_cost) AS cost,
+       sum(duration_ms) AS duration_sum, sum(ifNull(quality_score, 0)) AS quality_sum, countIf(quality_score IS NOT NULL) AS quality_n,
+       max(user_id) AS user_id
+FROM telemetry.runs WHERE session_id != '' AND parent_agent_id = '' GROUP BY tenant_id, agent_id, session_id;
 
 -- MCP tool calls through the gateway: one row per tools/call, allowed or blocked, with the
 -- upstream outcome, latency and the per-call price from the MCP registry.

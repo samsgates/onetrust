@@ -6,6 +6,7 @@ import { openai, anthropic } from './model-providers.js';
 import { focus } from './focus.js';
 import { salesforce } from './salesforce.js';
 import { generic } from './generic.js';
+import { phoenix } from './phoenix.js';
 
 const planned = (kind: string, title: string, vendor: string, category: Adapter['category'], functions: Adapter['functions']): Adapter => ({
   kind, title, vendor, category, maturity: 'planned', functions, scopes: { read: [], act: [] }, configFields: []
@@ -13,7 +14,7 @@ const planned = (kind: string, title: string, vendor: string, category: Adapter[
 
 /** Connector catalogue (FR-INT-01). "planned" entries are listed so tenants see coverage; they cannot run yet. */
 export const ADAPTERS: Adapter[] = [
-  microsoft, servicenow, salesforce, jira, openai, anthropic, focus, generic,
+  microsoft, servicenow, salesforce, jira, openai, anthropic, focus, generic, phoenix,
   planned('azure_foundry', 'Azure AI Foundry', 'Microsoft', 'agent_platform', ['discover', 'telemetry']),
   planned('bedrock_agentcore', 'Amazon Bedrock AgentCore', 'Amazon Web Services', 'agent_platform', ['discover', 'telemetry', 'act']),
   planned('vertex_agent_builder', 'Google Vertex AI Agent Builder', 'Google Cloud', 'agent_platform', ['discover', 'telemetry']),

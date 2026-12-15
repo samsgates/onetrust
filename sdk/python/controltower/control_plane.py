@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
 import os
 import re
-from typing import Any, Iterable
+import time
+from typing import Any, Callable, Iterable
 from urllib.parse import quote
 import uuid
 
@@ -97,6 +99,85 @@ class ControlPlane:
             if v:
                 rec[k] = v
         self._req("POST", "/v1/hitl-records", json={"records": [rec]})
+
+    def feedback(self, *, trace_id: str | None = None, span_id: str | None = None, session_id: str | None = None,
+                 positive: bool | None = None, label: str | None = None, score: float | None = None, comment: str | None = None,
+                 user_id: str | None = None, agent_id: str | None = None, name: str = "user_feedback",
+                 metadata: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Record end-user feedback (thumbs up or down, a label or a score) on a trace, span or session.
+
+        ``positive=True`` sends ``thumbs_up`` and ``False`` sends ``thumbs_down``. With ``user_id`` a user's later
+        vote on the same target replaces their earlier one. The trace id is the OpenTelemetry trace id (32 hex
+        characters) of the agent run, e.g. ``format(span.get_span_context().trace_id, "032x")``.
+        """
+        if not (trace_id or session_id):
+            raise ValueError("trace_id or session_id is required")
+        if positive is not None:
+            label = "thumbs_up" if positive else "thumbs_down"
+        body: dict[str, Any] = {"name": name}
+        for k, v in (("trace_id", trace_id), ("span_id", span_id), ("session_id", session_id), ("label", label), ("score", score),
+                     ("comment", comment), ("user_id", user_id), ("agent_id", agent_id), ("metadata", metadata)):
+            if v is not None:
+                body[k] = v
+        return self._req("POST", "/v1/feedback", json=body)
+
+    # ---- Datasets and experiments ----
+
+    def create_dataset(self, name: str, examples: Iterable[dict[str, Any]] = (), *, description: str = "",
+                       agent_id: str | None = None) -> dict[str, Any]:
+        """Create a dataset. Each example has ``input`` and optional ``expected_output`` and ``metadata``."""
+        return self._req("POST", "/v1/datasets", json={"name": name, "description": description, "agent_id": agent_id,
+                                                         "examples": list(examples)})
+
+    def add_examples(self, dataset: str, examples: Iterable[dict[str, Any]]) -> dict[str, Any]:
+        """Add examples to a dataset (by id or name). Each call makes a new dataset version."""
+        return self._req("POST", f"/v1/datasets/{quote(dataset, safe='')}/examples", json={"examples": list(examples)})
+
+    def run_experiment(self, dataset: str, task: Callable[[dict[str, Any]], Any], *, name: str,
+                       evaluators: Iterable[dict[str, Any] | str] = ("contains_expected",), agent_id: str | None = None,
+                       agent_version: int | None = None, required_pass_rate: float = 0.8,
+                       baseline_experiment_id: str | None = None, source: str = "sdk",
+                       metadata: dict[str, Any] | None = None, batch: int = 100) -> dict[str, Any]:
+        """Run ``task`` over every example of a dataset and let the control plane score the outputs.
+
+        ``task`` gets the example (``input``, ``expected_output``, ``metadata``) and returns the agent's output as
+        text (anything else is sent as JSON). An exception is recorded as a failed example. ``evaluators`` are
+        built-in template names, saved evaluator names (``{"evaluator": "pii"}``) or full specs. Returns the
+        completed experiment, whose ``passed`` says whether it met ``required_pass_rate``; a passing experiment for
+        the agent's current version on its regression dataset satisfies the quality gate.
+        """
+        specs = [{"template": e} if isinstance(e, str) else e for e in evaluators]
+        body: dict[str, Any] = {"name": name, "evaluators": specs, "required_pass_rate": required_pass_rate, "source": source,
+                                "metadata": metadata or {}}
+        for k, v in (("agent_id", agent_id), ("agent_version", agent_version), ("baseline_experiment_id", baseline_experiment_id)):
+            if v is not None:
+                body[k] = v
+        x = self._req("POST", f"/v1/datasets/{quote(dataset, safe='')}/experiments", json=body)
+        pending: list[dict[str, Any]] = []
+
+        def flush() -> None:
+            if pending:
+                self._req("POST", f"/v1/dataset-experiments/{x['experiment_id']}/results", json={"results": pending[:]})
+                pending.clear()
+
+        for ex in x["examples"]:
+            started = time.monotonic()
+            r: dict[str, Any] = {"example_id": ex["example_id"]}
+            try:
+                out = task(ex)
+                r["output"] = out if isinstance(out, str) or out is None else json.dumps(out)
+            except Exception as e:  # noqa: BLE001 - a failing example is a result, not a crash
+                r["error"] = f"{type(e).__name__}: {e}"[:4000]
+            r["latency_ms"] = int((time.monotonic() - started) * 1000)
+            pending.append(r)
+            if len(pending) >= min(max(1, batch), 500):
+                flush()
+        flush()
+        return self._req("POST", f"/v1/dataset-experiments/{x['experiment_id']}/complete")
+
+    def quality_gate(self, agent_id: str) -> dict[str, Any]:
+        """Whether an agent's current version has passed the quality gate."""
+        return self._req("GET", f"/v1/agents/{agent_id}/quality-gate")
 
     def agents(self, q: str | None = None, *, limit: int | None = None) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []

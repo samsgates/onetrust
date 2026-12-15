@@ -169,15 +169,16 @@ export function telemetryRoutes(r: Router) {
 
   // Runs list with filters (FR-TEL-06).
   r.route('GET', '/v1/telemetry/runs', 'telemetry:read', async (ctx) => {
-    const q = ctx.query(windowSchema.extend({ status: z.enum(['ok', 'error']).optional(), model: z.string().optional(), outcome_ref: z.string().optional(), limit: z.coerce.number().int().min(1).max(500).default(50) }));
+    const q = ctx.query(windowSchema.extend({ status: z.enum(['ok', 'error']).optional(), model: z.string().optional(), outcome_ref: z.string().optional(), session_id: z.string().max(256).optional(), limit: z.coerce.number().int().min(1).max(500).default(50) }));
     const ids = await resolveScopedAgents(ctx, q.agent_id);
     const where = [`tenant_id = {tenant_id:UUID}`, `start_ts >= now() - toIntervalHour({hours:UInt32})`];
     if (q.status) where.push(`status = {status:String}`);
     if (q.model) where.push(`model = {model:String}`);
     if (q.outcome_ref) where.push(`outcome_ref = {outcome_ref:String}`);
-    const rows = await telemetry().query<any>(`SELECT run_id, trace_id, agent_id, start_ts, duration_ms, status, error_type, model, total_tokens, cost, tool_calls, outcome_ref, quality_score, sampled
+    if (q.session_id) where.push(`session_id = {session_id:String}`);
+    const rows = await telemetry().query<any>(`SELECT run_id, trace_id, agent_id, start_ts, duration_ms, status, error_type, model, total_tokens, cost, tool_calls, outcome_ref, quality_score, sampled, session_id
       FROM runs FINAL WHERE ${where.join(' AND ')}${agentFilter(ids)} ORDER BY start_ts DESC LIMIT {limit:UInt32}`,
-      { tenant_id: ctx.tenantId, hours: q.hours, agent_ids: ids ?? [], status: q.status ?? '', model: q.model ?? '', outcome_ref: q.outcome_ref ?? '', limit: q.limit });
+      { tenant_id: ctx.tenantId, hours: q.hours, agent_ids: ids ?? [], status: q.status ?? '', model: q.model ?? '', outcome_ref: q.outcome_ref ?? '', session_id: q.session_id ?? '', limit: q.limit });
     return { items: rows };
   });
 
@@ -196,10 +197,22 @@ export function telemetryRoutes(r: Router) {
     }
     for (const a of agents) assertBuAccess(ctx.p, 'telemetry:read', a.bu_id);
     const t0 = spans.length ? parseChTs(spans[0].start_ts) : 0;
+    const traceParams = { tenant_id: ctx.tenantId, trace_id: ctx.params.traceId.toLowerCase() };
+    // Runs of this trace (one per agent in a multi-agent trace) and the gateway decisions made in it.
+    const runs = await telemetry().query<any>(`SELECT run_id, agent_id, session_id, status, error_type, quality_score, start_ts, duration_ms, total_tokens, cost
+      FROM runs FINAL WHERE tenant_id = {tenant_id:UUID} AND trace_id = {trace_id:String} ORDER BY start_ts LIMIT 100`, traceParams);
+    const decisions = await telemetry().query<any>(`SELECT decision_id, max(g.ts) AS decided_at, any(g.agent_id) AS agent_id, any(g.phase) AS phase, any(g.decision) AS decision,
+        argMax(g.policy, (g.rule_decision NOT IN ('allow', ''), g.ts)) AS policy, argMax(g.rule_id, (g.rule_decision NOT IN ('allow', ''), g.ts)) AS rule,
+        argMax(g.reason, (g.rule_decision NOT IN ('allow', ''), g.ts)) AS reason, any(g.mode) AS mode, any(g.model) AS model, any(g.tool) AS tool, any(g.latency_us) AS latency_us
+      FROM (SELECT * FROM guardrail_events WHERE tenant_id = {tenant_id:UUID} AND trace_id = {trace_id:String}) AS g
+      GROUP BY decision_id ORDER BY decided_at LIMIT 500`, traceParams);
     const settings = await ctx.tx((db) => one(db, `SELECT settings FROM tenant WHERE tenant_id = $1`, [ctx.tenantId]));
     const linkTemplates: Record<string, string> = settings?.settings?.trace_link_templates ?? {};
     return {
       trace_id: ctx.params.traceId, agents,
+      session_id: runs.find((x) => x.session_id)?.session_id ?? null,
+      runs: runs.map((x) => ({ ...x, duration_ms: n(x.duration_ms), total_tokens: n(x.total_tokens), cost: n(x.cost) })),
+      decisions: decisions.map((x) => ({ ...x, latency_ms: n(x.latency_us) / 1000 })),
       links: agents.filter((a) => linkTemplates[a.platform]).map((a) => ({
         platform: a.platform,
         url: linkTemplates[a.platform]
@@ -207,6 +220,61 @@ export function telemetryRoutes(r: Router) {
           .replace('{platform_agent_id}', encodeURIComponent(a.platform_agent_id ?? ''))
       })),
       spans: spans.map((s) => ({ ...s, offset_ms: parseChTs(s.start_ts) - t0, duration_ms: n(s.duration_us) / 1000 }))
+    };
+  });
+
+  // Sessions (multi-turn conversations). A session groups the runs (turns) that share a
+  // session.id or gen_ai.conversation.id; the rollup table keeps per-session totals.
+  r.route('GET', '/v1/telemetry/sessions', 'telemetry:read', async (ctx) => {
+    const q = ctx.query(windowSchema.extend({ limit: z.coerce.number().int().min(1).max(500).default(50), status: z.enum(['ok', 'error']).optional(), user_id: z.string().max(256).optional() }));
+    const ids = await resolveScopedAgents(ctx, q.agent_id);
+    const having = [`ended_at >= now() - toIntervalHour({hours:UInt32})`];
+    if (q.status === 'error') having.push('error_turns > 0');
+    if (q.status === 'ok') having.push('error_turns = 0');
+    if (q.user_id) having.push('end_user = {user_id:String}');
+    const rows = await telemetry().query<any>(`SELECT agent_id, session_id, min(first_ts) AS started_at, max(last_ts) AS ended_at, sum(turns) AS turn_count, sum(errors) AS error_turns,
+        sum(tokens) AS total_tokens, sum(cost) AS total_cost, sum(duration_sum) AS total_duration_ms, sum(quality_sum) / nullIf(sum(quality_n), 0) AS quality, max(user_id) AS end_user
+      FROM sessions WHERE tenant_id = {tenant_id:UUID}${agentFilter(ids)}
+      GROUP BY agent_id, session_id HAVING ${having.join(' AND ')} ORDER BY ended_at DESC LIMIT {limit:UInt32}`,
+      { tenant_id: ctx.tenantId, hours: q.hours, agent_ids: ids ?? [], user_id: q.user_id ?? '', limit: q.limit });
+    const names = rows.length ? await ctx.tx((db) => many(db, `SELECT agent_id, name FROM agent WHERE agent_id = ANY($1::uuid[])`, [[...new Set(rows.map((x) => x.agent_id))]])) : [];
+    const byId = new Map(names.map((x: any) => [x.agent_id, x.name]));
+    return {
+      telemetry_available: telemetry().available(),
+      items: rows.map((x) => ({
+        agent_id: x.agent_id, agent_name: byId.get(x.agent_id) ?? null, session_id: x.session_id, user_id: x.end_user || null,
+        started_at: x.started_at, ended_at: x.ended_at, turns: n(x.turn_count), errors: n(x.error_turns), tokens: n(x.total_tokens),
+        cost: Math.round(n(x.total_cost) * 1e6) / 1e6, duration_ms: n(x.total_duration_ms), quality: x.quality === null || x.quality === undefined ? null : n(x.quality)
+      }))
+    };
+  });
+
+  // One session: its turns in order, with the first input and last output of each turn when
+  // content capture is on for the agent (redacted, expiring).
+  r.route('GET', '/v1/telemetry/sessions/:sessionId', 'telemetry:read', async (ctx) => {
+    const sessionId = ctx.params.sessionId;
+    if (!sessionId || sessionId.length > 256) throw badRequest('session id must be 1 to 256 characters');
+    const q = ctx.query(z.object({ agent_id: z.string().uuid().optional() }));
+    const ids = await resolveScopedAgents(ctx, q.agent_id);
+    const params = { tenant_id: ctx.tenantId, session_id: sessionId, agent_ids: ids ?? [] };
+    const turns = await telemetry().query<any>(`SELECT run_id, trace_id, agent_id, start_ts, duration_ms, status, error_type, model, total_tokens, cost, tool_calls, quality_score, sampled, user_id
+      FROM runs FINAL WHERE tenant_id = {tenant_id:UUID} AND session_id = {session_id:String} AND parent_agent_id = ''${agentFilter(ids)} ORDER BY start_ts LIMIT 1000`, params);
+    const content = await telemetry().query<any>(`SELECT run_id, argMinIf(content_in, start_ts, content_in != '') AS turn_input, argMaxIf(content_out, start_ts, content_out != '') AS turn_output
+      FROM spans WHERE tenant_id = {tenant_id:UUID} AND session_id = {session_id:String} AND content_expires > now()${agentFilter(ids)} GROUP BY run_id LIMIT 1000`, params);
+    const byRun = new Map(content.map((c) => [c.run_id, c]));
+    const agentIds = [...new Set(turns.map((t) => t.agent_id))];
+    const agents = agentIds.length ? await ctx.tx((db) => many(db, `SELECT agent_id, name, bu_id FROM agent WHERE agent_id = ANY($1::uuid[])`, [agentIds])) : [];
+    for (const a of agents) assertBuAccess(ctx.p, 'telemetry:read', a.bu_id);
+    const sum = (f: string) => turns.reduce((acc, t) => acc + n(t[f]), 0);
+    return {
+      session_id: sessionId, agents: agents.map((a: any) => ({ agent_id: a.agent_id, name: a.name })),
+      user_id: turns.find((t) => t.user_id)?.user_id ?? null,
+      started_at: turns[0]?.start_ts ?? null, ended_at: turns.at(-1)?.start_ts ?? null,
+      totals: { turns: turns.length, errors: turns.filter((t) => t.status === 'error').length, tokens: sum('total_tokens'), cost: Math.round(sum('cost') * 1e6) / 1e6, duration_ms: sum('duration_ms') },
+      turns: turns.map((t, i) => ({
+        turn: i + 1, ...t, duration_ms: n(t.duration_ms), total_tokens: n(t.total_tokens), cost: n(t.cost), tool_calls: n(t.tool_calls),
+        input: byRun.get(t.run_id)?.turn_input || null, output: byRun.get(t.run_id)?.turn_output || null
+      }))
     };
   });
 

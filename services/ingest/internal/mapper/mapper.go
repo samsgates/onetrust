@@ -21,7 +21,7 @@ import (
 )
 
 // Version identifies this mapping table; it is stored on every run.
-const Version = "genai-map-4"
+const Version = "genai-map-5"
 
 // Names is the attribute lookup table. The prefix "{brand}" is replaced with the brand slug.
 var Names = map[string][]string{
@@ -46,7 +46,11 @@ var Names = map[string][]string{
 	"variant":         {"{brand}.experiment.variant"},
 	"quality":         {"{brand}.quality.score", "gen_ai.evaluation.score.value", "gen_ai.evaluation.score"},
 	"hitl":            {"{brand}.hitl"},
-	"run_id":          {"{brand}.run.id", "gen_ai.conversation.id"},
+	// A run is one unit of work (one trace by default). A session groups the runs of one
+	// multi-turn conversation, so each turn stays a separate run with its own spans.
+	"run_id":     {"{brand}.run.id"},
+	"session_id": {"{brand}.session.id", "session.id", "gen_ai.conversation.id"},
+	"user_id":    {"{brand}.user.id", "user.id", "enduser.id"},
 }
 
 // legacy names, used to report which convention generation a span used.
@@ -68,6 +72,7 @@ type Span struct {
 	Environment, Service          string
 	Platform, Identity, Endpoint  string
 	RunRef                        string
+	SessionRef, UserRef           string
 	Semconv                       string
 	// Multi-agent attribution: OwnAgentRef is an agent id set on the span itself (not inherited
 	// from the resource), ParentAgentRef the delegating agent when the span names it, and
@@ -295,6 +300,8 @@ func (m *Mapper) span(sp *tracepb.Span, a map[string]string, schema string) Span
 	s.Experiment = get("experiment")
 	s.Variant = get("variant")
 	s.RunRef = get("run_id")
+	s.SessionRef = truncateUTF8(get("session_id"), 256)
+	s.UserRef = truncateUTF8(get("user_id"), 256)
 	if q := get("quality"); q != "" {
 		if f, err := strconv.ParseFloat(q, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && math.Abs(f) <= math.MaxFloat32 {
 			s.Quality = &f

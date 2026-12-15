@@ -31,6 +31,12 @@ export async function collectEvidence(db: Db, tenantId: string, agentId: string,
   const guard = telemetry().available() ? await telemetry().query<any>(`SELECT decision, policy, uniqExact(decision_id) AS n FROM guardrail_events WHERE tenant_id = {tenant_id:UUID} AND agent_id = {agent_id:UUID}
       AND toDate(ts) BETWEEN toDate({from:String}) AND toDate({to:String}) GROUP BY decision, policy ORDER BY n DESC LIMIT 100`, { tenant_id: tenantId, agent_id: agentId, from, to }) : [];
   const runs = telemetry().available() ? (await telemetry().query<any>(`SELECT sum(runs) AS runs, sum(errors) AS errors FROM agent_hourly WHERE tenant_id = {tenant_id:UUID} AND agent_id = {agent_id:UUID} AND toDate(hour) BETWEEN toDate({from:String}) AND toDate({to:String})`, { tenant_id: tenantId, agent_id: agentId, from, to }))[0] : null;
+  // Measured quality (accuracy and robustness evidence): evaluator results, reviewer labels and end-user feedback.
+  const quality = await many(db, `SELECT name, source, count(*)::int AS n, round(avg(score)::numeric, 3) AS mean_score
+    FROM annotation WHERE agent_id = $1 AND updated_at::date BETWEEN $2 AND $3 GROUP BY name, source ORDER BY n DESC LIMIT 50`, range);
+  const experiments = await many(db, `SELECT x.name, d.name AS dataset, x.dataset_version, v.version_no AS agent_version, x.passed, round((x.summary->>'pass_rate')::numeric, 3) AS pass_rate, x.required_pass_rate, x.completed_at
+    FROM dataset_experiment x JOIN dataset d ON d.dataset_id = x.dataset_id LEFT JOIN agent_version v ON v.agent_version_id = x.agent_version_id
+    WHERE x.agent_id = $1 AND x.status = 'completed' AND x.completed_at::date BETWEEN $2 AND $3 ORDER BY x.completed_at`, range);
   const compliance = await agentCompliance(db, agent);
   const allPolicies = await many(db, `SELECT p.key, p.name, p.mode, p.scope, pv.version, pv.status, pv.activated_at FROM policy p LEFT JOIN policy_version pv ON pv.policy_id = p.policy_id AND pv.version = p.active_version WHERE p.status = 'active' AND p.mode <> 'off' ORDER BY p.key`);
   const policies = allPolicies.filter((p) => (agent.policy_keys ?? []).includes(p.key) || policyAppliesTo(p.scope, agent)).map(({ scope: _s, ...rest }) => rest);
@@ -39,7 +45,9 @@ export async function collectEvidence(db: Db, tenantId: string, agentId: string,
     agent: { id: agent.agent_id, name: agent.name, platform: agent.platform, category: agent.category, owner: agent.owner_name, business_unit: agent.business_unit, risk_tier: agent.risk_tier,
       risk_score: Number(agent.risk_score), lifecycle_state: agent.lifecycle_state, autonomy_level: agent.autonomy_level, data_classes: agent.data_classes, regulatory: agent.regulatory, recertify_due: agent.recertify_due },
     compliance, policies, transitions, versions, risk_assessments: assessments, contracts, approvals, change_actions: actions, incidents, findings,
-    value: { ...value, currency: contracts.at(-1)?.currency ?? 'USD' }, operations: { runs: Number(runs?.runs ?? 0), errors: Number(runs?.errors ?? 0), guardrail_decisions: guard },
+    value: { ...value, currency: contracts.at(-1)?.currency ?? 'USD' },
+    quality: quality.map((q) => ({ ...q, mean_score: q.mean_score === null ? null : Number(q.mean_score) })),
+    experiments: experiments.map((x) => ({ ...x, pass_rate: x.pass_rate === null ? null : Number(x.pass_rate) })), operations: { runs: Number(runs?.runs ?? 0), errors: Number(runs?.errors ?? 0), guardrail_decisions: guard },
     audit_events: audit
   };
 }
@@ -68,6 +76,10 @@ function renderPdf(ev: any, manifestSha: string): Promise<Buffer> {
     h('Operations and guardrails');
     row('Runs', ev.operations.runs); row('Errors', ev.operations.errors);
     for (const g of ev.operations.guardrail_decisions.slice(0, 20)) doc.text(`${g.policy || 'no policy'}: ${g.decision} x ${g.n}`);
+    h('Measured quality');
+    if (!(ev.quality ?? []).length) doc.text('No evaluations, reviews or user feedback recorded in this period.');
+    for (const q of ev.quality ?? []) doc.text(`${q.name} (${q.source}): ${q.n} result${q.n === 1 ? '' : 's'}${q.mean_score === null ? '' : `, mean score ${q.mean_score}`}`);
+    for (const x of ev.experiments ?? []) doc.text(`Experiment ${x.name}: version ${x.agent_version ?? '?'} on ${x.dataset} v${x.dataset_version}, pass rate ${x.pass_rate} (needs ${x.required_pass_rate}), ${x.passed ? 'passed' : 'failed'}`);
     h('Value'); row('Benefit', ev.value.benefit); row('Cost', ev.value.cost); row('Net value', ev.value.net_value);
     h('Incidents and findings');
     for (const i of ev.incidents) doc.text(`Incident ${new Date(i.opened_at).toISOString().slice(0, 10)} ${i.severity}: ${i.summary}${i.root_cause ? `. Root cause: ${i.root_cause}` : ''}`);

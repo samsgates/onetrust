@@ -89,6 +89,76 @@ export class ControlPlane {
     }
   }
 
+  /**
+   * End-user feedback (thumbs up or down, a label or a score) on a trace, span or session. `positive: true`
+   * sends `thumbs_up`. With `userId` a user's later vote on the same target replaces their earlier one.
+   */
+  async feedback(f: Feedback): Promise<{ annotation_id: string; name: string; label: string | null; score: number | null }> {
+    if (!f.traceId && !f.sessionId) throw new Error('traceId or sessionId is required');
+    const label = f.positive === undefined ? f.label : f.positive ? 'thumbs_up' : 'thumbs_down';
+    const body: Record<string, unknown> = { name: f.name ?? 'user_feedback' };
+    const put = (k: string, v: unknown) => { if (v !== undefined && v !== null) body[k] = v; };
+    put('trace_id', f.traceId); put('span_id', f.spanId); put('session_id', f.sessionId); put('label', label); put('score', f.score);
+    put('comment', f.comment); put('user_id', f.userId); put('agent_id', f.agentId); put('metadata', f.metadata);
+    return this.request('POST', '/v1/feedback', body);
+  }
+
+  // ---- Datasets and experiments ----
+
+  /** Create a dataset. Each example has `input` and optional `expected_output` and `metadata`. */
+  async createDataset(d: { name: string; description?: string; agentId?: string; examples?: DatasetExample[] }): Promise<any> {
+    return this.request('POST', '/v1/datasets', { name: d.name, description: d.description ?? '', agent_id: d.agentId ?? null, examples: d.examples ?? [] });
+  }
+
+  /** Add examples to a dataset (by id or name). Each call makes a new dataset version. */
+  async addExamples(dataset: string, examples: DatasetExample[]): Promise<any> {
+    return this.request('POST', `/v1/datasets/${encodeURIComponent(dataset)}/examples`, { examples });
+  }
+
+  /**
+   * Run `task` over every example of a dataset and let the control plane score the outputs. `task` returns the
+   * agent's output (non-strings are sent as JSON); a thrown error is recorded as a failed example. Evaluators are
+   * built-in template names, `{ evaluator: 'saved name' }` or full specs. Resolves to the completed experiment,
+   * whose `passed` says whether it met `requiredPassRate`.
+   */
+  async runExperiment(o: ExperimentRun): Promise<any> {
+    const body: Record<string, unknown> = {
+      name: o.name, evaluators: (o.evaluators ?? ['contains_expected']).map((e) => (typeof e === 'string' ? { template: e } : e)),
+      required_pass_rate: o.requiredPassRate ?? 0.8, source: o.source ?? 'sdk', metadata: o.metadata ?? {}
+    };
+    if (o.agentId) body.agent_id = o.agentId;
+    if (o.agentVersion) body.agent_version = o.agentVersion;
+    if (o.baselineExperimentId) body.baseline_experiment_id = o.baselineExperimentId;
+    const x = await this.request('POST', `/v1/datasets/${encodeURIComponent(o.dataset)}/experiments`, body);
+    const size = Math.min(Math.max(1, o.batch ?? 100), 500);
+    let pending: Record<string, unknown>[] = [];
+    const flush = async () => {
+      if (!pending.length) return;
+      const results = pending; pending = [];
+      await this.request('POST', `/v1/dataset-experiments/${x.experiment_id}/results`, { results });
+    };
+    for (const ex of x.examples) {
+      const started = Date.now();
+      const r: Record<string, unknown> = { example_id: ex.example_id };
+      try {
+        const out = await o.task(ex);
+        r.output = typeof out === 'string' || out === null || out === undefined ? out ?? null : JSON.stringify(out);
+      } catch (e) {
+        r.error = `${(e as Error)?.name ?? 'Error'}: ${(e as Error)?.message ?? String(e)}`.slice(0, 4000);
+      }
+      r.latency_ms = Date.now() - started;
+      pending.push(r);
+      if (pending.length >= size) await flush();
+    }
+    await flush();
+    return this.request('POST', `/v1/dataset-experiments/${x.experiment_id}/complete`);
+  }
+
+  /** Whether an agent's current version has passed the quality gate. */
+  async qualityGate(agentId: string): Promise<{ required: boolean; passed: boolean; reason: string; [k: string]: unknown }> {
+    return this.request('GET', `/v1/agents/${encodeURIComponent(agentId)}/quality-gate`);
+  }
+
   // ---- MCP server registry ----
 
   /** Registered MCP servers, optionally filtered by status (Discovered, Intake, Approved, Restricted, Suspended, Rejected, Retired). */
@@ -110,6 +180,18 @@ export class ControlPlane {
   async mcpUsage(id: string, hours = 168): Promise<any> {
     return this.request('GET', `/v1/mcp-servers/${encodeURIComponent(id)}/usage?hours=${hours}`);
   }
+}
+
+export interface DatasetExample { input: string | Record<string, unknown>; expected_output?: string | Record<string, unknown> | null; metadata?: Record<string, unknown> }
+export interface ExperimentExample { example_id: string; input: string; expected_output: string | null; metadata: Record<string, unknown> }
+export interface ExperimentRun {
+  dataset: string; name: string; task: (example: ExperimentExample) => unknown | Promise<unknown>;
+  evaluators?: (string | Record<string, unknown>)[]; agentId?: string; agentVersion?: number; requiredPassRate?: number;
+  baselineExperimentId?: string; source?: 'sdk' | 'ci' | 'api'; metadata?: Record<string, unknown>; batch?: number;
+}
+export interface Feedback {
+  traceId?: string; spanId?: string; sessionId?: string; positive?: boolean; label?: string; score?: number; comment?: string;
+  userId?: string; agentId?: string; name?: string; metadata?: Record<string, unknown>;
 }
 
 export interface McpToolInput {

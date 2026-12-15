@@ -97,6 +97,24 @@ public sealed class ControlPlane : IDisposable
         }
     }
 
+    /// <summary>
+    /// End-user feedback (thumbs up or down, a label or a score) on a trace, span or session. The trace id is the
+    /// OpenTelemetry trace id (32 hex characters). With a user id, a user's later vote replaces their earlier one.
+    /// </summary>
+    public async Task<JsonElement> FeedbackAsync(string? traceId = null, bool? positive = null, string? comment = null, string? userId = null,
+        string? sessionId = null, string? spanId = null, string? label = null, double? score = null, string name = "user_feedback",
+        string? agentId = null, CancellationToken ct = default)
+    {
+        if (string.IsNullOrEmpty(traceId) && string.IsNullOrEmpty(sessionId)) throw new ArgumentException("traceId or sessionId is required");
+        var body = new Dictionary<string, object?> { ["name"] = name };
+        if (positive is not null) label = positive.Value ? "thumbs_up" : "thumbs_down";
+        void Put(string k, object? v) { if (v is not null) body[k] = v; }
+        Put("trace_id", traceId); Put("span_id", spanId); Put("session_id", sessionId); Put("label", label); Put("score", score);
+        Put("comment", comment); Put("user_id", userId); Put("agent_id", agentId);
+        using var doc = JsonDocument.Parse(await SendAsync(HttpMethod.Post, "/v1/feedback", body, ct).ConfigureAwait(false));
+        return doc.RootElement.Clone();
+    }
+
     /// <summary>Registered MCP servers, optionally filtered by status.</summary>
     public async Task<JsonElement> McpServersAsync(string? status = null, CancellationToken ct = default)
     {

@@ -41,6 +41,7 @@ class GatewayTest {
             if (path.equals("/v1/decide")) out = decideAnswers.isEmpty() ? "{\"decision\":\"allow\",\"decision_id\":\"d0\",\"reasons\":[]}" : decideAnswers.poll();
             else if (path.startsWith("/v1/holds/")) out = "{\"status\":\"" + (holdAnswers.isEmpty() ? "pending" : holdAnswers.poll()) + "\"}";
             else if (path.equals("/v1/events") || path.equals("/v1/hitl-records")) { out = "{\"accepted\":1}"; code = 202; }
+            else if (path.equals("/v1/feedback")) { out = "{\"annotation_id\":\"a1\",\"score\":0}"; code = 201; }
             else { out = "{}"; code = 404; }
             if (out.startsWith("!")) { code = Integer.parseInt(out.substring(1, 4)); out = out.substring(4); }
             byte[] b = out.getBytes(StandardCharsets.UTF_8);
@@ -153,6 +154,9 @@ class GatewayTest {
         assertTrue(bodies.get(0).startsWith("/v1/events ") && bodies.get(0).contains("\"outcome_ref\":\"run-1\""), bodies.get(0));
         assertTrue(bodies.get(1).startsWith("/v1/hitl-records ") && bodies.get(1).contains("\"kind\":\"review\""), bodies.get(1));
         assertEquals("null|Bearer sk.c.s", keys.get(0));
+        cp.feedback("ab".repeat(16), false, "wrong account", "u-1");
+        assertTrue(bodies.get(2).startsWith("/v1/feedback ") && bodies.get(2).contains("\"label\":\"thumbs_down\"") && bodies.get(2).contains("\"user_id\":\"u-1\""), bodies.get(2));
+        assertThrows(IllegalArgumentException.class, () -> cp.feedback(Map.of("label", "thumbs_up")));
     }
 
     @Test

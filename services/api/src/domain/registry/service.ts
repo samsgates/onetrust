@@ -197,7 +197,23 @@ export async function updateAgent(db: Db, tenantId: string, id: string, patch: P
     if (k === 'prompt_hash' || k === 'permissions') return true;
     return canonicalJson([...((patch as any)[k] ?? [])].sort()) !== canonicalJson([...(before[k] ?? [])].sort());
   });
-  if (versionedChange) await createVersion(db, tenantId, after, patch, 'model, prompt, tools, permissions or policies changed', actor.id);
+  if (versionedChange) {
+    const v = await createVersion(db, tenantId, after, patch, 'model, prompt, tools, permissions or policies changed', actor.id);
+    // A live agent that changed version must prove the new version on its regression dataset.
+    if (['Active', 'Restricted'].includes(after.lifecycle_state)) {
+      const { qualityGate } = await import('../quality/experiments.js');
+      const gate = await qualityGate(db, { ...after, current_version_id: v.agent_version_id });
+      if (gate.required && !gate.passed) {
+        const { raiseFinding } = await import('../change/findings.js');
+        await raiseFinding(db, tenantId, {
+          agent_id: after.agent_id, type: 'quality_drift', severity: after.risk_tier <= 2 ? 'high' : 'medium',
+          title: `${after.name} version ${v.version_no} is live without a passing experiment`,
+          detail: `${gate.reason}. Run the regression dataset against version ${v.version_no}.`,
+          metrics: { version_no: v.version_no, dataset_id: gate.dataset_id }, dedupe: `quality_gate:${after.agent_id}:${v.version_no}`
+        });
+      }
+    }
+  }
   if (patch.tools || patch.models) await syncDependencies(db, tenantId, after.agent_id, after.tools, after.models);
   if (patch.members !== undefined) await setMembers(db, tenantId, after.agent_id, patch.members, actor);
   await audit(db, tenantId, actor, { action: 'agent.updated', subjectType: 'agent', subjectId: before.agent_id, before, after });
@@ -248,8 +264,16 @@ export async function transitionAgent(db: Db, tenantId: string, id: string, opts
     rootCauseRecorded: !!(await one(db, `SELECT 1 FROM incident WHERE agent_id = $1 AND root_cause IS NOT NULL AND opened_at > now() - interval '90 days'`, [a.agent_id])) || !!(opts.reason && opts.reason.toLowerCase().startsWith('root cause:')),
     identityRevoked: !!(await one(db, `SELECT 1 FROM change_action WHERE agent_id = $1 AND action_type IN ('revoke_identity','retire','kill') AND state IN ('executed','verified')`, [a.agent_id])) || a.platform === 'custom',
     ledgerClosed: !(await one(db, `SELECT 1 FROM intent_contract WHERE agent_id = $1 AND status IN ('approved','in_review','draft')`, [a.agent_id])),
-    reason: opts.reason
+    reason: opts.reason,
+    qualityGateRequired: false,
+    qualityGatePassed: true
   };
+  if (event === 'approval_granted' || event === 'first_production_run') {
+    const { qualityGate } = await import('../quality/experiments.js');
+    const gate = await qualityGate(db, a);
+    facts.qualityGateRequired = gate.required;
+    facts.qualityGatePassed = gate.passed;
+  }
   const res = evaluateTransition(from, event, facts);
   if (!res.ok) throw guardFailed(res.message, res.missing);
   const extra = res.to === 'Retired' ? ', retired_at = now()' : res.to === 'Active' && !a.first_run_at ? ', first_run_at = now()' : '';
