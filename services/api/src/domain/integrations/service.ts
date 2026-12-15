@@ -66,6 +66,15 @@ export async function runConnector(db: Db, tenantId: string, connectorId: string
         hwm = out.highWaterMark;
       }
       result = { objects, records_read: read, records_written: written };
+    } else if (fn === 'evaluations') {
+      if (!adapter.evaluations) throw badRequest(`${adapter.title} has no evaluations function`);
+      const out = await adapter.evaluations({ ...ctx, highWaterMark: hwm });
+      read = out.records.length;
+      const { importAnnotations } = await import('../quality/service.js');
+      const res = await importAnnotations(db, tenantId, c.kind, out.records, c.config?.agent_id ?? null);
+      written = res.written;
+      hwm = out.highWaterMark;
+      result = { records_read: read, records_written: written, unmatched_traces: res.unmatched, skipped: res.skipped };
     } else if (fn === 'discover') {
       if (!adapter.discover) throw badRequest(`${adapter.title} has no discovery function`);
       const agents = await adapter.discover(ctx);

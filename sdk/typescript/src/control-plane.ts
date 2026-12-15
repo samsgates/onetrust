@@ -89,6 +89,20 @@ export class ControlPlane {
     }
   }
 
+  /**
+   * End-user feedback (thumbs up or down, a label or a score) on a trace, span or session. `positive: true`
+   * sends `thumbs_up`. With `userId` a user's later vote on the same target replaces their earlier one.
+   */
+  async feedback(f: Feedback): Promise<{ annotation_id: string; name: string; label: string | null; score: number | null }> {
+    if (!f.traceId && !f.sessionId) throw new Error('traceId or sessionId is required');
+    const label = f.positive === undefined ? f.label : f.positive ? 'thumbs_up' : 'thumbs_down';
+    const body: Record<string, unknown> = { name: f.name ?? 'user_feedback' };
+    const put = (k: string, v: unknown) => { if (v !== undefined && v !== null) body[k] = v; };
+    put('trace_id', f.traceId); put('span_id', f.spanId); put('session_id', f.sessionId); put('label', label); put('score', f.score);
+    put('comment', f.comment); put('user_id', f.userId); put('agent_id', f.agentId); put('metadata', f.metadata);
+    return this.request('POST', '/v1/feedback', body);
+  }
+
   // ---- MCP server registry ----
 
   /** Registered MCP servers, optionally filtered by status (Discovered, Intake, Approved, Restricted, Suspended, Rejected, Retired). */
@@ -110,6 +124,11 @@ export class ControlPlane {
   async mcpUsage(id: string, hours = 168): Promise<any> {
     return this.request('GET', `/v1/mcp-servers/${encodeURIComponent(id)}/usage?hours=${hours}`);
   }
+}
+
+export interface Feedback {
+  traceId?: string; spanId?: string; sessionId?: string; positive?: boolean; label?: string; score?: number; comment?: string;
+  userId?: string; agentId?: string; name?: string; metadata?: Record<string, unknown>;
 }
 
 export interface McpToolInput {

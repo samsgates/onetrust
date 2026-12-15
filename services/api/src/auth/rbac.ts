@@ -25,7 +25,9 @@ export const PERMISSIONS = [
   'connectors:read', 'connectors:write', 'connectors:act_scope',
   'approvals:read', 'approvals:decide',
   'admin:users', 'admin:tenant', 'admin:clients', 'admin:webhooks',
-  'audit:read', 'notifications:read', 'scim:provision'
+  'audit:read', 'notifications:read', 'scim:provision',
+  // Quality: reviewer annotations, evaluators (live scoring), datasets and experiments.
+  'annotations:write', 'evaluators:write', 'datasets:write'
 ] as const;
 export type Permission = (typeof PERMISSIONS)[number];
 
@@ -43,19 +45,20 @@ export const ROLE_PERMISSIONS: Record<Role, Permission[]> = {
     'intake:submit', 'intake:review', 'intake:approve', 'intake:cohorts', 'policies:write', 'policies:activate',
     'access:write', 'risk:assess', 'risk:override', 'compliance:write', 'evidence:generate', 'contracts:write',
     'findings:write', 'recommendations:decide', 'actions:create', 'actions:approve', 'portfolio:write',
-    'approvals:decide', 'audit:read'
+    'approvals:decide', 'audit:read', 'annotations:write', 'evaluators:write', 'datasets:write'
   ],
   security_analyst: [
     ...READ_ALL, 'agents:transition', 'agents:keys', 'mcp:approve', 'access:write', 'risk:assess', 'intake:review',
-    'findings:write', 'actions:create', 'actions:approve', 'killswitch:execute', 'approvals:decide', 'audit:read'
+    'findings:write', 'actions:create', 'actions:approve', 'killswitch:execute', 'approvals:decide', 'audit:read', 'annotations:write'
   ],
   business_owner: [
     ...READ_ALL, 'agents:write', 'agents:transition', 'intake:submit', 'intake:review', 'contracts:write',
-    'recommendations:decide', 'actions:create', 'actions:approve', 'approvals:decide', 'events:ingest'
+    'recommendations:decide', 'actions:create', 'actions:approve', 'approvals:decide', 'events:ingest', 'annotations:write'
   ],
   agent_owner: [
     ...READ_ALL, 'agents:write', 'agents:transition', 'agents:keys', 'mcp:write', 'intake:submit', 'contracts:write',
-    'recommendations:decide', 'actions:create', 'actions:approve', 'approvals:decide', 'risk:assess', 'experiments:write'
+    'recommendations:decide', 'actions:create', 'actions:approve', 'approvals:decide', 'risk:assess', 'experiments:write',
+    'annotations:write', 'evaluators:write', 'datasets:write'
   ],
   finops_analyst: [
     ...READ_ALL, 'ledger:write', 'ledger:close', 'ledger:export', 'contracts:approve_finance', 'costs:write',
@@ -63,7 +66,7 @@ export const ROLE_PERMISSIONS: Record<Role, Permission[]> = {
   ],
   platform_engineer: [
     ...READ_ALL, 'agents:write', 'agents:import', 'agents:keys', 'discovery:run', 'discovery:resolve', 'mcp:write',
-    'connectors:write', 'events:ingest', 'costs:write', 'experiments:write', 'intake:submit'
+    'connectors:write', 'events:ingest', 'costs:write', 'experiments:write', 'intake:submit', 'evaluators:write', 'datasets:write'
   ],
   auditor: [...READ_ALL, 'audit:read', 'evidence:generate', 'ledger:export'],
   viewer: ['agents:read', 'mcp:read', 'ledger:read', 'portfolio:read', 'contracts:read', 'notifications:read', 'telemetry:read']

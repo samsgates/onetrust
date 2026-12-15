@@ -4,6 +4,7 @@ import { Bar, Card, Chips, Combobox, Empty, ErrorBox, Loading, Modal, Stat, Stat
 import { LineChart } from '../components/charts';
 import { Page } from '../components/Layout';
 import { SessionsTable } from '../components/SessionView';
+import { QualityPanel } from '../components/Quality';
 import { TraceView, traceUrl } from '../components/TraceView';
 import { qs } from '../lib/api';
 import { compact, money, ms, num, pct, platformLabel, time } from '../lib/format';
@@ -17,7 +18,7 @@ export default function Observe() {
   const [status, setStatus] = useState('');
   const [trace, setTrace] = useState<string | null>(null);
   const [params, setParams] = useSearchParams();
-  const view = params.get('view') === 'sessions' ? 'sessions' : 'runs';
+  const view = params.get('view') === 'sessions' ? 'sessions' : params.get('view') === 'quality' ? 'quality' : 'runs';
   const bucket = Number(hours) > 48 ? 'day' : 'hour';
   const allAgents = useApi<any>('/v1/agents?limit=200&sort=name');
   const s = useApi<any>(`/v1/telemetry/summary${qs({ hours, agent_id: agentId || undefined })}`, [hours, agentId]);
@@ -74,7 +75,8 @@ export default function Observe() {
           </table></div>
         )}
       </Card>
-      <div className="row"><Chips value={view} onChange={(v) => setParams(v === 'runs' ? {} : { view: v })} options={[{ key: 'runs', label: 'Runs' }, { key: 'sessions', label: 'Sessions' }]} /></div>
+      <div className="row"><Chips value={view} onChange={(v) => setParams(v === 'runs' ? {} : { view: v })} options={[{ key: 'runs', label: 'Runs' }, { key: 'sessions', label: 'Sessions' }, { key: 'quality', label: 'Quality' }]} /></div>
+      {view === 'quality' && <QualityPanel hours={hours} agentId={agentId || undefined} />}
       {view === 'sessions' && <SessionsTable hours={hours} agentId={agentId || undefined} />}
       {view === 'runs' && <Card flush title="Recent runs" actions={<Chips value={status} onChange={setStatus} options={[{ key: '', label: 'All' }, { key: 'ok', label: 'OK' }, { key: 'error', label: 'Errors' }]} />}>
         {!runs.data ? <div style={{ padding: 20 }}><Loading /></div> : runs.data.items.length === 0 ? <Empty>No runs.</Empty> : (

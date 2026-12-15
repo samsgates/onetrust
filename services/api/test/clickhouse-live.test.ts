@@ -91,4 +91,27 @@ d('telemetry routes against ClickHouse', () => {
     const runs = await api.get(`/v1/telemetry/runs?hours=24&session_id=${session}`);
     expect(runs.body.items).toHaveLength(2);
   });
+
+  it('scores traces and sessions live with evaluators reading ClickHouse', async () => {
+    const { runEvaluator } = await import('../src/domain/quality/service.js');
+    const trace = (await api.post('/v1/evaluators', { name: 'ok-runs', kind: 'builtin', template: 'error_free', sample_rate: 1, delay_seconds: 0 })).body;
+    const pii = (await api.post('/v1/evaluators', { name: 'pii-live', kind: 'builtin', template: 'pii_leak', sample_rate: 1, delay_seconds: 0, agent_ids: [agentId] })).body;
+    const sess = (await api.post('/v1/evaluators', { name: 'session-ok', kind: 'builtin', template: 'error_free', target: 'session', sample_rate: 1, delay_seconds: 0 })).body;
+    const a = await pool.withTenant(tenantId, (db) => runEvaluator(db, tenantId, trace));
+    expect(a).toMatchObject({ examined: 2, evaluated: 2, failed: 0 });
+    const b = await pool.withTenant(tenantId, (db) => runEvaluator(db, tenantId, pii));
+    expect(b).toMatchObject({ evaluated: 1, skipped: 1 });
+    const c = await pool.withTenant(tenantId, (db) => runEvaluator(db, tenantId, sess));
+    expect(c).toMatchObject({ evaluated: 1 });
+    const ann = await api.get(`/v1/annotations?session_id=${session}&name=session-ok`);
+    expect(ann.body.items[0]).toMatchObject({ score: 0.5, agent_id: agentId });
+    const t = await api.get(`/v1/annotations?trace_id=${traces[1]}&name=ok-runs`);
+    expect(t.body.items[0]).toMatchObject({ label: 'error' });
+    // Feedback on a trace finds the agent through ClickHouse.
+    const fb = await api.post('/v1/feedback', { trace_id: traces[0], label: 'thumbs_up' });
+    expect(fb.status).toBe(201);
+    const q = await api.get(`/v1/quality/review-queue?agent_id=${agentId}`);
+    expect(q.status).toBe(200);
+    expect(q.body.items.map((x: any) => x.trace_id)).toEqual([traces[1], traces[0]]);
+  });
 });

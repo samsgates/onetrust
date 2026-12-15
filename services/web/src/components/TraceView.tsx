@@ -4,6 +4,7 @@ import { compact, ms, num, time } from '../lib/format';
 import { parseMessages, retrievalDocuments, type ChatMessage } from '../lib/messages';
 import { useApi } from '../lib/useApi';
 import { Card, CopyButton, ErrorBox, Loading, Pill, StatusPill, Tabs } from './ui';
+import { Annotations } from './Annotations';
 
 /** Save a JSON value as a file download (trace and session exports). */
 export function downloadJson(filename: string, value: unknown) {
@@ -69,7 +70,10 @@ export function TraceView({ traceId, title, initialSpan, extra }: { traceId: str
               </div>
             ))}
           </div>
-          {span && <SpanDetail span={span} decisions={t.data?.decisions ?? []} extra={extra?.({ trace: t.data, span })} />}
+          {span && <SpanDetail span={span} decisions={t.data?.decisions ?? []} extra={<>
+            <Annotations traceId={traceId} spanId={span.span_id} agentId={span.agent_id && span.agent_id !== '00000000-0000-0000-0000-000000000000' ? span.agent_id : undefined} />
+            {extra?.({ trace: t.data, span })}
+          </>} />}
           {spans.some((s) => s.content_in || s.content_out) && <p className="small muted">Content capture is on for this agent; content shown here is redacted and expires per the agent's retention.</p>}
         </div>
       )}

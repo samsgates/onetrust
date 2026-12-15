@@ -56,6 +56,16 @@ describe('ControlPlane', () => {
     expect(f).toHaveBeenCalledTimes(3);
     expect(f.mock.calls[0][1].headers.authorization).toBe('Bearer sk.c.s');
   });
+
+  it('sends end-user feedback', async () => {
+    const f = vi.fn().mockResolvedValue(res({ annotation_id: 'a', name: 'user_feedback', label: 'thumbs_up', score: 1 }, 201));
+    const cp = new ControlPlane({ url: 'https://api', apiKey: 'sk.c.s', fetch: f });
+    const r = await cp.feedback({ traceId: 'ab'.repeat(16), positive: true, userId: 'u-1' });
+    expect(r.score).toBe(1);
+    expect(f.mock.calls[0][0]).toBe('https://api/v1/feedback');
+    expect(JSON.parse(f.mock.calls[0][1].body)).toEqual({ name: 'user_feedback', trace_id: 'ab'.repeat(16), label: 'thumbs_up', user_id: 'u-1' });
+    await expect(cp.feedback({ positive: false })).rejects.toThrow(/traceId or sessionId/);
+  });
 });
 
 describe('multi-agent delegation', () => {

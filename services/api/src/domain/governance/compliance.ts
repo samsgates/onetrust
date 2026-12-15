@@ -55,6 +55,10 @@ interface AgentEvidenceFacts {
   contract: boolean;
   change: boolean;
   hitl: boolean;
+  /** Evaluator results or reviewer labels in the last 90 days (live scoring, reviews, imported evaluations). */
+  evaluated?: boolean;
+  /** A passed dataset experiment for the agent's current version. */
+  experimentPassed?: boolean;
   effectivePolicies: Set<string>;
 }
 
@@ -67,7 +71,7 @@ function evaluateAgentControls(agent: any, mappings: any[], f: AgentEvidenceFact
   const recert = !!agent.last_recertified_at && (!recertDue || recertDue >= today);
   const disclosure = !!agent.custom_attributes?.disclosure_text || f.effectivePolicies.has('disclosure-check');
   const modelCard = !!agent.custom_attributes?.model_card_url;
-  const evaluation = !!agent.custom_attributes?.evaluation_ref || agent.integration_depth === 'D4';
+  const evaluation = !!agent.custom_attributes?.evaluation_ref || agent.integration_depth === 'D4' || !!f.evaluated || !!f.experimentPassed;
 
   const out: ControlStatus[] = [];
   for (const m of mappings) {
@@ -129,6 +133,7 @@ export async function agentComplianceBatch(db: Db, agents: any[]): Promise<Map<s
   const contracted = new Set((await many(db, `SELECT DISTINCT agent_id FROM intent_contract WHERE agent_id = ANY($1::uuid[]) AND status = 'approved'`, [ids])).map((r: any) => r.agent_id));
   const changed = new Set((await many(db, `SELECT DISTINCT agent_id FROM change_action WHERE agent_id = ANY($1::uuid[])`, [ids])).map((r: any) => r.agent_id));
   const hitl = new Set((await many(db, `SELECT DISTINCT agent_id FROM hitl_record WHERE agent_id = ANY($1::uuid[]) AND occurred_at > now() - interval '90 days'`, [ids])).map((r: any) => r.agent_id));
+  const evaluated = new Set((await many(db, `SELECT DISTINCT agent_id FROM annotation WHERE agent_id = ANY($1::uuid[]) AND source IN ('evaluator','human','import') AND updated_at > now() - interval '90 days'`, [ids])).map((r: any) => r.agent_id));
   const today = isoDate(new Date());
 
   for (const agent of agents) {
@@ -139,6 +144,7 @@ export async function agentComplianceBatch(db: Db, agents: any[]): Promise<Map<s
       contract: contracted.has(agent.agent_id),
       change: changed.has(agent.agent_id),
       hitl: hitl.has(agent.agent_id),
+      evaluated: evaluated.has(agent.agent_id),
       effectivePolicies: eff
     }, today));
   }

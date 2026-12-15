@@ -37,6 +37,22 @@ export const HANDLERS: Record<string, Handler> = {
     return { contracts: contracts.length, days: out };
   },
   'costs.reallocate': async (db) => reallocate(db),
+  // Live scoring: every enabled evaluator (or one) scores traces and sessions finished since its watermark.
+  'evaluations.run': async (db, t, p) => {
+    const { runEvaluator } = await import('../domain/quality/service.js');
+    const evs = await many(db, p?.evaluator_id ? `SELECT * FROM evaluator WHERE evaluator_id = $1` : `SELECT * FROM evaluator WHERE enabled ORDER BY name`, p?.evaluator_id ? [p.evaluator_id] : []);
+    const out: Record<string, unknown> = {};
+    for (const ev of evs) {
+      await db.query('SAVEPOINT evr');
+      try { out[ev.name] = await runEvaluator(db, t, ev); await db.query('RELEASE SAVEPOINT evr'); }
+      catch (e: any) {
+        await db.query('ROLLBACK TO SAVEPOINT evr');
+        await db.query(`UPDATE evaluator SET last_run_at = now(), last_error = $2 WHERE evaluator_id = $1`, [ev.evaluator_id, String(e?.message ?? e).slice(0, 1000)]);
+        out[ev.name] = { error: String(e?.message ?? e) };
+      }
+    }
+    return out;
+  },
   'connector.run': async (db, t, p) => runConnector(db, t, p.connector_id, p.function, { objects: p.objects }),
   'discovery.run': async (db, t, p) => {
     const run = await one(db, `UPDATE discovery_run SET status = 'running', started_at = now() WHERE run_id = $1 RETURNING *`, [p.run_id]);
@@ -207,7 +223,7 @@ export const HANDLERS: Record<string, Handler> = {
     for (const c of due) {
       const a = adapterFor(c.kind);
       if (!a || a.maturity === 'planned') continue;
-      for (const fn of ['cost', 'evidence'] as const) {
+      for (const fn of ['cost', 'evidence', 'evaluations'] as const) {
         if (!a.functions.includes(fn)) continue;
         const ins = await db.query(`INSERT INTO job (tenant_id, kind, payload, dedupe_key) VALUES ($1,'connector.run',$2,$3) ON CONFLICT (dedupe_key) WHERE dedupe_key IS NOT NULL AND status = 'queued' DO NOTHING`,
           [t, { connector_id: c.connector_id, function: fn }, `conn:${c.connector_id}:${fn}`]);

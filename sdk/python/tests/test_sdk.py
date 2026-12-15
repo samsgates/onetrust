@@ -149,3 +149,19 @@ def test_guard_mcp_tool_and_control_plane_registry():
     m, path, body = seen[0]
     assert (m, path) == ("POST", "/v1/mcp-servers")
     assert body["tools"] == [{"name": "search"}, {"name": "create_issue", "operation": "write"}] and body["submit"] is True
+
+
+def test_feedback_sends_thumbs_and_needs_a_target():
+    import json
+    seen = []
+    def h(req):
+        seen.append((req.url.path, json.loads(req.read())))
+        return httpx.Response(201, json={"annotation_id": "a1", "name": "user_feedback", "label": "thumbs_down", "score": 0})
+    cp = ControlPlane("https://api.test", "sk.c.s", client=httpx.Client(transport=httpx.MockTransport(h)))
+    r = cp.feedback(trace_id="ab" * 16, positive=False, comment="wrong account", user_id="u-1")
+    assert r["score"] == 0
+    assert seen[0] == ("/v1/feedback", {"name": "user_feedback", "trace_id": "ab" * 16, "label": "thumbs_down", "comment": "wrong account", "user_id": "u-1"})
+    cp.feedback(session_id="conv-1", score=0.8, name="helpfulness")
+    assert seen[1][1] == {"name": "helpfulness", "session_id": "conv-1", "score": 0.8}
+    with pytest.raises(ValueError):
+        cp.feedback(positive=True)

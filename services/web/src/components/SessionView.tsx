@@ -6,6 +6,7 @@ import { parseMessages } from '../lib/messages';
 import { useApi } from '../lib/useApi';
 import { Card, Chips, CopyButton, Empty, ErrorBox, Loading, Modal, Stat, StatusPill } from './ui';
 import { downloadJson, Messages, sessionUrl, TraceView, traceUrl } from './TraceView';
+import { Annotations } from './Annotations';
 
 /** One multi-turn conversation: each turn's input and output, with totals and a link to each turn's trace. */
 export function SessionView({ sessionId, agentId, turnExtra }: { sessionId: string; agentId?: string; turnExtra?: (turn: any) => ReactNode }) {
@@ -36,6 +37,7 @@ export function SessionView({ sessionId, agentId, turnExtra }: { sessionId: stri
             <Stat label="Tokens" value={compact(d.totals.tokens)} />
             <Stat label="Cost" value={money(d.totals.cost, 'USD')} />
           </div>
+          <Annotations sessionId={sessionId} agentId={agentId ?? d.agents[0]?.agent_id} />
           {d.turns.length === 0 ? <Empty>No turns found for this session in the runs you can see.</Empty> : (
             <div className="stack">
               {d.turns.map((t: any) => {

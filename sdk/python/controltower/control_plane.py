@@ -98,6 +98,27 @@ class ControlPlane:
                 rec[k] = v
         self._req("POST", "/v1/hitl-records", json={"records": [rec]})
 
+    def feedback(self, *, trace_id: str | None = None, span_id: str | None = None, session_id: str | None = None,
+                 positive: bool | None = None, label: str | None = None, score: float | None = None, comment: str | None = None,
+                 user_id: str | None = None, agent_id: str | None = None, name: str = "user_feedback",
+                 metadata: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Record end-user feedback (thumbs up or down, a label or a score) on a trace, span or session.
+
+        ``positive=True`` sends ``thumbs_up`` and ``False`` sends ``thumbs_down``. With ``user_id`` a user's later
+        vote on the same target replaces their earlier one. The trace id is the OpenTelemetry trace id (32 hex
+        characters) of the agent run, e.g. ``format(span.get_span_context().trace_id, "032x")``.
+        """
+        if not (trace_id or session_id):
+            raise ValueError("trace_id or session_id is required")
+        if positive is not None:
+            label = "thumbs_up" if positive else "thumbs_down"
+        body: dict[str, Any] = {"name": name}
+        for k, v in (("trace_id", trace_id), ("span_id", span_id), ("session_id", session_id), ("label", label), ("score", score),
+                     ("comment", comment), ("user_id", user_id), ("agent_id", agent_id), ("metadata", metadata)):
+            if v is not None:
+                body[k] = v
+        return self._req("POST", "/v1/feedback", json=body)
+
     def agents(self, q: str | None = None, *, limit: int | None = None) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         page_size = min(max(1, limit or 500), 500)

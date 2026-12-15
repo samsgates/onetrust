@@ -25,6 +25,7 @@ sealed class FakeHandler : HttpMessageHandler
             "/v1/decide" => Decide.Count > 0 ? Decide.Dequeue() : (200, """{"decision":"allow","decision_id":"d0","reasons":[]}"""),
             var p when p.StartsWith("/v1/holds/") => (200, $$"""{"status":"{{(Holds.Count > 0 ? Holds.Dequeue() : "pending")}}"}"""),
             "/v1/events" or "/v1/hitl-records" => (202, """{"accepted":1}"""),
+            "/v1/feedback" => (201, """{"annotation_id":"a1","score":1}"""),
             _ => (404, "{}")
         };
         return new HttpResponseMessage((HttpStatusCode)code) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
@@ -141,6 +142,19 @@ public class GatewayTests
         Assert.Contains("\"outcome_ref\":\"run-1\"", h.Seen[0].Body);
         Assert.Equal("/v1/hitl-records", h.Seen[1].Path);
         Assert.Equal("Bearer sk.c.s", h.Seen[0].Req.Headers.GetValues("authorization").Single());
+    }
+
+    [Fact]
+    public async Task ControlPlaneSendsFeedback()
+    {
+        var h = new FakeHandler();
+        var cp = new ControlPlane("https://api.example.com", "sk.c.s", new HttpClient(h));
+        var r = await cp.FeedbackAsync(traceId: new string('a', 32), positive: true, userId: "u-1");
+        Assert.Equal(1, r.GetProperty("score").GetInt32());
+        Assert.Equal("/v1/feedback", h.Seen[0].Path);
+        Assert.Contains("\"label\":\"thumbs_up\"", h.Seen[0].Body);
+        Assert.Contains("\"user_id\":\"u-1\"", h.Seen[0].Body);
+        await Assert.ThrowsAsync<ArgumentException>(() => cp.FeedbackAsync(positive: false));
     }
 
     [Fact]

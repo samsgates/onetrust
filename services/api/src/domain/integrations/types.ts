@@ -1,6 +1,12 @@
 import type { CostRow } from '../cost/service.js';
 
-export type ConnectorFunction = 'discover' | 'telemetry' | 'cost' | 'evidence' | 'act';
+export type ConnectorFunction = 'discover' | 'telemetry' | 'cost' | 'evidence' | 'act' | 'evaluations';
+
+/** An evaluation result read from an external tool (TEL-09), keyed by its id in that tool. */
+export interface ExternalEvaluation {
+  external_id: string; trace_id: string; span_id?: string | null; name: string; label?: string | null; score?: number | null;
+  explanation?: string | null; annotator_kind?: string; created_at?: string; metadata?: Record<string, unknown>;
+}
 
 export interface DiscoveredAgent {
   platform: string;
@@ -61,6 +67,8 @@ export interface Adapter {
   cost?(ctx: AdapterContext): Promise<CostRow[]>;
   evidence?(ctx: AdapterContext, object: string): Promise<{ records: EvidenceRecord[]; highWaterMark: Record<string, unknown> }>;
   act?(ctx: AdapterContext, req: ActRequest): Promise<ActResult>;
+  /** TEL-09: evaluation results and annotations recorded in an external tool since the high-water mark. */
+  evaluations?(ctx: AdapterContext): Promise<{ records: ExternalEvaluation[]; highWaterMark: Record<string, unknown> }>;
 }
 
 const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);

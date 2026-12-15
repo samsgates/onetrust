@@ -43,6 +43,7 @@ const SCHEDULES: { name: string; everySeconds: number; kind: string; payload?: (
   { name: 'policy.bundle_build', everySeconds: 300, kind: 'policy.bundle_build' },
   { name: 'connectors.schedule', everySeconds: 300, kind: 'connectors.schedule' },
   { name: 'experiments.guard', everySeconds: 900, kind: 'experiments.guard' },
+  { name: 'evaluations.run', everySeconds: 120, kind: 'evaluations.run' },
   // Value engine: hourly refresh of today and yesterday; nightly recompute of the last 7 days for late data.
   { name: 'ledger.hourly', everySeconds: 3600, kind: 'ledger.compute_all', payload: () => { const d = new Date(); const y = new Date(d.getTime() - 86400_000); return { from: y.toISOString().slice(0, 10), to: d.toISOString().slice(0, 10) }; } },
   { name: 'ledger.nightly', everySeconds: 86400, kind: 'ledger.compute_all', payload: () => { const d = new Date(Date.now() - 86400_000); const f = new Date(Date.now() - 8 * 86400_000); return { from: f.toISOString().slice(0, 10), to: d.toISOString().slice(0, 10) }; } },
