@@ -16,7 +16,17 @@ type Result struct {
 	PII       PII       `json:"pii"`
 	Secrets   Secrets   `json:"secrets"`
 	Injection Injection `json:"injection"`
+	// Skipped lists detectors that did not run because a vendor guardrail already enforces
+	// them for this agent: detector name (pii, secrets, injection) to provider.
+	Skipped map[string]string `json:"skipped,omitempty"`
 }
+
+// Detector names used by Skip.
+const (
+	DetectorPII       = "pii"
+	DetectorSecrets   = "secrets"
+	DetectorInjection = "injection"
+)
 
 type PII struct {
 	Entities []string `json:"entities"`
@@ -85,8 +95,21 @@ var injectionSignals = []injSignal{
 }
 
 // Text runs every detector over a list of text fragments.
-func Text(parts ...string) Result {
+func Text(parts ...string) Result { return TextSkipping(nil, parts...) }
+
+// TextSkipping runs every detector except those in skip (detector name to the provider that
+// covers it). Skipped detectors report nothing and are listed in Result.Skipped.
+func TextSkipping(skip map[string]string, parts ...string) Result {
 	res := Result{PII: PII{Entities: []string{}}, Secrets: Secrets{Kinds: []string{}}, Injection: Injection{Signals: []string{}}}
+	runPII, runSecrets, runInjection := skip[DetectorPII] == "", skip[DetectorSecrets] == "", skip[DetectorInjection] == ""
+	for _, d := range []string{DetectorPII, DetectorSecrets, DetectorInjection} {
+		if p := skip[d]; p != "" {
+			if res.Skipped == nil {
+				res.Skipped = map[string]string{}
+			}
+			res.Skipped[d] = p
+		}
+	}
 	entities := map[string]bool{}
 	kinds := map[string]bool{}
 	signals := map[string]float64{}
@@ -94,18 +117,24 @@ func Text(parts ...string) Result {
 		if p == "" {
 			continue
 		}
-		for _, f := range findPII(p) {
-			entities[f.Entity] = true
-			res.PII.Count++
-		}
-		for _, sp := range secretPatterns {
-			if sp.re.MatchString(p) {
-				kinds[sp.kind] = true
+		if runPII {
+			for _, f := range findPII(p) {
+				entities[f.Entity] = true
+				res.PII.Count++
 			}
 		}
-		for _, s := range injectionSignals {
-			if s.re.MatchString(p) {
-				signals[s.name] = s.weight
+		if runSecrets {
+			for _, sp := range secretPatterns {
+				if sp.re.MatchString(p) {
+					kinds[sp.kind] = true
+				}
+			}
+		}
+		if runInjection {
+			for _, s := range injectionSignals {
+				if s.re.MatchString(p) {
+					signals[s.name] = s.weight
+				}
 			}
 		}
 	}

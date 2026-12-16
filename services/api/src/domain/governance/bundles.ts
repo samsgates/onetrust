@@ -7,11 +7,12 @@ import { policyAppliesTo } from '../registry/service.js';
 import { brand } from '../../brand.js';
 import { effectiveDelegation } from '../registry/members.js';
 import { enforcementMode } from '../mcp/lifecycle.js';
+import { bundleCoverage } from '../coverage/service.js';
 
 /**
  * Build the signed bundle gateways load (section 7.2, threat "policy tampering in transit"):
  * active policies, the agent directory (identity, tier, autonomy, bound policies, contract cap,
- * month-to-date cost, key hashes, sub-agent members and delegation limits), running experiments. Gateways verify the Ed25519 signature
+ * month-to-date cost, key hashes, sub-agent members and delegation limits, vendor coverage), running experiments. Gateways verify the Ed25519 signature
  * with a public key configured on the gateway itself before loading.
  */
 export async function buildBundle(db: Db, tenantId: string): Promise<{ revision: number; sha256: string; changed: boolean }> {
@@ -22,7 +23,7 @@ export async function buildBundle(db: Db, tenantId: string): Promise<{ revision:
     WHERE p.status = 'active' AND p.mode <> 'off' ORDER BY p.key`);
   const agents = await many(db, `SELECT a.agent_id, a.slug, a.name, a.lifecycle_state, a.risk_tier, a.autonomy_level, a.category, a.bu_id, a.platform,
       a.tools, a.models, a.policy_keys, a.fallback_model, a.approval_channel, a.timezone, a.integration_depth, a.data_classes, a.sampling_rate,
-      a.content_capture, a.current_version_id, a.delegation,
+      a.content_capture, a.current_version_id, a.delegation, a.governed_by,
       coalesce((SELECT array_agg(m.member_agent_id::text ORDER BY m.member_agent_id) FROM agent_member m WHERE m.parent_agent_id = a.agent_id), '{}') AS members,
       coalesce((SELECT array_agg(m.parent_agent_id::text ORDER BY m.parent_agent_id) FROM agent_member m WHERE m.member_agent_id = a.agent_id), '{}') AS orchestrators,
       c.cost_cap_monthly, c.currency,
@@ -41,6 +42,8 @@ export async function buildBundle(db: Db, tenantId: string): Promise<{ revision:
   for (const k of keys) keysBy.set(k.agent_id, [...(keysBy.get(k.agent_id) ?? []), { prefix: k.prefix, sha256: k.key_hash, expires_at: k.expires_at }]);
   const tenant = await one(db, `SELECT slug, settings FROM tenant WHERE tenant_id = $1`, [tenantId]);
   if (!tenant) throw new Error(`Tenant ${tenantId} not found`);
+  // Vendor coverage: detectors a vendor's native guardrail already enforces inline for the agent.
+  const coverage = await bundleCoverage(db, tenant.settings, agents);
   const manifest = {
     tenant_id: tenantId,
     tenant_slug: tenant.slug,
@@ -58,7 +61,8 @@ export async function buildBundle(db: Db, tenantId: string): Promise<{ revision:
       contract: { cost_cap_monthly: a.cost_cap_monthly === null ? 0 : Number(a.cost_cap_monthly), currency: a.currency ?? 'USD' },
       cost_mtd: Number(a.cost_mtd), keys: keysBy.get(a.agent_id) ?? [],
       // Multi-agent systems: who this agent may delegate to, who delegates to it, and its limits.
-      members: a.members, orchestrators: a.orchestrators, delegation: effectiveDelegation(a.delegation)
+      members: a.members, orchestrators: a.orchestrators, delegation: effectiveDelegation(a.delegation),
+      governed_by: coverage.get(a.agent_id)?.governed_by ?? [], skip_detectors: coverage.get(a.agent_id)?.skip_detectors ?? {}
     })),
     mcp_enforcement: enforcementMode(tenant.settings?.mcp_enforcement),
     mcp_servers: mcpServers.map((s) => ({

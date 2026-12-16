@@ -23,7 +23,7 @@ export const AGENT_FIELDS: Record<string, FieldSpec> = {
   bu_id: { column: 'a.bu_id', type: 'uuid' }, owner_id: { column: 'a.owner_id', type: 'uuid' },
   has_contract: { column: "EXISTS (SELECT 1 FROM intent_contract c WHERE c.agent_id = a.agent_id AND c.status = 'approved')", type: 'bool' },
   data_classes: { column: 'a.data_classes', type: 'text[]' }, tools: { column: 'a.tools', type: 'text[]' },
-  models: { column: 'a.models', type: 'text[]' }, created_at: { column: 'a.created_at', type: 'date' },
+  models: { column: 'a.models', type: 'text[]' }, governed_by: { column: 'a.governed_by', type: 'text[]' }, created_at: { column: 'a.created_at', type: 'date' },
   recertify_due: { column: 'a.recertify_due', type: 'date' }, cost_centre: { column: 'a.cost_centre', type: 'text' },
   // Multi-agent systems: orchestrators have members; members have one or more orchestrators.
   is_orchestrator: { column: 'EXISTS (SELECT 1 FROM agent_member m WHERE m.parent_agent_id = a.agent_id)', type: 'bool' },

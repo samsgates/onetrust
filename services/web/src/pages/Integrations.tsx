@@ -68,6 +68,7 @@ export default function Integrations() {
                     <button className="btn sm" onClick={() => run(c, 'test')}>Test</button>
                     {(fns.length === 0 || fns.includes('discover')) && <button className="btn sm" onClick={() => run(c, 'discover')}>Discover</button>}
                     {(fns.length === 0 || fns.includes('cost')) && <button className="btn sm" onClick={() => run(c, 'cost')}>Pull costs</button>}
+                    {fns.includes('guardrails') && <button className="btn sm" onClick={() => run(c, 'guardrails')}>Import guardrails</button>}
                     <button className="btn sm ghost" onClick={async () => { await patch(`/v1/connectors/${c.connector_id}`, { enabled: !c.enabled }).catch((e) => toast(e.message, true)); list.reload(); }}>{c.enabled ? 'Disable' : 'Enable'}</button>
                     {can('connectors:act_scope') && <button className="btn sm ghost" onClick={() => setActScope(c)}>{c.act_enabled ? 'Remove act scope' : 'Allow acting'}</button>}
                     <button className="btn sm ghost" onClick={() => setDeleting(c)}>Delete</button>

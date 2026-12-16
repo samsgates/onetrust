@@ -60,6 +60,11 @@ type Agent struct {
 	Members       []string   `json:"members"`
 	Orchestrators []string   `json:"orchestrators"`
 	Delegation    Delegation `json:"delegation"`
+	// Vendor coverage: vendors whose native guardrails govern this agent, and the built-in
+	// detectors (pii, secrets, injection) the control plane decided a vendor already enforces
+	// inline, keyed by detector with the provider as value. The gateway skips those detectors.
+	GovernedBy    []string          `json:"governed_by"`
+	SkipDetectors map[string]string `json:"skip_detectors"`
 }
 
 // Delegation limits of an orchestrator. Zero values mean the platform defaults.

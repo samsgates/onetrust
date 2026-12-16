@@ -165,7 +165,8 @@ func (e *Engine) BuildInput(t *bundle.Tenant, a *bundle.Agent, req DecideRequest
 			"contract":     map[string]any{"cost_cap_monthly": a.Contract.CostCapMonthly, "currency": a.Contract.Currency},
 			"data_classes": a.DataClasses, "data_classes_allow_pii": allowsPII(a.DataClasses),
 			"members": nonNilStrings(a.Members), "orchestrators": nonNilStrings(a.Orchestrators),
-			"delegation": map[string]any{"max_depth": a.Delegation.Depth(), "max_fan_out": a.Delegation.FanOut(), "allow_unlisted": a.Delegation.AllowUnlisted},
+			"delegation":  map[string]any{"max_depth": a.Delegation.Depth(), "max_fan_out": a.Delegation.FanOut(), "allow_unlisted": a.Delegation.AllowUnlisted},
+			"governed_by": nonNilStrings(a.GovernedBy),
 		},
 		"context":   ctxMap,
 		"detectors": det,
@@ -256,8 +257,8 @@ func (e *Engine) Decide(ctx context.Context, t *bundle.Tenant, a *bundle.Agent, 
 		monitored = append(monitored, mcp.Monitored...)
 	}
 
-	// 4. Detectors.
-	det := detect.Text(req.Content...)
+	// 4. Detectors, except those a vendor guardrail already enforces inline for this agent.
+	det := detect.TextSkipping(a.SkipDetectors, req.Content...)
 	out.Detectors = det
 	input := e.BuildInput(t, a, req, det)
 	input["delegation"] = dres.Input
