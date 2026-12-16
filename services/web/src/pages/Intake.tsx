@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { Page } from '../components/Layout';
 import { Card, Chips, Combobox, Empty, ErrorBox, Field, Loading, Modal, MultiSelect, Pill, StatusPill, type SelectOption } from '../components/ui';
-import { api, post, qs } from '../lib/api';
+import { api, del, post, qs } from '../lib/api';
 import { dateTime, pct, platformLabel, titleCase } from '../lib/format';
 import { CATEGORY_OPTIONS, PLATFORM_OPTIONS } from '../lib/options';
 import { useSession } from '../lib/session';
@@ -22,6 +22,7 @@ const USE_CASE_OPTIONS: SelectOption[] = [
 ];
 
 const CHANNELS: Record<string, string> = { use_case_request: 'Use-case requests', developer_registration: 'Developer registration', platform_sync: 'Platform sync', discovery: 'Shadow AI found', vendor: 'Vendor products', bulk_import: 'Bulk import' };
+const SOURCE_APPS: Record<string, string> = { teams: 'Teams', slack: 'Slack', servicenow: 'ServiceNow', api: 'API' };
 const LANE_DAYS: Record<string, number> = { fast: 1, standard: 5, full: 15 };
 type Lane = '' | 'fast' | 'standard' | 'full';
 
@@ -33,12 +34,14 @@ export default function Intake() {
   const list = useApi<any>(`/v1/intake/items${qs({ lane, channel, limit: 100 })}`);
   const [newReq, setNewReq] = useState(false);
   const [importing, setImporting] = useState(false);
+  const [linking, setLinking] = useState(false);
   const { can } = useSession();
   const open = params.get('item');
   const reuse = (list.data?.items ?? []).find((i: any) => i.reuse_matches > 0);
   return (
     <Page title="Intake and onboarding" sub="Every way an agent enters the estate, triaged into fast, standard or full review"
-      actions={<>{can('agents:import') && <button className="btn" onClick={() => setImporting(true)}>Import inventory</button>}{can('intake:submit') && <button className="btn primary" onClick={() => setNewReq(true)}>New request</button>}</>}>
+      actions={<><button className="btn" onClick={() => setLinking(true)}>Connect chat account</button>{can('agents:import') && <button className="btn" onClick={() => setImporting(true)}>Import inventory</button>}{can('intake:submit') && <button className="btn primary" onClick={() => setNewReq(true)}>New request</button>}</>}>
+      {linking && <ConnectChat onClose={() => setLinking(false)} />}
       <div className="channel-grid">
         {Object.entries(CHANNELS).map(([k, label]) => (
           <button key={k} className="card stack" style={{ gap: 4, textAlign: 'left', cursor: 'pointer', outline: channel === k ? '2px solid var(--tx)' : undefined }} onClick={() => setChannel(channel === k ? '' : k)}>
@@ -61,7 +64,7 @@ export default function Intake() {
                   return (
                     <tr key={i.item_id} className="clickable" onClick={() => setParams({ item: i.item_id })}>
                       <td><strong>{i.title}</strong><div className="muted small">INT-{i.ref_no} · {i.owner_name ?? 'No owner'}</div></td>
-                      <td>{CHANNELS[i.channel] ?? i.channel}</td>
+                      <td>{CHANNELS[i.channel] ?? i.channel}{SOURCE_APPS[i.source_app] && <> <Pill dot={false}>{`via ${SOURCE_APPS[i.source_app]}`}</Pill></>}</td>
                       <td>{i.lane ? titleCase(i.lane) : '—'}</td>
                       <td>{i.stage}</td>
                       <td>{i.suggested_classification ? `EU AI Act: ${i.suggested_classification} risk` : <span className="muted">Not yet classified</span>}{i.classification_confirmed && <Pill tone="pos" dot={false}>confirmed</Pill>}</td>
@@ -239,6 +242,33 @@ function ImportDialog({ onClose, onDone }: { onClose: () => void; onDone: () => 
       <p className="muted">CSV with columns name, platform, category, owner_email, business_unit, purpose, risk_tier, autonomy_level, tools, models. Each row opens a bulk-import intake item.</p>
       <input type="file" accept=".csv,.json" onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
       {result && <pre className="mono" style={{ whiteSpace: 'pre-wrap' }}>{JSON.stringify(result, null, 2).slice(0, 2000)}</pre>}
+    </Modal>
+  );
+}
+
+/** Link the signed-in user's Slack or Teams account so they can request and approve from chat. */
+function ConnectChat({ onClose }: { onClose: () => void }) {
+  const ids = useApi<any>('/v1/me/chat-identities');
+  const [code, setCode] = useState<{ code: string; expires_at: string } | null>(null);
+  const toast = useToast();
+  const apps: any[] = ids.data?.apps ?? [];
+  return (
+    <Modal title="Connect chat account" onClose={onClose} footer={<button className="btn" onClick={onClose}>Close</button>}>
+      <div className="stack">
+        <p className="small">Connect Slack or Microsoft Teams to request agents and approve reviews from chat. Accounts whose email matches your console email connect automatically.</p>
+        {!ids.data ? <Loading /> : apps.length === 0 ? <Empty>No Slack or Teams app is set up yet. An admin can add one under Admin, Chat intake.</Empty> : <>
+          <div className="small muted">Available: {apps.map((a) => `${a.name} (${a.kind === 'teams' ? 'Teams' : 'Slack'})`).join(', ')}</div>
+          {(ids.data.items ?? []).map((i: any) => (
+            <div key={i.app_id} className="list-row"><div className="grow"><strong>{i.app_name}</strong><div className="muted small">{i.display_name ?? i.external_user_id} · linked by {i.linked_via}</div></div>
+              <button className="btn sm ghost" onClick={async () => { try { await del(`/v1/me/chat-identities/${i.app_id}`); ids.reload(); } catch (e) { toast((e as Error).message, true); } }}>Disconnect</button></div>
+          ))}
+          {code ? (
+            <div className="banner info"><div>In Slack send <code className="mono">/agents link {code.code}</code> (use your app&apos;s command), or in Teams message the bot <code className="mono">link {code.code}</code>. The code works once and expires {dateTime(code.expires_at)}.</div></div>
+          ) : (
+            <button className="btn sm primary" style={{ alignSelf: 'flex-start' }} onClick={async () => { try { setCode(await post('/v1/me/chat-link-code')); } catch (e) { toast((e as Error).message, true); } }}>Get a link code</button>
+          )}
+        </>}
+      </div>
     </Modal>
   );
 }

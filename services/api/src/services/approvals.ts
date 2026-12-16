@@ -6,6 +6,7 @@ import { isUuid } from '../lib/uuid.js';
 import { audit, type Actor } from './audit.js';
 import { emit } from './outbox.js';
 import { notify } from './notifications.js';
+import { queueApprovalCard } from '../domain/chat/queue.js';
 
 export type SubjectType = 'agent_transition' | 'contract' | 'change_action' | 'intake' | 'gateway_hold' | 'policy_activation' | 'elevation' | 'ledger_correction' | 'mcp_server';
 
@@ -33,6 +34,7 @@ export async function requestApproval(db: Db, tenantId: string, input: {
         link: `/approvals/${req.request_id}`, subjectType: 'approval_request', subjectId: req.request_id, severity: input.subjectType === 'gateway_hold' ? 'high' : 'medium' });
     }
   }
+  await queueApprovalCard(db, tenantId, { type: 'approval', request_id: req.request_id });
   await emit(db, tenantId, 'approval.requested', `approvals/${req.request_id}`, { request_id: req.request_id, subject_type: input.subjectType, subject_id: input.subjectId, title: input.title });
   return req;
 }

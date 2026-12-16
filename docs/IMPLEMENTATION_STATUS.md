@@ -96,7 +96,8 @@ Legend: ✅ built and tested · 🟡 built, partial or not load-tested · ⛔ no
 
 ### Intake (INTK)
 - ✅ INTK-01..09, 12, 13: one queue for all channels, configurable questionnaires with branching, similar-agent check, completeness score, parallel reviews with SLA, approval producing registry record, risk tier, policy bundle and contract, ready-to-monitor checklist, rejected requests kept, cohorts
-- ⛔ INTK-10 intake assistant and INTK-11 intake inside Teams, ServiceNow, Slack (R2).
+- ✅ INTK-11 intake inside Teams, Slack and ServiceNow: request forms, approve and reject on cards and from ServiceNow approvals, status updates back to the requester. Same lanes, reviews, separation of duties and audit as the console. See [CHAT_INTAKE.md](CHAT_INTAKE.md). Tested with recorded platform payloads; not yet run against live Slack, Teams or ServiceNow tenants.
+- ⛔ INTK-10 intake assistant (R2).
 
 ### Multi-agent systems (MAS)
 - ✅ Orchestrator and member links in the registry (`agent_member`, cycle-checked, mirrored to the dependency graph and OpenFGA `delegated_by`), per-agent delegation limits (max depth, max fan-out, allow unlisted); API `GET/PUT/POST /v1/agents/:id/members`, `DELETE /v1/agents/:id/members/:memberId`

@@ -21,6 +21,7 @@ import { telemetry } from '../services/clickhouse.js';
 import { raiseFinding } from '../domain/change/findings.js';
 import { dispatchOutbox, deliverWebhooks } from './webhooks.js';
 import { runMcpDiscovery } from '../domain/mcp/discovery.js';
+import { CHAT_HANDLERS } from '../domain/chat/jobs.js';
 
 export type Handler = (db: Db, tenantId: string, payload: any) => Promise<unknown>;
 
@@ -188,6 +189,9 @@ export const HANDLERS: Record<string, Handler> = {
     return results;
   },
 
+  // Teams, Slack and ServiceNow: approval cards and status updates to where a request was made.
+  ...CHAT_HANDLERS,
+
   'webhooks.dispatch': async (db, t) => dispatchOutbox(db, t),
   'webhooks.deliver': async (db, t) => deliverWebhooks(db, t),
 
@@ -212,6 +216,8 @@ export const HANDLERS: Record<string, Handler> = {
     const r5 = await db.query(`UPDATE elevation SET status = 'expired' WHERE status = 'active' AND expires_at < now()`);
     const r6 = await db.query(`DELETE FROM refresh_token WHERE expires_at < now() - interval '7 days' OR (revoked_at IS NOT NULL AND revoked_at < now() - interval '7 days')`);
     const r7 = await db.query(`DELETE FROM job WHERE tenant_id = $1 AND status IN ('succeeded','dead') AND finished_at < now() - interval '14 days'`, [t]);
+    await db.query(`DELETE FROM chat_event WHERE received_at < now() - interval '7 days'`);
+    await db.query(`DELETE FROM chat_link_code WHERE expires_at < now() - interval '1 day'`);
     return { idempotency: r1.rowCount, notifications: r2.rowCount, deliveries: r3.rowCount, outbox: r4.rowCount, elevations: r5.rowCount, refresh_tokens: r6.rowCount, jobs: r7.rowCount };
   },
 

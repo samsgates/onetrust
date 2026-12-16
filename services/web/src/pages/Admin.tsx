@@ -28,9 +28,10 @@ const AUDIT_ACTIONS: SelectOption[] = [
   { value: 'model_key.', label: 'model_key.* (Model API keys)' },
   { value: 'webhook.', label: 'webhook.* (Webhooks)' },
   { value: 'channel.', label: 'channel.* (Notification channels)' },
+  { value: 'chat', label: 'chat* (Teams, Slack and ServiceNow intake)' },
 ];
 
-type TabKey = 'users' | 'roles' | 'tenant' | 'sso' | 'storage' | 'model_keys' | 'units' | 'audit' | 'clients' | 'webhooks' | 'channels';
+type TabKey = 'users' | 'roles' | 'tenant' | 'sso' | 'storage' | 'model_keys' | 'units' | 'audit' | 'clients' | 'webhooks' | 'channels' | 'chat';
 
 export default function Admin() {
   const { can } = useSession();
@@ -46,6 +47,7 @@ export default function Admin() {
     { key: 'clients', label: 'API clients', perm: 'admin:clients' },
     { key: 'webhooks', label: 'Webhooks', perm: 'admin:webhooks' },
     { key: 'channels', label: 'Channels', perm: 'admin:tenant' },
+    { key: 'chat', label: 'Chat intake', perm: 'admin:tenant' },
   ];
   const tabs = all.filter((t) => can(t.perm));
   const [tab, setTab] = useState<TabKey>(tabs[0]?.key ?? 'audit');
@@ -64,6 +66,7 @@ export default function Admin() {
         {tab === 'clients' && <Clients />}
         {tab === 'webhooks' && <Webhooks />}
         {tab === 'channels' && <Channels />}
+        {tab === 'chat' && <ChatApps />}
       </>}
     </Page>
   );
@@ -435,6 +438,84 @@ function Channels() {
           try { await post('/v1/admin/channels', { kind: f.kind, name: f.name.trim(), target_ref: f.target_ref.trim(), event_kinds: f.event_kinds }); setF({ kind: 'teams', name: '', target_ref: '', event_kinds: ['approval', 'breach', 'finding'] }); toast('Channel added'); list.reload(); } catch (e) { toast((e as Error).message, true); }
         }}>Add channel</button>
       </div>
+    </Card>
+  );
+}
+
+const CHAT_KIND_LABEL: Record<string, string> = { slack: 'Slack', teams: 'Microsoft Teams', servicenow: 'ServiceNow' };
+const CHAT_EXTERNAL: Record<string, { label: string; hint: string; placeholder: string }> = {
+  slack: { label: 'Workspace id (optional)', hint: 'Only requests from this Slack workspace are accepted', placeholder: 'T0123ABCD' },
+  teams: { label: 'Bot Microsoft App id', hint: 'The Azure Bot registration app id (a GUID)', placeholder: '00000000-0000-0000-0000-000000000000' },
+  servicenow: { label: 'Instance URL', hint: 'Status updates are written back to records on this instance', placeholder: 'https://acme.service-now.com' }
+};
+
+/** Teams, Slack and ServiceNow apps that take intake requests and approval decisions. */
+function ChatApps() {
+  const list = useApi<any>('/v1/admin/chat-apps');
+  const empty = { kind: 'slack', name: '', signing_secret_ref: '', bot_token_ref: '', external_id: '', approvals_channel: '', aad_tenant_id: '', allow_intake: true, allow_approvals: true };
+  const [f, setF] = useState(empty);
+  const [disabling, setDisabling] = useState<any>(null);
+  const toast = useToast();
+  const needsSigning = f.kind !== 'teams';
+  const needsBot = f.kind === 'teams';
+  const valid = f.name.trim().length >= 2 && (!needsSigning || f.signing_secret_ref.length > 8) && (!needsBot || f.bot_token_ref.length > 8) && (f.kind === 'slack' || f.external_id.trim().length > 4);
+  return (
+    <Card flush title="Chat and ServiceNow intake" actions={<span className="muted small">Let people request agents and decide reviews from Teams, Slack and ServiceNow</span>}>
+      {!list.data ? <div style={{ padding: 20 }}><Loading /></div> : list.data.items.length === 0 ? <Empty>No apps yet. Requests and approvals happen in the console only.</Empty> : (
+        <div className="list">{list.data.items.map((a: any) => (
+          <div key={a.app_id} className="list-row" style={{ alignItems: 'flex-start' }}>
+            <div className="grow stack" style={{ gap: 4 }}>
+              <div><strong>{a.name}</strong> <span className="muted small">{CHAT_KIND_LABEL[a.kind]} · {a.requests} requests · {a.linked_users} linked users · {a.last_event_at ? `last used ${ago(a.last_event_at)}` : 'not used yet'}</span></div>
+              <div className="small muted">{[a.allow_intake && 'intake', a.allow_approvals && 'approvals'].filter(Boolean).join(' and ') || 'nothing enabled'}
+                {a.kind === 'slack' && ` · approvals channel ${a.settings?.approvals_channel ?? 'not set (use the subscribe command)'}`}
+                {a.kind === 'teams' && ` · approvals ${a.settings?.approvals_conversation ? 'channel set' : 'channel not set (add the bot to a channel or send subscribe)'}`}</div>
+              {a.active && Object.entries(a.endpoints ?? {}).map(([k, url]) => (
+                <div key={k} className="row small" style={{ gap: 8 }}><span className="muted" style={{ minWidth: 130 }}>{titleCase(k)}</span><code className="mono">{String(url)}</code><CopyButton text={String(url)} label="Copy" className="btn sm ghost" onCopied={() => toast('Copied')} /></div>
+              ))}
+            </div>
+            <StatusPill status={a.active ? 'active' : 'disabled'} />
+            {a.active && <button className="btn sm ghost" onClick={() => setDisabling(a)}>Disable</button>}
+          </div>
+        ))}</div>
+      )}
+      <div className="stack" style={{ padding: 16 }}>
+        <div className="grid g2">
+          <Field label="Platform">
+            <select className="input" value={f.kind} onChange={(e) => setF({ ...empty, kind: e.target.value, name: f.name })}>
+              <option value="slack">Slack</option><option value="teams">Microsoft Teams</option><option value="servicenow">ServiceNow</option>
+            </select>
+          </Field>
+          <Field label="Name"><input className="input" placeholder="e.g. Acme Slack" value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} /></Field>
+        </div>
+        <Field label={CHAT_EXTERNAL[f.kind].label} hint={CHAT_EXTERNAL[f.kind].hint}><input className="input mono" placeholder={CHAT_EXTERNAL[f.kind].placeholder} value={f.external_id} onChange={(e) => setF({ ...f, external_id: e.target.value })} /></Field>
+        {needsSigning && <Field label={f.kind === 'slack' ? 'Signing secret reference' : 'Shared HMAC secret reference'} hint="Inbound calls are verified with this secret"><SecretRefInput value={f.signing_secret_ref} onChange={(signing_secret_ref) => setF({ ...f, signing_secret_ref })} /></Field>}
+        <Field label={f.kind === 'slack' ? 'Bot token reference (xoxb-, recommended)' : f.kind === 'teams' ? 'Bot app password reference' : 'Integration user reference (user:password or token, optional)'}
+          hint={f.kind === 'slack' ? 'Needed for the request form, approval cards and status updates' : f.kind === 'teams' ? 'Used to reply and to post approval cards' : 'Used to write status work notes back to the record'}>
+          <SecretRefInput value={f.bot_token_ref} onChange={(bot_token_ref) => setF({ ...f, bot_token_ref })} />
+        </Field>
+        {f.kind === 'slack' && <Field label="Approvals channel id (optional)" hint="Approval cards are posted here; you can also send the subscribe command in a channel"><input className="input mono" placeholder="C0123456789" value={f.approvals_channel} onChange={(e) => setF({ ...f, approvals_channel: e.target.value.trim() })} /></Field>}
+        {f.kind === 'teams' && <Field label="Microsoft Entra tenant id (optional)" hint="Only activities from this tenant are accepted"><input className="input mono" value={f.aad_tenant_id} onChange={(e) => setF({ ...f, aad_tenant_id: e.target.value.trim() })} /></Field>}
+        <div className="row" style={{ gap: 16 }}>
+          <label className="check small"><input type="checkbox" checked={f.allow_intake} onChange={(e) => setF({ ...f, allow_intake: e.target.checked })} />Accept intake requests</label>
+          <label className="check small"><input type="checkbox" checked={f.allow_approvals} onChange={(e) => setF({ ...f, allow_approvals: e.target.checked })} />Accept approval decisions</label>
+        </div>
+        <button className="btn sm primary" style={{ alignSelf: 'flex-start' }} disabled={!valid} onClick={async () => {
+          const settings: Record<string, string> = {};
+          if (f.kind === 'slack' && f.approvals_channel) settings.approvals_channel = f.approvals_channel;
+          if (f.kind === 'teams' && f.aad_tenant_id) settings.aad_tenant_id = f.aad_tenant_id;
+          try {
+            await post('/v1/admin/chat-apps', { kind: f.kind, name: f.name.trim(), external_id: f.external_id.trim() || null, signing_secret_ref: f.signing_secret_ref || null,
+              bot_token_ref: f.bot_token_ref || null, settings, allow_intake: f.allow_intake, allow_approvals: f.allow_approvals });
+            setF(empty); toast('App added. Copy its endpoints into the platform settings.'); list.reload();
+          } catch (e) { toast((e as Error).message, true); }
+        }}>Add app</button>
+      </div>
+      {disabling && (
+        <Confirm danger title={`Disable ${disabling.name}`} confirmLabel="Disable app"
+          body={<p>Requests and decisions from <strong>{disabling.name}</strong> will be refused. Existing requests stay in the queue.</p>}
+          onClose={() => setDisabling(null)}
+          onConfirm={async () => { try { await del(`/v1/admin/chat-apps/${disabling.app_id}`); toast('App disabled'); list.reload(); } catch (e) { toast((e as Error).message, true); } }} />
+      )}
     </Card>
   );
 }
