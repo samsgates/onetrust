@@ -57,6 +57,8 @@ export const tenantSettingsSchema = z.object({
   // MCP governance at the gateway: enforce (only approved servers and tools; the default), monitor
   // (allow, record and discover), off (registry not consulted).
   mcp_enforcement: z.enum(['enforce', 'monitor', 'off']).optional(),
+  // Anonymous AI incident reporting form (public link and in-app). On by default.
+  anonymous_incident_reporting: z.boolean().optional(),
   recertification_days: z.object({
     tier1: z.number().int().min(1).max(3650),
     tier2: z.number().int().min(1).max(3650),

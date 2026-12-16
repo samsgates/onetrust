@@ -12,9 +12,17 @@ export interface RiskSignals {
   interactsWithPeople: boolean;
   generatesContent: boolean;
   region: string[];
+  /** US states (two-letter codes) where the agent's users or affected consumers are. */
+  usStates: string[];
+  /** Consequential-decision domain under US state ADMT laws (Colorado SB 26-189, California CCPA ADMT rules). */
+  consequentialDomain: string | null;
 }
 
 export const HIGH_RISK_DOMAINS = ['biometrics', 'critical_infrastructure', 'education', 'employment', 'essential_services', 'credit', 'insurance_pricing', 'law_enforcement', 'migration', 'justice', 'democratic_processes'];
+/** Consequential-decision domains under US state automated decision-making laws. */
+export const US_CONSEQUENTIAL_DOMAINS = ['education', 'employment', 'housing', 'credit', 'insurance_pricing', 'healthcare', 'essential_services'];
+/** States with an AI framework pack in the control library. */
+export const US_STATE_PACKS = ['CA', 'CO'];
 export const PROHIBITED = ['social_scoring', 'manipulation', 'exploiting_vulnerabilities', 'workplace_emotion_recognition', 'untargeted_face_scraping', 'predictive_policing_individuals'];
 
 export function signalsFromAnswers(a: Record<string, any> = {}): RiskSignals {
@@ -35,8 +43,22 @@ export function signalsFromAnswers(a: Record<string, any> = {}): RiskSignals {
     prohibitedPractice: PROHIBITED.includes(a?.prohibited_practice) ? a.prohibited_practice : null,
     interactsWithPeople: a?.interacts_with_people !== false,
     generatesContent: !!a?.generates_content,
-    region: Array.isArray(a?.regions) ? a.regions : []
+    region: Array.isArray(a?.regions) ? a.regions : [],
+    usStates: usStatesFrom(a),
+    consequentialDomain: US_CONSEQUENTIAL_DOMAINS.includes(a?.regulated_domain) ? a.regulated_domain : null
   };
+}
+
+const STATE_NAMES: Record<string, string> = { california: 'CA', colorado: 'CO' };
+function usStatesFrom(a: Record<string, any>): string[] {
+  const raw: unknown[] = Array.isArray(a?.us_states) ? a.us_states : typeof a?.us_states === 'string' ? [a.us_states] : [];
+  const out = new Set<string>();
+  for (const v of raw) {
+    const k = String(v).trim();
+    const code = STATE_NAMES[k.toLowerCase()] ?? k.toUpperCase().replace(/^US-/, '');
+    if (/^[A-Z]{2}$/.test(code)) out.add(code);
+  }
+  return [...out].sort();
 }
 
 export function riskScore(s: RiskSignals): number {
@@ -67,6 +89,14 @@ export interface Classification {
   nist_ai_rmf: string[];
   iso_42001: string[];
   sector_rules: string[];
+  /** US states in scope; drives the Colorado and California framework packs. */
+  us_states: string[];
+  /** The agent materially influences a consequential decision about a consumer (US state ADMT laws). */
+  consequential_decision: boolean;
+  consequential_domain: string | null;
+  interacts_with_people: boolean;
+  generates_content: boolean;
+  us_state_rules: string[];
   tier: 1 | 2 | 3 | 4;
   score: number;
 }
@@ -81,10 +111,22 @@ export function classify(s: RiskSignals, sector?: string): Classification {
   if (sector === 'banking' || s.regulatedDomain === 'credit') sectors.push('Model risk management guidance (banking)');
   if (s.regulatedDomain === 'insurance_pricing') sectors.push('Insurance pricing fairness rules');
   if (s.dataSensitivity >= 2) sectors.push('GDPR data protection impact assessment');
+  const consequential = !!s.consequentialDomain;
+  const states = new Set(s.usStates);
+  const usRules: string[] = [];
+  if (states.has('CO') && consequential) usRules.push('Colorado ADMT law (SB 26-189): consequential decisions');
+  if (states.has('CA')) {
+    if (consequential) usRules.push('California CCPA ADMT regulations: significant decisions');
+    if (s.consequentialDomain === 'employment') usRules.push('California FEHA automated-decision system rules (employment)');
+    if (s.interactsWithPeople) usRules.push('California chatbot disclosure rules');
+    if (s.generatesContent && s.userPopulation === 'external') usRules.push('California AI Transparency Act (generative AI disclosures)');
+  }
   return {
     eu_ai_act: eu, eu_ai_act_label: labels[eu], tier, score: Math.round(riskScore(s) * 100) / 100,
     nist_ai_rmf: ['GOVERN 1.6', 'MAP 1.1', 'MEASURE 2.1', 'MANAGE 4.1', ...(tier <= 2 ? ['MEASURE 2.7', 'MANAGE 2.4'] : [])],
     iso_42001: ['A.5.2', 'A.6.1.2', 'A.6.2.6', 'A.6.2.8', ...(tier <= 2 ? ['A.9.2'] : [])],
-    sector_rules: sectors
+    sector_rules: sectors,
+    us_states: s.usStates, consequential_decision: consequential, consequential_domain: s.consequentialDomain,
+    interacts_with_people: s.interactsWithPeople, generates_content: s.generatesContent, us_state_rules: usRules
   };
 }

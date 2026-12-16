@@ -26,6 +26,8 @@ const Portfolio = lazy(() => import('./pages/Portfolio'));
 const Integrations = lazy(() => import('./pages/Integrations'));
 const Inbox = lazy(() => import('./pages/Inbox'));
 const Admin = lazy(() => import('./pages/Admin'));
+const ReportIncident = lazy(() => import('./pages/ReportIncident'));
+const PublicReportIncident = lazy(() => import('./pages/ReportIncident').then((m) => ({ default: m.PublicReportIncident })));
 const McpServers = lazy(() => import('./pages/McpServers'));
 const McpServerDetail = lazy(() => import('./pages/McpServerDetail'));
 const TraceDetail = lazy(() => import('./pages/TraceDetail').then((m) => ({ default: m.TraceDetail })));
@@ -44,6 +46,7 @@ function Routed() {
     <Suspense fallback={<div className="page"><Loading /></div>}>
       <Routes>
         <Route path="/signin" element={<SignIn />} />
+        <Route path="/report/:tenant" element={<PublicReportIncident />} />
         <Route element={<Guarded />}>
           <Route index element={<Overview />} />
           <Route path="agents" element={<Agents />} />
@@ -57,6 +60,7 @@ function Routed() {
           <Route path="intake" element={<Intake />} />
           <Route path="policies" element={<Policies />} />
           <Route path="compliance" element={<Compliance />} />
+          <Route path="report-incident" element={<ReportIncident />} />
           <Route path="guardrails" element={<Guardrails />} />
           <Route path="live" element={<LiveMonitor />} />
           <Route path="observe" element={<Observe />} />

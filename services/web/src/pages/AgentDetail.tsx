@@ -495,10 +495,15 @@ function GovernanceTab({ ag, reload }: { ag: any; reload: () => void }) {
   const toast = useToast();
   const { can } = useSession();
   const [confirmRecert, setConfirmRecert] = useState(false);
+  const [scopeOpen, setScopeOpen] = useState(false);
   return (
     <div className="stack lg">
+      {scopeOpen && <RegulatoryScopeModal ag={ag} last={r.data?.items?.[0]?.answers ?? {}} onClose={() => setScopeOpen(false)} onDone={() => { setScopeOpen(false); toast('Assessment recorded'); r.reload(); c.reload(); reload(); }} />}
       <div className="grid g2">
-        <Card title="Risk assessments" actions={can('risk:assess') && <button className="btn sm" onClick={async () => { try { await post(`/v1/agents/${ag.agent_id}/assessments`, { answers: { data_classes: ag.data_classes, autonomy_level: ag.autonomy_level, external_actions: ag.external_actions, user_population: ag.user_population, tools: ag.tools, regulated_use: ag.regulated_use } }); toast('Assessment recorded'); r.reload(); reload(); } catch (e) { toast((e as Error).message, true); } }}>Reassess</button>}>
+        <Card title="Risk assessments" actions={can('risk:assess') && <button className="btn sm" onClick={() => setScopeOpen(true)}>Reassess</button>}>
+          {(ag.regulatory?.us_state_rules ?? []).length > 0 && (
+            <div className="row" style={{ gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>{ag.regulatory.us_state_rules.map((x: string) => <Pill key={x} tone="warn">{x}</Pill>)}</div>
+          )}
           {(r.data?.items ?? []).length === 0 ? <Empty>No assessments yet.</Empty> : r.data.items.slice(0, 5).map((x: any) => (
             <div key={x.assessment_id ?? x.created_at} className="list-row"><Pill>Tier {x.override_tier ?? x.computed_tier}</Pill><span style={{ flex: 1 }}>{x.eu_ai_act_class ?? 'unclassified'} · score {x.score}</span><span className="muted small">{date(x.created_at)}</span></div>
           ))}
@@ -519,10 +524,11 @@ function GovernanceTab({ ag, reload }: { ag: any; reload: () => void }) {
           }}
         />
       )}
+      {can('agents:write') && <ComplianceEvidenceCard ag={ag} onSaved={() => { c.reload(); reload(); }} />}
       <Card flush title="Compliance controls">
         {!c.data ? <div style={{ padding: 20 }}><Loading /></div> : (
           <div className="table-wrap"><table className="t"><thead><tr><th>Framework</th><th>Clause</th><th>Requirement</th><th>Evidence</th><th>Status</th></tr></thead>
-            <tbody>{c.data.controls.map((x: any) => <tr key={x.control_id}><td>{x.framework.replace(/_/g, ' ')}</td><td>{x.clause}</td><td>{x.title}</td><td className="small muted">{x.evidence}</td><td><StatusPill status={x.status} /></td></tr>)}</tbody></table></div>
+            <tbody>{c.data.controls.map((x: any) => <tr key={`${x.control_id}:${x.evidence_type}`}><td>{x.framework.replace(/_/g, ' ')}</td><td>{x.clause}</td><td>{x.title}</td><td className="small muted">{x.evidence}</td><td><StatusPill status={x.status} /></td></tr>)}</tbody></table></div>
         )}
       </Card>
       <Card flush title="Lifecycle history">
@@ -663,5 +669,83 @@ function McpTab({ ag }: { ag: any }) {
         </Card>
       ))}
     </div>
+  );
+}
+
+const REGION_OPTIONS: SelectOption[] = ['EU', 'UK', 'US', 'India', 'Australia', 'Other'].map((v) => ({ value: v, label: v }));
+const US_STATE_OPTIONS: SelectOption[] = [{ value: 'California', label: 'California' }, { value: 'Colorado', label: 'Colorado' }, { value: 'Other US state', label: 'Other US state' }];
+const DOMAIN_OPTIONS: [string, string][] = [
+  ['none', 'None of these'], ['employment', 'Employment (hiring, promotion, discipline)'], ['education', 'Education'], ['credit', 'Credit and lending'],
+  ['insurance_pricing', 'Insurance'], ['housing', 'Housing'], ['healthcare', 'Healthcare'], ['essential_services', 'Essential or government services'],
+  ['biometrics', 'Biometrics'], ['critical_infrastructure', 'Critical infrastructure'], ['law_enforcement', 'Law enforcement'], ['migration', 'Migration'], ['justice', 'Justice']
+];
+
+/** Reassess with the regulatory scope questions that drive the EU, Colorado and California packs. */
+function RegulatoryScopeModal({ ag, last, onClose, onDone }: { ag: any; last: Record<string, any>; onClose: () => void; onDone: () => void }) {
+  const toast = useToast();
+  const [f, setF] = useState({
+    regions: (last.regions ?? []) as string[],
+    us_states: (last.us_states ?? []) as string[],
+    regulated_domain: (last.regulated_domain ?? 'none') as string,
+    interacts_with_people: last.interacts_with_people !== false,
+    generates_content: !!last.generates_content
+  });
+  const us = f.regions.includes('US');
+  const save = async () => {
+    const answers = {
+      ...last,
+      data_classes: ag.data_classes, autonomy_level: ag.autonomy_level, external_actions: ag.external_actions, user_population: ag.user_population, tools: ag.tools, regulated_use: ag.regulated_use,
+      regions: f.regions, us_states: us ? f.us_states : [], regulated_domain: f.regulated_domain === 'none' ? null : f.regulated_domain,
+      interacts_with_people: f.interacts_with_people, generates_content: f.generates_content
+    };
+    try { await post(`/v1/agents/${ag.agent_id}/assessments`, { answers }); onDone(); } catch (e) { toast((e as Error).message, true); }
+  };
+  return (
+    <Modal title={`Reassess ${ag.name}`} onClose={onClose} footer={<><button className="btn" onClick={onClose}>Cancel</button><button className="btn primary" disabled={f.regions.length === 0} onClick={save}>Record assessment</button></>}>
+      <div className="stack lg">
+        <span className="small muted">Data classes, autonomy and external actions come from the registry profile. These answers decide which regulations apply.</span>
+        <Field label="Where are its users and data?"><MultiSelect values={f.regions} onChange={(v) => setF({ ...f, regions: v })} options={REGION_OPTIONS} ariaLabel="Regions" /></Field>
+        {us && <Field label="Which US states are its users or affected people in?" hint="Colorado and California have their own AI rules."><MultiSelect values={f.us_states} onChange={(v) => setF({ ...f, us_states: v })} options={US_STATE_OPTIONS} ariaLabel="US states" /></Field>}
+        <Field label="Does it make or materially influence decisions about people in one of these areas?">
+          <select className="input" value={f.regulated_domain} onChange={(e) => setF({ ...f, regulated_domain: e.target.value })}>{DOMAIN_OPTIONS.map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select>
+        </Field>
+        <div className="grid g2">
+          <Field label="Do people talk to it directly?"><select className="input" value={String(f.interacts_with_people)} onChange={(e) => setF({ ...f, interacts_with_people: e.target.value === 'true' })}><option value="true">Yes</option><option value="false">No</option></select></Field>
+          <Field label="Does it generate text, images or audio people see?"><select className="input" value={String(f.generates_content)} onChange={(e) => setF({ ...f, generates_content: e.target.value === 'true' })}><option value="true">Yes</option><option value="false">No</option></select></Field>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+const EVIDENCE_FIELDS: { key: string; label: string; hint: string; url?: boolean }[] = [
+  { key: 'disclosure_text', label: 'AI disclosure or pre-use notice', hint: 'The text people see before or while using the agent' },
+  { key: 'model_card_url', label: 'Model card or developer documentation', hint: 'Link', url: true },
+  { key: 'evaluation_ref', label: 'Evaluation or bias test report', hint: 'Reference or link' },
+  { key: 'decision_explanation_url', label: 'Adverse decision explanation template', hint: 'Link to the plain-language explanation sent after an adverse outcome', url: true },
+  { key: 'consumer_rights_url', label: 'Consumer rights process', hint: 'Link to how people opt out, correct their data or appeal', url: true },
+  { key: 'human_review_process', label: 'Human review and reconsideration', hint: 'Who reviews contested decisions and how fast' }
+];
+
+/** Evidence the US state and EU controls read from the agent's custom attributes. */
+function ComplianceEvidenceCard({ ag, onSaved }: { ag: any; onSaved: () => void }) {
+  const toast = useToast();
+  const initial = Object.fromEntries(EVIDENCE_FIELDS.map((x) => [x.key, String(ag.custom_attributes?.[x.key] ?? '')]));
+  const [f, setF] = useState<Record<string, string>>(initial);
+  const dirty = EVIDENCE_FIELDS.some((x) => (f[x.key] ?? '') !== initial[x.key]);
+  const badUrl = EVIDENCE_FIELDS.some((x) => x.url && f[x.key] && !/^https?:\/\/\S+$/.test(f[x.key]));
+  return (
+    <Card title="Compliance evidence" actions={<button className="btn sm primary" disabled={!dirty || badUrl} onClick={async () => {
+      const attrs = Object.fromEntries(EVIDENCE_FIELDS.map((x) => [x.key, f[x.key]?.trim() ? f[x.key].trim() : null]));
+      try { await patch(`/v1/agents/${ag.agent_id}`, { custom_attributes: attrs }); toast('Evidence saved'); onSaved(); } catch (e) { toast((e as Error).message, true); }
+    }}>Save</button>}>
+      <div className="grid g2">
+        {EVIDENCE_FIELDS.map((x) => (
+          <Field key={x.key} label={x.label} hint={x.hint}>
+            <input className="input" value={f[x.key] ?? ''} placeholder={x.url ? 'https://' : ''} onChange={(e) => setF({ ...f, [x.key]: e.target.value })} />
+          </Field>
+        ))}
+      </div>
+    </Card>
   );
 }

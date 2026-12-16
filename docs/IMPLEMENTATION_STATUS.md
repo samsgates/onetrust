@@ -63,6 +63,8 @@ Legend: ✅ built and tested · 🟡 built, partial or not load-tested · ⛔ no
 - ✅ GOV-01 Rego policies plus no-code builder that generates Rego; GOV-03 unit tests and 7-day dry run required before activation; two-person rule for enforce mode
 - ✅ GOV-04 risk tier from questionnaire and signals with audited override; GOV-05 EU AI Act, NIST AI RMF, ISO 42001, ISO 23894 control libraries with mappings; GOV-06 sequential and parallel approvals, delegation, SLA timers; GOV-07 evidence packs as signed PDF and JSON with SHA-256 manifest
 - ✅ GOV-02 OpenFGA model and tuple API. With `OPENFGA_REQUIRED=true` the gateway requires OpenFGA and fails closed for every tier; otherwise it falls back to the agent's tool list in the bundle when OpenFGA is not configured.
+- ✅ US state AI law packs: Colorado ADMT law (SB 26-189, consequential decisions from 2027-01-01) and California AI laws (CCPA ADMT regulations, FEHA ADS rules, SB 947, bot disclosure, AB 1609, SB 942, SB 53). Scoped by the assessment's US states and decision domain; evidence comes from agent attributes (decision explanation, consumer rights, human review) and incident reports
+- ✅ Anonymous AI incident reporting: public form at `/report/<tenant>` and in-app form (anonymous or named), receipt code for status checks, triage with regulator deadlines (EU AI Act Art. 73, California SB 53). Anonymous reports store no user id, IP or user agent. Tenant setting `anonymous_incident_reporting` turns the channel off
 - ⛔ GOV-08 pushing policies into platform-native controls (R2).
 
 ### Guardrail gateway (GRD)

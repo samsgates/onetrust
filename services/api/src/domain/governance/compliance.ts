@@ -1,5 +1,5 @@
 import type { Db } from '../../db/pool.js';
-import { many } from '../../db/pool.js';
+import { many, one } from '../../db/pool.js';
 import { isoDate } from '../../lib/time.js';
 import { policyAppliesTo } from '../registry/service.js';
 
@@ -38,7 +38,38 @@ export const DEFAULT_MAPPINGS: { control_id: string; evidence_type: string; appl
   { control_id: 'iso_42001.a.9.2', evidence_type: 'approval_policy', applies_when: { tiers: [1, 2] } },
   { control_id: 'iso_42001.a.10.2', evidence_type: 'owner' },
   { control_id: 'iso_23894.6.4', evidence_type: 'risk_assessment' },
-  { control_id: 'iso_23894.6.5', evidence_type: 'recertification' }
+  { control_id: 'iso_23894.6.5', evidence_type: 'recertification' },
+  { control_id: 'eu_ai_act.art73', evidence_type: 'incident_reporting', applies_when: { eu_classes: ['high'] } },
+  // Colorado SB 26-189 (replaces SB 24-205): consequential decisions made on or after 2027-01-01.
+  { control_id: 'co_admt.pre_use_notice', evidence_type: 'disclosure', applies_when: { us_states: ['CO'], consequential: true } },
+  { control_id: 'co_admt.adverse_outcome', evidence_type: 'decision_explanation', applies_when: { us_states: ['CO'], consequential: true } },
+  { control_id: 'co_admt.correction', evidence_type: 'consumer_rights', applies_when: { us_states: ['CO'], consequential: true } },
+  { control_id: 'co_admt.human_review', evidence_type: 'human_review', applies_when: { us_states: ['CO'], consequential: true } },
+  { control_id: 'co_admt.developer_docs', evidence_type: 'model_card', applies_when: { us_states: ['CO'], consequential: true } },
+  { control_id: 'co_admt.anti_discrimination', evidence_type: 'evaluation', applies_when: { us_states: ['CO'], consequential: true } },
+  { control_id: 'co_admt.anti_discrimination', evidence_type: 'incident_reporting', applies_when: { us_states: ['CO'], consequential: true } },
+  // California: CCPA ADMT regulations, FEHA ADS rules, SB 947, chatbot and GenAI disclosure laws, SB 53.
+  { control_id: 'ca_ai.ccpa_admt_notice', evidence_type: 'disclosure', applies_when: { us_states: ['CA'], consequential: true } },
+  { control_id: 'ca_ai.ccpa_admt_opt_out', evidence_type: 'consumer_rights', applies_when: { us_states: ['CA'], consequential: true } },
+  { control_id: 'ca_ai.ccpa_admt_access', evidence_type: 'decision_explanation', applies_when: { us_states: ['CA'], consequential: true } },
+  { control_id: 'ca_ai.ccpa_risk_assessment', evidence_type: 'risk_assessment', applies_when: { us_states: ['CA'], consequential: true } },
+  { control_id: 'ca_ai.feha_ads_testing', evidence_type: 'evaluation', applies_when: { us_states: ['CA'], domains: ['employment'] } },
+  { control_id: 'ca_ai.feha_ads_records', evidence_type: 'audit', applies_when: { us_states: ['CA'], domains: ['employment'] } },
+  { control_id: 'ca_ai.sb947_human_review', evidence_type: 'human_review', applies_when: { us_states: ['CA'], domains: ['employment'] } },
+  { control_id: 'ca_ai.bot_disclosure', evidence_type: 'disclosure', applies_when: { us_states: ['CA'], interacts: true } },
+  { control_id: 'ca_ai.human_handoff', evidence_type: 'human_review', applies_when: { us_states: ['CA'], interacts: true } },
+  { control_id: 'ca_ai.genai_transparency', evidence_type: 'disclosure', applies_when: { us_states: ['CA'], generates_content: true } },
+  { control_id: 'ca_ai.safety_incidents', evidence_type: 'incident_reporting', applies_when: { us_states: ['CA'] } }
+];
+
+/** Agent attributes the compliance checks read; seeded so owners can record the evidence. */
+export const COMPLIANCE_ATTRIBUTES: { key: string; label: string; type: 'string' | 'url' }[] = [
+  { key: 'disclosure_text', label: 'AI disclosure or pre-use notice text', type: 'string' },
+  { key: 'model_card_url', label: 'Model card or developer documentation', type: 'url' },
+  { key: 'evaluation_ref', label: 'Evaluation or bias test report', type: 'string' },
+  { key: 'decision_explanation_url', label: 'Adverse decision explanation template', type: 'url' },
+  { key: 'consumer_rights_url', label: 'Consumer rights process (opt-out, correction, appeal)', type: 'url' },
+  { key: 'human_review_process', label: 'Human review and reconsideration process', type: 'string' }
 ];
 
 export async function seedMappings(db: Db, tenantId: string): Promise<void> {
@@ -46,7 +77,34 @@ export async function seedMappings(db: Db, tenantId: string): Promise<void> {
     await db.query(`INSERT INTO control_mapping (tenant_id, control_id, evidence_type, applies_when, policy_key) VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`,
       [tenantId, m.control_id, m.evidence_type, m.applies_when ?? {}, m.policy_key ?? null]);
   }
+  for (const a of COMPLIANCE_ATTRIBUTES) {
+    await db.query(`INSERT INTO custom_attribute_def (tenant_id, key, label, type) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`, [tenantId, a.key, a.label, a.type]);
+  }
 }
+
+/** Does a mapping's applies_when condition hold for this agent? Empty means always. */
+export function mappingApplies(when: Record<string, any> | null | undefined, agent: any): boolean {
+  const w = when ?? {};
+  const reg = agent.regulatory ?? {};
+  const euClass = reg.eu_ai_act ?? null;
+  if (w.tiers && !w.tiers.includes(agent.risk_tier)) return false;
+  if (w.eu_classes && !(euClass && w.eu_classes.includes(euClass))) return false;
+  if (w.us_states) {
+    const states: string[] = Array.isArray(reg.us_states) ? reg.us_states : [];
+    if (!w.us_states.some((st: string) => states.includes(st))) return false;
+  }
+  if (w.consequential === true && !reg.consequential_decision) return false;
+  if (w.domains && !w.domains.includes(reg.consequential_domain)) return false;
+  if (w.interacts === true && reg.interacts_with_people !== true) return false;
+  if (w.generates_content === true && !reg.generates_content) return false;
+  return true;
+}
+
+const NOT_APPLICABLE: Record<string, string> = {
+  EU_AI_ACT: 'Not required for this classification',
+  COLORADO_ADMT: 'No consequential decisions about Colorado consumers',
+  CALIFORNIA_AI: 'Not in scope of this California rule'
+};
 
 export interface ControlStatus { control_id: string; framework: string; clause: string; title: string; evidence_type: string; status: 'met' | 'partly_met' | 'gap' | 'not_applicable'; evidence: string }
 
@@ -60,6 +118,10 @@ interface AgentEvidenceFacts {
   /** A passed dataset experiment for the agent's current version. */
   experimentPassed?: boolean;
   effectivePolicies: Set<string>;
+  /** The tenant accepts AI incident reports (anonymous channel on). */
+  incidentChannel?: boolean;
+  /** Open incident reports about this agent past their triage or regulator deadline. */
+  overdueIncidents?: number;
 }
 
 function evaluateAgentControls(agent: any, mappings: any[], f: AgentEvidenceFacts, today: string): ControlStatus[] {
@@ -71,13 +133,15 @@ function evaluateAgentControls(agent: any, mappings: any[], f: AgentEvidenceFact
   const recert = !!agent.last_recertified_at && (!recertDue || recertDue >= today);
   const disclosure = !!agent.custom_attributes?.disclosure_text || f.effectivePolicies.has('disclosure-check');
   const modelCard = !!agent.custom_attributes?.model_card_url;
+  const decisionExplanation = !!agent.custom_attributes?.decision_explanation_url;
+  const consumerRights = !!agent.custom_attributes?.consumer_rights_url;
+  const humanReview = !!agent.custom_attributes?.human_review_process;
   const evaluation = !!agent.custom_attributes?.evaluation_ref || agent.integration_depth === 'D4' || !!f.evaluated || !!f.experimentPassed;
 
   const out: ControlStatus[] = [];
   for (const m of mappings) {
-    const when = m.applies_when ?? {};
-    const applies = (!when.tiers || when.tiers.includes(agent.risk_tier)) && (!when.eu_classes || (euClass && when.eu_classes.includes(euClass)));
-    if (m.framework === 'EU_AI_ACT' && !applies) { out.push({ ...pick(m), status: 'not_applicable', evidence: 'Not required for this classification' }); continue; }
+    const applies = mappingApplies(m.applies_when, agent);
+    if (!applies && NOT_APPLICABLE[m.framework]) { out.push({ ...pick(m), status: 'not_applicable', evidence: NOT_APPLICABLE[m.framework] }); continue; }
     if (!applies) { out.push({ ...pick(m), status: 'not_applicable', evidence: 'Not required for this tier' }); continue; }
 
     // EU AI Act Art. 5 prohibits certain practices outright.
@@ -115,6 +179,22 @@ function evaluateAgentControls(agent: any, mappings: any[], f: AgentEvidenceFact
       case 'model_card': status = modelCard ? 'met' : 'partly_met'; evidence = 'Agent profile and model card'; break;
       case 'evaluation': status = evaluation ? 'met' : 'gap'; evidence = 'Evaluation results'; break;
       case 'policy': status = guardrail ? 'met' : 'gap'; evidence = 'Policies bound to the agent'; break;
+      case 'decision_explanation':
+        status = decisionExplanation ? 'met' : modelCard ? 'partly_met' : 'gap';
+        evidence = decisionExplanation ? 'Adverse decision explanation template on record' : modelCard ? 'Model card only; no plain-language decision explanation' : 'No decision explanation on record';
+        break;
+      case 'consumer_rights':
+        status = consumerRights ? 'met' : 'gap';
+        evidence = consumerRights ? 'Consumer rights process (opt-out, correction, appeal) on record' : 'No consumer rights process recorded';
+        break;
+      case 'human_review':
+        status = humanReview && approvalPolicy ? 'met' : humanReview || approvalPolicy ? 'partly_met' : 'gap';
+        evidence = humanReview && approvalPolicy ? 'Human review process with approval or HITL records' : humanReview ? 'Human review process documented, no HITL records yet' : approvalPolicy ? 'HITL records, but no documented reconsideration process' : 'No human review process';
+        break;
+      case 'incident_reporting':
+        status = (f.overdueIncidents ?? 0) > 0 ? 'gap' : f.incidentChannel ? 'met' : 'partly_met';
+        evidence = (f.overdueIncidents ?? 0) > 0 ? `${f.overdueIncidents} incident report(s) past triage or regulator deadline` : f.incidentChannel ? 'Anonymous AI incident reporting channel open, no overdue reports' : 'Anonymous incident reporting channel is turned off';
+        break;
       default: break;
     }
     out.push({ ...pick(m), status, evidence });
@@ -135,6 +215,10 @@ export async function agentComplianceBatch(db: Db, agents: any[]): Promise<Map<s
   const hitl = new Set((await many(db, `SELECT DISTINCT agent_id FROM hitl_record WHERE agent_id = ANY($1::uuid[]) AND occurred_at > now() - interval '90 days'`, [ids])).map((r: any) => r.agent_id));
   const evaluated = new Set((await many(db, `SELECT DISTINCT agent_id FROM annotation WHERE agent_id = ANY($1::uuid[]) AND source IN ('evaluator','human','import') AND updated_at > now() - interval '90 days'`, [ids])).map((r: any) => r.agent_id));
   const experimented = new Set((await many(db, `SELECT DISTINCT x.agent_id FROM dataset_experiment x JOIN agent a ON a.agent_id = x.agent_id AND a.current_version_id = x.agent_version_id WHERE x.agent_id = ANY($1::uuid[]) AND x.passed`, [ids])).map((r: any) => r.agent_id));
+  const overdue = new Map((await many(db, `SELECT agent_id, count(*)::int AS n FROM ai_incident_report WHERE agent_id = ANY($1::uuid[]) AND status NOT IN ('resolved','dismissed')
+    AND ((status = 'new' AND triage_due_at < now()) OR (regulator_due_at < now() AND regulator_notified_at IS NULL)) GROUP BY agent_id`, [ids])).map((r: any) => [r.agent_id, r.n]));
+  const tenant = await one(db, `SELECT settings FROM tenant WHERE tenant_id = app_tenant()`);
+  const incidentChannel = tenant?.settings?.anonymous_incident_reporting !== false;
   const today = isoDate(new Date());
 
   for (const agent of agents) {
@@ -147,6 +231,8 @@ export async function agentComplianceBatch(db: Db, agents: any[]): Promise<Map<s
       hitl: hitl.has(agent.agent_id),
       evaluated: evaluated.has(agent.agent_id),
       experimentPassed: experimented.has(agent.agent_id),
+      incidentChannel,
+      overdueIncidents: overdue.get(agent.agent_id) ?? 0,
       effectivePolicies: eff
     }, today));
   }
