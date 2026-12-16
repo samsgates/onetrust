@@ -4,7 +4,8 @@ import { evaluateTransition, type TransitionFacts } from '../src/domain/registry
 import { compileFilter } from '../src/lib/filter.js';
 import { chainHash, GENESIS } from '../src/services/audit.js';
 import { laneFor, slaDue, nextStage } from '../src/domain/intake/lanes.js';
-import { riskScore, tierFor, euAiActClass, type RiskSignals } from '../src/domain/governance/risk.js';
+import { riskScore, tierFor, euAiActClass, classify, signalsFromAnswers, type RiskSignals } from '../src/domain/governance/risk.js';
+import { mappingApplies, DEFAULT_MAPPINGS } from '../src/domain/governance/compliance.js';
 import { builderToRego } from '../src/domain/governance/builder.js';
 import { compareWindows } from '../src/domain/change/actions.js';
 import { quadrant } from '../src/domain/portfolio/routes.js';
@@ -101,7 +102,7 @@ describe('filter language', () => {
 });
 
 describe('risk and intake', () => {
-  const s: RiskSignals = { dataSensitivity: 2, autonomy: 3, externalActions: true, userPopulation: 'external', regulatedDomain: null, prohibitedPractice: null, interactsWithPeople: true, generatesContent: true, region: ['EU'] };
+  const s: RiskSignals = { dataSensitivity: 2, autonomy: 3, externalActions: true, userPopulation: 'external', regulatedDomain: null, prohibitedPractice: null, interactsWithPeople: true, generatesContent: true, region: ['EU'], usStates: [], consequentialDomain: null };
   it('tiers high-autonomy external agents as tier 1 or 2', () => {
     expect(tierFor(s)).toBeLessThanOrEqual(2);
     expect(riskScore(s)).toBeGreaterThan(riskScore({ ...s, autonomy: 0, externalActions: false, dataSensitivity: 0, userPopulation: 'team' }));
@@ -109,6 +110,25 @@ describe('risk and intake', () => {
   it('classifies Annex III domains as high risk and prohibited practices as prohibited', () => {
     expect(euAiActClass({ ...s, regulatedDomain: 'employment' })).toBe('high');
     expect(euAiActClass({ ...s, prohibitedPractice: 'social_scoring' })).toBe('prohibited');
+  });
+  it('scopes the Colorado and California packs from the US states and decision domain answers', () => {
+    const sig = signalsFromAnswers({ regions: ['US'], us_states: ['California', 'Colorado'], regulated_domain: 'housing', interacts_with_people: true, generates_content: false });
+    expect(sig.usStates).toEqual(['CA', 'CO']);
+    expect(sig.consequentialDomain).toBe('housing');
+    expect(sig.regulatedDomain).toBeNull(); // housing is not an EU AI Act Annex III domain
+    const cls = classify(sig);
+    expect(cls.consequential_decision).toBe(true);
+    expect(cls.us_state_rules.join(' ')).toMatch(/Colorado ADMT/);
+    expect(cls.us_state_rules.join(' ')).toMatch(/CCPA ADMT/);
+    const agent = { risk_tier: 2, regulatory: cls };
+    expect(mappingApplies({ us_states: ['CO'], consequential: true }, agent)).toBe(true);
+    expect(mappingApplies({ us_states: ['CA'], domains: ['employment'] }, agent)).toBe(false);
+    expect(mappingApplies({ us_states: ['CA'], interacts: true }, agent)).toBe(true);
+    expect(mappingApplies({ us_states: ['CA'], generates_content: true }, agent)).toBe(false);
+    // Agents assessed before the packs existed have no us_states and are out of scope until reassessed.
+    expect(mappingApplies({ us_states: ['CO'] }, { risk_tier: 2, regulatory: { eu_ai_act: 'high' } })).toBe(false);
+    expect(mappingApplies({ eu_classes: ['high'] }, { risk_tier: 2, regulatory: { eu_ai_act: 'high' } })).toBe(true);
+    expect(DEFAULT_MAPPINGS.filter((m) => m.control_id.startsWith('co_admt.')).length).toBeGreaterThanOrEqual(6);
   });
   it('maps lanes to SLAs of 1, 5 and 15 business days', () => {
     expect(laneFor(4, { ...s, autonomy: 0, externalActions: false, dataSensitivity: 0, userPopulation: 'team' })).toBe('fast');

@@ -34,6 +34,7 @@ const NAV_GROUPS: NavGroup[] = [
       { to: '/policies', label: 'Policies', icon: 'policies', perm: 'policies:read' },
       { to: '/compliance', label: 'Compliance', icon: 'compliance', perm: 'compliance:read' },
       { to: '/guardrails', label: 'Guardrails', icon: 'guardrails', perm: 'telemetry:read' },
+      { to: '/report-incident', label: 'Report AI incident', icon: 'bell' },
     ],
   },
   {

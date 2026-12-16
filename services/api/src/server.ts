@@ -23,6 +23,7 @@ import { connectRoutes } from './domain/registry/connect.js';
 import { mcpRoutes } from './domain/mcp/routes.js';
 import { qualityRoutes } from './domain/quality/routes.js';
 import { datasetRoutes } from './domain/quality/dataset-routes.js';
+import { incidentRoutes } from './domain/governance/incidents.js';
 import { signer } from './services/signing.js';
 import { brand } from './brand.js';
 import type { Router } from './http/app.js';
@@ -30,7 +31,7 @@ import type { Router } from './http/app.js';
 export function registerAll(r: Router) {
   authRoutes(r); registryRoutes(r); intakeRoutes(r); governanceRoutes(r); ledgerRoutes(r); telemetryRoutes(r); costRoutes(r);
   discoveryRoutes(r); changeRoutes(r); portfolioRoutes(r); integrationRoutes(r); adminRoutes(r); scimRoutes(r); dashboardRoutes(r);
-  graphqlRoutes(r); internalRoutes(r); connectRoutes(r); mcpRoutes(r); qualityRoutes(r); datasetRoutes(r);
+  graphqlRoutes(r); internalRoutes(r); connectRoutes(r); mcpRoutes(r); qualityRoutes(r); datasetRoutes(r); incidentRoutes(r);
   // Public key for verifying evidence packs and policy bundles.
   r.route('GET', '/v1/signing-keys', null, async () => ({ keys: [{ key_id: signer().keyId, alg: 'Ed25519', public_key_pem: signer().publicKeyPem }] }), { public: true });
   r.route('GET', '/v1/brand', null, async () => ({ name: brand.name, product_name: brand.productName, tagline: brand.tagline }), { public: true });
