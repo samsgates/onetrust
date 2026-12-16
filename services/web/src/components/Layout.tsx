@@ -39,6 +39,7 @@ const NAV_GROUPS: NavGroup[] = [
   {
     section: 'Operations',
     items: [
+      { to: '/live', label: 'Live monitor', icon: 'live', perm: 'telemetry:read' },
       { to: '/observe', label: 'Observe', icon: 'observe', perm: 'telemetry:read' },
       { to: '/change', label: 'Change actions', icon: 'change', perm: 'recommendations:read' },
       { to: '/integrations', label: 'Integrations', icon: 'integrations', perm: 'connectors:read' },

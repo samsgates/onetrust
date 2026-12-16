@@ -35,7 +35,11 @@ The web console, captured from a live deployment with sample data (dark theme).
 </tr>
 <tr>
 <td><b>Integrations</b><br>Connectors that discover agents, pull cost and evidence, and act on source platforms.<br><img src="docs/screenshots/integrations.jpg" alt="Integrations"></td>
-<td></td>
+<td><b>Live monitor</b><br>Real-time wall screen: live KPIs, activity, agent status board and event stream.<br><img src="docs/screenshots/live-dashboard.jpg" alt="Live monitor dashboard"></td>
+</tr>
+<tr>
+<td><b>Live monitor, 3D world</b><br>Every agent as a cartoon robot acting out its live state around the control tower.<br><img src="docs/screenshots/live-3d.jpg" alt="Live monitor 3D world"></td>
+<td><b>Live monitor, night</b><br>The 3D world follows the console's dark theme.<br><img src="docs/screenshots/live-3d-night.jpg" alt="Live monitor 3D world at night"></td>
 </tr>
 </table>
 
