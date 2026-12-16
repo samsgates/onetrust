@@ -36,7 +36,7 @@ export default function LiveMonitor() {
       actions={<div className="row" style={{ gap: 12 }}>
         <div className="seg" role="tablist" aria-label="View">
           <button role="tab" aria-selected={view === 'dashboard'} className={view === 'dashboard' ? 'active' : ''} onClick={() => setView('dashboard')}><Icon name="portfolio" size={16} />Dashboard</button>
-          <button role="tab" aria-selected={view === '3d'} className={view === '3d' ? 'active' : ''} onClick={() => setView('3d')}><Icon name="cube" size={16} />3D world</button>
+          <button role="tab" aria-selected={view === '3d'} className={view === '3d' ? 'active' : ''} onClick={() => setView('3d')}><Icon name="cube" size={16} />3D view</button>
         </div>
       </div>}>
       <div ref={wrap} className={`live-wrap${full ? ' full' : ''}`}>
@@ -52,7 +52,7 @@ export default function LiveMonitor() {
         <ErrorBox error={error} onRetry={() => void refresh()} />
         {snap && !snap.telemetryAvailable && <div className="banner warn">The telemetry store is not reachable, so live figures may be incomplete.</div>}
         {!snap ? <Loading rows={6} /> : view === 'dashboard' ? <DashboardView snap={snap} /> : (
-          <Suspense fallback={<div className="live-3d-loading">Loading the 3D world…</div>}>
+          <Suspense fallback={<div className="live-3d-loading">Loading the 3D operations room…</div>}>
             <LiveWorld snap={snap} intervalMs={Number(every) * 1000} full={full} />
           </Suspense>
         )}

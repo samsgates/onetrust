@@ -257,7 +257,7 @@ textarea.input.code { min-height: 320px; font-family: ui-monospace, SFMono-Regul
 @keyframes evfresh { 0% { background: var(--infobg); } 100% { background: transparent; } }
 .event-time { padding-top: 3px; flex: none; }
 .event-detail { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
-.live-3d { position: relative; height: calc(100vh - 210px); min-height: 520px; border-radius: var(--radius); overflow: hidden; border: 1px solid var(--bd); background: #bfe3fb; }
+.live-3d { position: relative; height: calc(100vh - 210px); min-height: 520px; border-radius: var(--radius); overflow: hidden; border: 1px solid var(--bd); background: #e6e9ee; }
 .live-3d.full { height: calc(100vh - 110px); }
 .live-3d-host { position: absolute; inset: 0; }
 .live-3d-canvas { display: block; width: 100%; height: 100%; cursor: grab; touch-action: none; }
