@@ -26,6 +26,7 @@ const NAV_GROUPS: NavGroup[] = [
       { to: '/intake', label: 'Intake', icon: 'intake', perm: 'intake:read' },
       { to: '/agents', label: 'Agents', icon: 'agents', perm: 'agents:read' },
       { to: '/mcp', label: 'MCP servers', icon: 'mcp', perm: 'mcp:read' },
+      { to: '/discovery', label: 'Shadow AI', icon: 'radar', perm: 'discovery:resolve' },
     ],
   },
   {

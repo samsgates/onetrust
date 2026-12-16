@@ -27,6 +27,7 @@ const Integrations = lazy(() => import('./pages/Integrations'));
 const Inbox = lazy(() => import('./pages/Inbox'));
 const Admin = lazy(() => import('./pages/Admin'));
 const McpServers = lazy(() => import('./pages/McpServers'));
+const ShadowAi = lazy(() => import('./pages/ShadowAi'));
 const McpServerDetail = lazy(() => import('./pages/McpServerDetail'));
 const TraceDetail = lazy(() => import('./pages/TraceDetail').then((m) => ({ default: m.TraceDetail })));
 const SessionDetail = lazy(() => import('./pages/TraceDetail').then((m) => ({ default: m.SessionDetail })));
@@ -50,6 +51,7 @@ function Routed() {
           <Route path="agents/:id" element={<AgentDetail />} />
           <Route path="agents/:id/ledger" element={<Ledger />} />
           <Route path="mcp" element={<McpServers />} />
+          <Route path="discovery" element={<ShadowAi />} />
           <Route path="mcp/:id" element={<McpServerDetail />} />
           <Route path="ledger" element={<Ledger />} />
           <Route path="contracts" element={<Contracts />} />

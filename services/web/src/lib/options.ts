@@ -88,6 +88,8 @@ export const NOTIFICATION_EVENT_OPTIONS: SelectOption[] = [
 
 export const WEBHOOK_EVENT_OPTIONS: SelectOption[] = [
   { value: 'agent.discovered', label: 'agent.discovered', hint: 'Agent' },
+  { value: 'discovery.shadow_ai_found', label: 'discovery.shadow_ai_found', hint: 'Shadow AI' },
+  { value: 'discovery.secret_exposed', label: 'discovery.secret_exposed', hint: 'Shadow AI' },
   { value: 'agent.registered', label: 'agent.registered', hint: 'Agent' },
   { value: 'agent.updated', label: 'agent.updated', hint: 'Agent' },
   { value: 'agent.state_changed', label: 'agent.state_changed', hint: 'Agent' },

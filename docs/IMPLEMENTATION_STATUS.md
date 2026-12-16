@@ -41,9 +41,10 @@ Legend: ✅ built and tested · 🟡 built, partial or not load-tested · ⛔ no
 
 ### Discovery (DSC)
 - ✅ DSC-02..04 scheduled and on-demand runs, matching order (explicit, platform id, identity, fingerprint), review queue, intake task with suggested owner
-- 🟡 DSC-01 connectors: Microsoft (Graph/Entra Agent ID, Dataverse) and ServiceNow are implemented against the vendors' documented APIs. Tests cover configuration validation, secret-reference enforcement and field mapping; no test calls a live or recorded vendor API. Salesforce is preview. Azure AI Foundry, Bedrock AgentCore, Vertex, Databricks, SAP Joule, UiPath, Adobe, GitHub scanning are listed as **planned** in the catalogue and cannot be installed.
+- 🟡 DSC-01 connectors: Microsoft (Graph/Entra Agent ID, Dataverse) and ServiceNow are implemented against the vendors' documented APIs. Tests cover configuration validation, secret-reference enforcement and field mapping; no test calls a live or recorded vendor API. Salesforce is preview. Azure AI Foundry, Bedrock AgentCore, Vertex, Databricks, SAP Joule, UiPath, Adobe are listed as **planned** in the catalogue and cannot be installed.
 - 🟡 DSC-06 unregistered traffic: ingest reports unattributed agents; the gateway rejects unknown keys rather than discovering them.
-- ⛔ DSC-05 code repository scanning.
+- 🟡 DSC-06 shadow AI scanners (preview): GitHub and GitLab repositories (SDKs, agent frameworks, MCP, model endpoints, committed AI keys, agent manifests), AWS (Lambda environment, SageMaker endpoints, AI keys in Secrets Manager), Azure (OpenAI and AI Services accounts with deployments, Foundry hubs and projects, App Service and Functions settings) and Google Cloud (Cloud Run and Functions environment, AI-capable API keys, Vertex endpoints, Secret Manager). Unmatched findings go to the review queue, never straight to the registry; exposed keys are tracked by fingerprint and last four characters only (`/v1/discovery/shadow/*`, console page Shadow AI). Not yet: ECS, Kubernetes, Azure Container Apps, git history, and verified against live accounts.
+- 🟡 DSC-05 code repository scanning: GitHub and GitLab scanners (preview), see DSC-06 below for coverage.
 
 ### Telemetry fabric (TEL)
 - ✅ TEL-01 OTLP gRPC and HTTP, GenAI semantic conventions (current and legacy names, versioned mapper)
