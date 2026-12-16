@@ -8,7 +8,7 @@ import type { DiscoveredAgent } from '../integrations/types.js';
 const AUTO_LINK_THRESHOLD = 0.9;   // FR-DSC-03
 const REVIEW_THRESHOLD = 0.45;
 
-const CATEGORY_BY_PLATFORM: Record<string, string> = { copilot_studio: 'CONV', salesforce: 'CONV', servicenow: 'TASK', entra: 'TASK', uipath: 'RPA', github: 'CODE', databricks: 'DATA' };
+const CATEGORY_BY_PLATFORM: Record<string, string> = { copilot_studio: 'CONV', salesforce: 'CONV', servicenow: 'TASK', entra: 'TASK', uipath: 'RPA', github: 'CODE', databricks: 'DATA', snowflake: 'DATA' };
 
 export interface MatchResult { method: string | null; confidence: number; agent_id: string | null }
 

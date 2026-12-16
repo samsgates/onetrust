@@ -41,7 +41,16 @@ Legend: ✅ built and tested · 🟡 built, partial or not load-tested · ⛔ no
 
 ### Discovery (DSC)
 - ✅ DSC-02..04 scheduled and on-demand runs, matching order (explicit, platform id, identity, fingerprint), review queue, intake task with suggested owner
-- 🟡 DSC-01 connectors: Microsoft (Graph/Entra Agent ID, Dataverse) and ServiceNow are implemented against the vendors' documented APIs. Tests cover configuration validation, secret-reference enforcement and field mapping; no test calls a live or recorded vendor API. Salesforce is preview. Azure AI Foundry, Bedrock AgentCore, Vertex, Databricks, SAP Joule, UiPath, Adobe, GitHub scanning are listed as **planned** in the catalogue and cannot be installed.
+- 🟡 DSC-01 connectors: Microsoft (Graph/Entra Agent ID, Dataverse) and ServiceNow are implemented against the vendors' documented APIs. Tests cover configuration validation, secret-reference enforcement and field mapping; no test calls a live or recorded vendor API. Preview discovery connectors, each tested against stubbed responses shaped like the vendor's documented API but not yet against a live tenant:
+  - **Salesforce Agentforce** (`salesforce`): BotDefinition and active BotVersion via SOQL; act deactivates or reactivates bot versions (Connect API).
+  - **Amazon Bedrock** (`bedrock_agentcore`): Bedrock Agents (ListAgents) and AgentCore runtimes (ListAgentRuntimes) per region, SigV4 signed (checked against AWS test vectors).
+  - **Google Vertex AI** (`vertex_agent_builder`): Agent Engine (reasoningEngines) and Agent Builder conversational agents (Dialogflow CX) per project and location; service account JWT exchange.
+  - **Databricks** (`databricks`): Model Serving endpoints with an `agent/*` task or a configured tag, optional Genie spaces; OAuth M2M or token.
+  - **Snowflake** (`snowflake`): Cortex Agents via `SHOW AGENTS IN ACCOUNT` on the SQL API; programmatic access token, OAuth or key pair JWT.
+  - **SAP** (`sap_joule`): SAP AI Core deployments per resource group; act stops a deployment. Joule agents have no public listing API yet.
+  - **UiPath** (`uipath`): agent processes in every Orchestrator folder; act disables or enables triggers and stops running jobs.
+
+  Azure AI Foundry, Adobe and GitHub scanning are still listed as **planned** in the catalogue and cannot be installed.
 - 🟡 DSC-06 unregistered traffic: ingest reports unattributed agents; the gateway rejects unknown keys rather than discovering them.
 - ⛔ DSC-05 code repository scanning.
 

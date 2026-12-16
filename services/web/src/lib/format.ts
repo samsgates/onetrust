@@ -75,7 +75,7 @@ export const titleCase = (s: string) => s.replace(/[_-]+/g, ' ').replace(/^\w/, 
 
 export const PLATFORM_LABELS: Record<string, string> = {
   servicenow: 'ServiceNow', salesforce: 'Salesforce', copilot_studio: 'Copilot Studio', microsoft: 'Microsoft 365', m365: 'Microsoft 365', azure_foundry: 'Azure AI Foundry',
-  bedrock: 'AWS Bedrock', vertex: 'Google Vertex AI', databricks: 'Databricks', sap: 'SAP', uipath: 'UiPath', custom: 'Custom code', openai: 'OpenAI', anthropic: 'Anthropic', workday: 'Workday', adobe: 'Adobe'
+  bedrock: 'AWS Bedrock', vertex: 'Google Vertex AI', databricks: 'Databricks', snowflake: 'Snowflake', sap: 'SAP', uipath: 'UiPath', custom: 'Custom code', openai: 'OpenAI', anthropic: 'Anthropic', workday: 'Workday', adobe: 'Adobe'
 };
 export const platformLabel = (p: string | null | undefined) => (p ? PLATFORM_LABELS[p] ?? titleCase(p) : '—');
 export const CATEGORY_LABELS: Record<string, string> = { TASK: 'Task', CONV: 'Assistant', DATA: 'Data', GUARD: 'Guardrail', OBS: 'Observability', ROI: 'Value', GOV: 'Governance', ORCH: 'Orchestrator', CODE: 'Coding', META: 'Meta-agent', AUTO: 'Autonomous', MAS: 'Multi-agent system' };
