@@ -115,6 +115,13 @@ Legend: ✅ built and tested · 🟡 built, partial or not load-tested · ⛔ no
 - ✅ Console (MCP servers list, discovered, usage and cost, server detail, agent MCP tab), API, CLI (`mcp …`, `kind: McpServer` manifests), SDK helpers in Python, TypeScript, Java and .NET
 - ⚠️ stdio servers can be registered and governed through `/v1/decide`, but the gateway proxies only HTTP transports
 
+### Vendor coverage (VCV)
+- ✅ Per-agent `governed_by` field (registry API, filter `governed_by eq 'microsoft_purview'`, policy input `input.agent.governed_by`)
+- ✅ Imported vendor guardrails (`vendor_guardrail`) and their results (`vendor_guardrail_event`): Microsoft connector reads Purview protection scopes for each linked Entra agent app (`ProtectionScopes.Compute.All`, needs `purview_scope_user`), Defender for Cloud AI threat protection per subscription (`defender_subscription_ids`) and DLP / Defender alerts that name a known agent; ServiceNow connector reads the Now Assist Guardian configuration and log tables (`guardian_config_table`, `guardian_log_table`, remappable with field mappings `guardian_config` / `guardian_log`). Any other vendor can push through `POST /v1/vendor-guardrails/import`
+- ✅ Coverage per control (PII, secrets, prompt injection, harmful content, sensitive topics, audit log): verified (owner declared and vendor results imported), detected (imported, not confirmed) or not covered; `GET /v1/agents/:id/vendor-coverage`, console card on the agent's Governance tab, "Import guardrails" on connectors
+- ✅ Duplicate checks skipped: the bundle carries `skip_detectors` per agent and the gateway does not run those detectors (reported in `detectors.skipped`). Only for verified coverage that blocks inline, results newer than `vendor_coverage.max_age_hours` (default 48), agents below tier 1, and tenants whose `vendor_coverage.mode` is `skip` (default; `show` never skips)
+- ⚠️ ServiceNow Guardian table names differ by release and are not documented publicly, so they must be configured per instance; Purview inline evaluation assumes the agent's app calls Purview before sending content (Copilot and Foundry do)
+
 ## Deliberate deviations from the PRD architecture
 
 | PRD | This build | Why, and when to switch |

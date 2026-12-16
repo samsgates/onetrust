@@ -223,7 +223,7 @@ export const HANDLERS: Record<string, Handler> = {
     for (const c of due) {
       const a = adapterFor(c.kind);
       if (!a || a.maturity === 'planned') continue;
-      for (const fn of ['cost', 'evidence', 'evaluations'] as const) {
+      for (const fn of ['cost', 'evidence', 'evaluations', 'guardrails'] as const) {
         if (!a.functions.includes(fn)) continue;
         const ins = await db.query(`INSERT INTO job (tenant_id, kind, payload, dedupe_key) VALUES ($1,'connector.run',$2,$3) ON CONFLICT (dedupe_key) WHERE dedupe_key IS NOT NULL AND status = 'queued' DO NOTHING`,
           [t, { connector_id: c.connector_id, function: fn }, `conn:${c.connector_id}:${fn}`]);

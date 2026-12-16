@@ -6,6 +6,7 @@ import { Page } from '../components/Layout';
 import { TraceView } from '../components/TraceView';
 import { SessionsTable } from '../components/SessionView';
 import { QualityGateCard } from '../components/Datasets';
+import { VendorCoverageCard, governedByLabel } from '../components/VendorCoverage';
 import { Bar, Card, Combobox, Confirm, CopyButton, Empty, ErrorBox, Field, Loading, Modal, MultiSelect, Pill, StatusPill, Tabs, type SelectOption } from '../components/ui';
 import { del, get, patch, post, qs } from '../lib/api';
 import { categoryLabel, compact, currentPeriod, date, dateTime, money, monthLabel, ms, num, pct, platformLabel, signedMoney, time } from '../lib/format';
@@ -55,6 +56,7 @@ export default function AgentDetail() {
           <Pill tone={ag.risk_tier === 1 ? 'neg' : ag.risk_tier === 2 ? 'warn' : undefined}>Tier {ag.risk_tier}{ag.risk_tier === 1 ? ' · critical' : ''}</Pill>
           <Pill>Autonomy {ag.autonomy_level} · {AUTONOMY[ag.autonomy_level] ?? ''}</Pill>
           <Pill>Depth {ag.integration_depth}</Pill>
+          {governedByLabel(ag.governed_by) && <Pill tone="pos">{governedByLabel(ag.governed_by)}</Pill>}
           {ag.effective_policies?.length > 0 && <Pill tone="info">{ag.effective_policies.length} polic{ag.effective_policies.length === 1 ? 'y' : 'ies'}</Pill>}
         </div>
         <div className={`banner ${tone}`}><strong>{ag.status}:</strong>&nbsp;{ag.status_sentence}</div>
@@ -519,6 +521,7 @@ function GovernanceTab({ ag, reload }: { ag: any; reload: () => void }) {
           }}
         />
       )}
+      <VendorCoverageCard ag={ag} reload={reload} />
       <Card flush title="Compliance controls">
         {!c.data ? <div style={{ padding: 20 }}><Loading /></div> : (
           <div className="table-wrap"><table className="t"><thead><tr><th>Framework</th><th>Clause</th><th>Requirement</th><th>Evidence</th><th>Status</th></tr></thead>

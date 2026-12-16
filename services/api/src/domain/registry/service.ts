@@ -34,6 +34,8 @@ export const agentInput = z.object({
   tools: z.array(z.string().max(200)).max(200).optional(),
   models: z.array(z.string().max(200)).max(20).optional(),
   policy_keys: z.array(z.string().max(80)).max(100).optional(),
+  // Vendors whose native guardrails already govern this agent (e.g. microsoft_purview); see domain/coverage.
+  governed_by: z.array(z.string().regex(/^[a-z][a-z0-9_]{1,59}$/)).max(20).optional(),
   prompt_hash: z.string().max(128).optional(),
   permissions: z.record(z.string(), z.unknown()).optional(),
   custom_attributes: z.record(z.string(), z.unknown()).optional(),
@@ -126,8 +128,8 @@ export async function createAgent(db: Db, tenantId: string, input: AgentInput, a
   const tier = input.risk_tier ?? 3;
   const a = await one(db, `INSERT INTO agent (tenant_id, slug, name, description, purpose, category, platform, bu_id, cost_centre, owner_id, tech_owner_id,
       autonomy_level, risk_tier, lifecycle_state, integration_depth, data_classes, user_population, external_actions, regulated_use, environments,
-      tools, models, policy_keys, custom_attributes, timezone, approval_channel, fallback_model, content_capture, content_retention_days, sampling_rate, delegation, recertify_due)
-    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,
+      tools, models, policy_keys, custom_attributes, timezone, approval_channel, fallback_model, content_capture, content_retention_days, sampling_rate, delegation, governed_by, recertify_due)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,
       (now() + make_interval(days => CASE $13::smallint WHEN 1 THEN 90 WHEN 2 THEN 180 ELSE 365 END))::date)
     RETURNING *`, [
     tenantId, slug, input.name, input.description ?? '', input.purpose ?? '', input.category, input.platform, input.bu_id ?? null,
@@ -135,7 +137,7 @@ export async function createAgent(db: Db, tenantId: string, input: AgentInput, a
     input.integration_depth ?? 'D0', input.data_classes ?? [], input.user_population ?? null, input.external_actions ?? false,
     input.regulated_use ?? false, input.environments ?? [], input.tools ?? [], input.models ?? [], input.policy_keys ?? [],
     input.custom_attributes ?? {}, input.timezone ?? 'UTC', input.approval_channel ?? null, input.fallback_model ?? null,
-    input.content_capture ?? false, input.content_retention_days ?? 30, input.sampling_rate ?? 1, input.delegation ?? {}
+    input.content_capture ?? false, input.content_retention_days ?? 30, input.sampling_rate ?? 1, input.delegation ?? {}, [...new Set(input.governed_by ?? [])]
   ]);
   await createVersion(db, tenantId, a, input.delegation ? { ...input, permissions: { ...(input.permissions ?? {}), delegation: input.delegation } } : input, 'initial registration', actor.id);
   await syncDependencies(db, tenantId, a.agent_id, a.tools, a.models);
@@ -153,9 +155,9 @@ export async function createAgent(db: Db, tenantId: string, input: AgentInput, a
 
 const PATCHABLE = ['name', 'description', 'purpose', 'category', 'platform', 'bu_id', 'cost_centre', 'owner_id', 'tech_owner_id', 'autonomy_level',
   'risk_tier', 'integration_depth', 'data_classes', 'user_population', 'external_actions', 'regulated_use', 'environments', 'tools', 'models',
-  'policy_keys', 'custom_attributes', 'timezone', 'approval_channel', 'fallback_model', 'content_capture', 'content_retention_days', 'sampling_rate', 'delegation'] as const;
+  'policy_keys', 'custom_attributes', 'timezone', 'approval_channel', 'fallback_model', 'content_capture', 'content_retention_days', 'sampling_rate', 'delegation', 'governed_by'] as const;
 
-const GATEWAY_FIELDS = new Set(['risk_tier', 'autonomy_level', 'tools', 'models', 'policy_keys', 'fallback_model', 'approval_channel', 'data_classes', 'sampling_rate', 'content_capture', 'delegation', 'bu_id', 'timezone', 'integration_depth']);
+const GATEWAY_FIELDS = new Set(['risk_tier', 'autonomy_level', 'tools', 'models', 'policy_keys', 'fallback_model', 'approval_channel', 'data_classes', 'sampling_rate', 'content_capture', 'delegation', 'bu_id', 'timezone', 'integration_depth', 'governed_by']);
 
 export async function updateAgent(db: Db, tenantId: string, id: string, patch: Partial<AgentInput>, actor: Actor): Promise<any> {
   const before = await getAgent(db, id);
@@ -178,6 +180,7 @@ export async function updateAgent(db: Db, tenantId: string, id: string, patch: P
       throw badRequest(`content_retention_days cannot exceed tenant maximum of ${maxDays} days`);
     }
   }
+  if (patch.governed_by) patch = { ...patch, governed_by: [...new Set(patch.governed_by)].sort() };
   // Delegation limits are part of the agent's permissions: a change is versioned.
   if (patch.delegation !== undefined && canonicalJson(patch.delegation) !== canonicalJson(before.delegation ?? {})) {
     const last = await one(db, `SELECT permissions FROM agent_version WHERE agent_version_id = $1`, [before.current_version_id]);

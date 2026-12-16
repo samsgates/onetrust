@@ -98,7 +98,7 @@ export function integrationRoutes(r: Router) {
 
   r.route('POST', '/v1/connectors/:id/test', 'connectors:write', async (ctx) => ctx.tx((db) => runConnector(db, ctx.tenantId, ctx.params.id, 'test')));
   r.route('POST', '/v1/connectors/:id/run', 'connectors:write', async (ctx) => {
-    const b = ctx.body(z.object({ function: z.enum(['discover', 'cost', 'evidence', 'evaluations']), objects: z.array(z.string()).optional() }));
+    const b = ctx.body(z.object({ function: z.enum(['discover', 'cost', 'evidence', 'evaluations', 'guardrails']), objects: z.array(z.string()).optional() }));
     return ctx.tx(async (db) => {
       await getConnector(db, ctx.params.id);
       const id = await enqueue(db, ctx.tenantId, 'connector.run', { connector_id: ctx.params.id, function: b.function, objects: b.objects }, { dedupeKey: `conn:${ctx.params.id}:${b.function}` });

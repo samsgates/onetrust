@@ -75,6 +75,16 @@ export async function runConnector(db: Db, tenantId: string, connectorId: string
       written = res.written;
       hwm = out.highWaterMark;
       result = { records_read: read, records_written: written, unmatched_traces: res.unmatched, skipped: res.skipped };
+    } else if (fn === 'guardrails') {
+      if (!adapter.guardrails) throw badRequest(`${adapter.title} has no guardrails function`);
+      const links = await many(db, `SELECT platform, platform_agent_id, identity_id FROM platform_link`);
+      const out = await adapter.guardrails({ ...ctx, highWaterMark: hwm }, links);
+      read = out.guardrails.length + out.events.length;
+      const { importVendorResults } = await import('../coverage/service.js');
+      const res = await importVendorResults(db, tenantId, { guardrails: out.guardrails, events: out.events, checked: out.checked, connectorId: c.connector_id });
+      written = res.guardrails_upserted + res.events_written;
+      hwm = out.highWaterMark;
+      result = { ...res, notes: out.notes ?? [] };
     } else if (fn === 'discover') {
       if (!adapter.discover) throw badRequest(`${adapter.title} has no discovery function`);
       const agents = await adapter.discover(ctx);

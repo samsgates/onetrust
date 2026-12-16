@@ -1,6 +1,23 @@
 import type { CostRow } from '../cost/service.js';
 
-export type ConnectorFunction = 'discover' | 'telemetry' | 'cost' | 'evidence' | 'act' | 'evaluations';
+export type ConnectorFunction = 'discover' | 'telemetry' | 'cost' | 'evidence' | 'act' | 'evaluations' | 'guardrails';
+
+/**
+ * A native guardrail or policy read from a vendor (Microsoft Purview, Defender, ServiceNow Guardian).
+ * controls use the vocabulary in domain/coverage/controls.ts; applies_to says which agents it covers.
+ */
+export interface VendorGuardrail {
+  provider: string; external_id: string; name: string; controls: string[];
+  enforcement: 'block' | 'detect' | 'audit';
+  applies_to: { all?: boolean; platforms?: string[]; platform_agent_ids?: string[]; agent_ids?: string[] };
+  enabled?: boolean; raw?: Record<string, unknown>;
+}
+
+/** A result the vendor's guardrail recorded: a prompt or response it blocked or flagged. */
+export interface VendorGuardrailEvent {
+  provider: string; external_id: string; agent_hint?: string | null; control?: string | null;
+  action: 'blocked' | 'flagged' | 'allowed'; severity?: string | null; title?: string; ts: string; raw?: Record<string, unknown>;
+}
 
 /** An evaluation result read from an external tool (TEL-09), keyed by its id in that tool. */
 export interface ExternalEvaluation {
@@ -69,6 +86,11 @@ export interface Adapter {
   act?(ctx: AdapterContext, req: ActRequest): Promise<ActResult>;
   /** TEL-09: evaluation results and annotations recorded in an external tool since the high-water mark. */
   evaluations?(ctx: AdapterContext): Promise<{ records: ExternalEvaluation[]; highWaterMark: Record<string, unknown> }>;
+  /** Native guardrails and policies the vendor enforces, and the results they recorded since the high-water mark. */
+  guardrails?(ctx: AdapterContext, agents: { platform: string; platform_agent_id: string; identity_id?: string | null }[]): Promise<{
+    guardrails: VendorGuardrail[]; events: VendorGuardrailEvent[]; highWaterMark: Record<string, unknown>;
+    /** Providers this run read in full: their guardrails missing from the result are marked disabled. */
+    checked: string[]; notes?: string[] }>;
 }
 
 const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
