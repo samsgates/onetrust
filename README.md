@@ -8,6 +8,37 @@ custom code and model APIs.
 > registered trademark in the same market. The name lives only in `brand.config.json`. To rename:
 > edit that file, run `./scripts/check-brand.sh --fix`, rebuild the images.
 
+## Screenshots
+
+The web console, captured from a live deployment with sample data (dark theme).
+
+**Executive overview**: net value, benefit, cost and the agents that need action this month.
+
+![Executive overview](docs/screenshots/overview.jpg)
+
+<table>
+<tr>
+<td width="50%"><b>Agent registry</b><br>Every agent across platforms, with owner, risk tier, state and value.<br><img src="docs/screenshots/agents.jpg" alt="Agents"></td>
+<td width="50%"><b>Agent detail</b><br>Status, value, cost breakdown, health and open findings for one agent.<br><img src="docs/screenshots/agent-detail.jpg" alt="Agent detail"></td>
+</tr>
+<tr>
+<td><b>Policies</b><br>Policy as code, run in monitor or enforce mode at every gateway.<br><img src="docs/screenshots/policies.jpg" alt="Policies"></td>
+<td><b>Compliance</b><br>Controls mapped to EU AI Act, ISO/IEC 42001 and 23894, and NIST AI RMF.<br><img src="docs/screenshots/compliance.jpg" alt="Compliance"></td>
+</tr>
+<tr>
+<td><b>Runtime guardrails</b><br>Live gateway decisions and a per-agent kill switch.<br><img src="docs/screenshots/guardrails.jpg" alt="Runtime guardrails"></td>
+<td><b>Outcome ledger</b><br>Benefit and cost entries with method, confidence and evidence.<br><img src="docs/screenshots/ledger.jpg" alt="Outcome ledger"></td>
+</tr>
+<tr>
+<td><b>Cost and FinOps</b><br>Spend by component and budgets by business unit.<br><img src="docs/screenshots/cost.jpg" alt="Cost and FinOps"></td>
+<td><b>Portfolio</b><br>Value against risk for every agent, with waves, duplicates and forecasts.<br><img src="docs/screenshots/portfolio.jpg" alt="Portfolio"></td>
+</tr>
+<tr>
+<td><b>Integrations</b><br>Connectors that discover agents, pull cost and evidence, and act on source platforms.<br><img src="docs/screenshots/integrations.jpg" alt="Integrations"></td>
+<td></td>
+</tr>
+</table>
+
 ## What is in this repository
 
 | Path | What it is | Stack |
