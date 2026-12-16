@@ -1,4 +1,6 @@
 import { lookup } from 'node:dns/promises';
+import { lookup as dnsLookup, type LookupAddress, type LookupOptions } from 'node:dns';
+import { Agent, fetch as undiciFetch } from 'undici';
 import { isIP } from 'node:net';
 import { badRequest } from './errors.js';
 
@@ -149,4 +151,36 @@ export function assertSafeOutboundUrlSync(rawUrl: string, opts: Omit<OutboundUrl
     }
   }
   return u;
+}
+
+// ---------- connect-time guard (DNS rebinding) ----------
+// assertSafeOutboundUrl({ resolveDns: true }) checks the addresses a host resolves to, but fetch
+// resolves the name again when it connects; a hostile DNS server can answer with a public address
+// the first time and 169.254.169.254 or 10.x the second. safeFetch connects through an agent whose
+// lookup re-applies the same check to the address it actually dials.
+
+let guardedAgent: Agent | undefined;
+
+function guardedLookup(hostname: string, options: LookupOptions, cb: (err: NodeJS.ErrnoException | null, address: string | LookupAddress[], family?: number) => void): void {
+  dnsLookup(hostname, { ...options, all: true, verbatim: true }, (err, addrs) => {
+    if (err) return cb(err, '');
+    const list = addrs as LookupAddress[];
+    if (process.env.ALLOW_PRIVATE_OUTBOUND_URLS !== 'true') {
+      const bad = list.find((a) => isPrivateOrReservedIp(a.address));
+      if (bad) return cb(Object.assign(new Error(`Outbound host '${hostname}' resolved to a private or reserved address`), { code: 'EPRIVATEADDR' }), '');
+    }
+    if (list.length === 0) return cb(Object.assign(new Error(`Could not resolve outbound host '${hostname}'`), { code: 'ENOTFOUND' }), '');
+    if (options.all) return cb(null, list);
+    return cb(null, list[0].address, list[0].family);
+  });
+}
+
+export function outboundAgent(): Agent {
+  return (guardedAgent ??= new Agent({ connect: { lookup: guardedLookup as any } }));
+}
+
+/** fetch for tenant-supplied URLs: checks the URL, then re-checks the address at connect time. */
+export async function safeFetch(url: string | URL, init: RequestInit = {}, opts: OutboundUrlOptions = {}): Promise<Response> {
+  const u = await assertSafeOutboundUrl(String(url), { resolveDns: true, ...opts });
+  return undiciFetch(u, { ...(init as any), dispatcher: outboundAgent() }) as unknown as Promise<Response>;
 }

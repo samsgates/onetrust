@@ -60,6 +60,15 @@ const schema = z.object({
   VAULT_TOKEN: z.string().optional(),
 
   RATE_LIMIT_PER_MINUTE: z.coerce.number().int().positive().default(1000),
+  // Unauthenticated sign-in and token endpoints, per client IP.
+  AUTH_RATE_LIMIT_PER_MINUTE: z.coerce.number().int().positive().default(30),
+  // Which proxies may set X-Forwarded-For: 'true' (any; only when the API is never reachable directly),
+  // a hop count, or a comma list of addresses, CIDRs and the keywords loopback, linklocal, uniquelocal.
+  TRUST_PROXY: z.string().default('loopback,linklocal,uniquelocal'),
+  // Signing in with a bare OIDC id_token (no code exchange) is replayable; off unless a tenant needs it.
+  OIDC_ALLOW_ID_TOKEN_EXCHANGE: bool,
+  // Optional bearer token for /metrics; leave unset only when the API port is private.
+  METRICS_TOKEN: z.string().optional(),
   WORKER_CONCURRENCY: z.coerce.number().int().positive().max(64).default(4),
   WORKER_ID: z.string().default(`worker-${process.pid}`),
   OTEL_EXPORTER_OTLP_ENDPOINT: z.string().optional()
@@ -71,7 +80,7 @@ let cached: Config | undefined;
 
 /** Secrets may be mounted as files (Docker and Kubernetes secrets): NAME_FILE=/path sets NAME. */
 const FILE_VARS = ['DATABASE_URL', 'AUTH_TOKEN_SECRET', 'DATA_ENCRYPTION_KEY', 'SIGNING_PRIVATE_KEY_PEM', 'INTERNAL_SERVICE_TOKEN', 'CLICKHOUSE_PASSWORD',
-  'OPENFGA_API_TOKEN', 'VAULT_TOKEN', 'EMAIL_RELAY_TOKEN', 'BOOTSTRAP_ADMIN_PASSWORD'];
+  'OPENFGA_API_TOKEN', 'VAULT_TOKEN', 'EMAIL_RELAY_TOKEN', 'BOOTSTRAP_ADMIN_PASSWORD', 'METRICS_TOKEN'];
 export function resolveFileVars(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const out = { ...env };
   for (const k of FILE_VARS) {

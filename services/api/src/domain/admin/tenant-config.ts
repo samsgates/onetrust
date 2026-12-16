@@ -7,6 +7,7 @@ import { assertSafeOutboundUrl, assertSafeOutboundUrlSync } from '../../lib/outb
 import { isUuid } from '../../lib/uuid.js';
 import { ROLES } from '../../auth/rbac.js';
 import { loadTenantSso, type TenantSsoRow } from '../../auth/routes.js';
+import { loadTenantSaml, samlReady } from '../../auth/saml.js';
 import { clearOidcCache, discoverOidc } from '../../auth/tokens.js';
 import { config } from '../../config.js';
 import { invalidateTenantStore, loadTenantStorage, testS3Connection, type TenantStorageRow } from '../../services/storage.js';
@@ -96,7 +97,7 @@ export function normalizeAllowedDomains(domains: string[]): string[] {
   return [...out];
 }
 
-export function validateSsoInput(b: z.infer<typeof ssoUpdateSchema>) {
+export function validateSsoInput(b: z.infer<typeof ssoUpdateSchema>, otherSsoReady = false) {
   const issuer = b.issuer?.trim().replace(/\/+$/, '') || null;
   const clientId = b.client_id?.trim() || null;
   const audience = b.audience?.trim() || null;
@@ -108,8 +109,8 @@ export function validateSsoInput(b: z.infer<typeof ssoUpdateSchema>) {
     if (!issuer) throw badRequest('OIDC Issuer URL is required when SSO is enabled');
     if (!clientId) throw badRequest('OIDC Client ID is required when SSO is enabled');
   }
-  if (!b.local_auth_enabled && (!b.enabled || !issuer || !clientId)) {
-    throw badRequest('Enable and configure SSO (Issuer URL and Client ID) before disabling local password sign-in so admins are not locked out');
+  if (!b.local_auth_enabled && !otherSsoReady && (!b.enabled || !issuer || !clientId)) {
+    throw badRequest('Enable and configure SSO (OIDC Issuer URL and Client ID, or SAML) before disabling local password sign-in so admins are not locked out');
   }
   if (issuer) assertSafeOutboundUrlSync(issuer, { requireHttps });
   if (jwksUri) assertSafeOutboundUrlSync(jwksUri, { requireHttps });
@@ -206,7 +207,8 @@ export function tenantConfigRoutes(r: Router) {
 
   r.route('PUT', '/v1/admin/sso', 'admin:tenant', async (ctx) => {
     const b = ctx.body(ssoUpdateSchema);
-    const v = validateSsoInput(b);
+    const samlOn = await ctx.tx(async (db) => samlReady(await loadTenantSaml(db, ctx.tenantId)));
+    const v = validateSsoInput(b, samlOn);
     const result = await ctx.tx(async (db) => {
       const prev = await loadTenantSso(db, ctx.tenantId);
       let secretEnc = prev.client_secret_enc;

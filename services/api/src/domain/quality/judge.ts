@@ -2,7 +2,7 @@ import type { Db } from '../../db/pool.js';
 import { one } from '../../db/pool.js';
 import { FieldCipher } from '../../lib/crypto.js';
 import { badRequest, notFound } from '../../lib/errors.js';
-import { assertSafeOutboundUrl } from '../../lib/outbound.js';
+import { safeFetch } from '../../lib/outbound.js';
 import { resolveModelBaseUrl } from '../admin/tenant-config.js';
 
 export interface JudgeCall { system: string; user: string; model: string; keyId: string }
@@ -24,8 +24,7 @@ const callJudge: JudgeFn = async (db, tenantId, call) => {
   const apiKey = FieldCipher.fromConfig().decrypt(k.api_key_enc, `provider_key:${tenantId}:${k.upstream_name}`);
   const authHeader: Record<string, string> = k.auth_header === 'authorization' ? { authorization: `Bearer ${apiKey}` } : { [k.auth_header]: apiKey };
   if (k.style === 'anthropic') {
-    const url = await assertSafeOutboundUrl(`${base}/v1/messages`, { resolveDns: true });
-    const res = await fetch(url, {
+    const res = await safeFetch(`${base}/v1/messages`, {
       method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(60_000),
       headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01', ...(k.auth_header === 'authorization' ? authHeader : { 'x-api-key': apiKey }) },
       body: JSON.stringify({ model: call.model, max_tokens: 400, temperature: 0, system: call.system, messages: [{ role: 'user', content: call.user }] })
@@ -36,8 +35,7 @@ const callJudge: JudgeFn = async (db, tenantId, call) => {
     return { text, tokens: Number(j.usage?.input_tokens ?? 0) + Number(j.usage?.output_tokens ?? 0) };
   }
   const path = /\/v\d+(?:beta)?(?:\/openai)?$/.test(base) ? '/chat/completions' : '/v1/chat/completions';
-  const url = await assertSafeOutboundUrl(`${base}${path}`, { resolveDns: true });
-  const res = await fetch(url, {
+  const res = await safeFetch(`${base}${path}`, {
     method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(60_000),
     headers: { 'content-type': 'application/json', ...authHeader },
     body: JSON.stringify({ model: call.model, max_tokens: 400, temperature: 0, messages: [{ role: 'system', content: call.system }, { role: 'user', content: call.user }] })

@@ -1,7 +1,7 @@
 import type { Db } from '../db/pool.js';
 import { many } from '../db/pool.js';
 import { FieldCipher, hmacSha256 } from '../lib/crypto.js';
-import { assertSafeOutboundUrl } from '../lib/outbound.js';
+import { safeFetch } from '../lib/outbound.js';
 
 /** Fan out outbox events to matching webhook subscriptions (CloudEvents 1.0, section 9.6). */
 export async function dispatchOutbox(db: Db, tenantId: string) {
@@ -39,8 +39,7 @@ export async function deliverWebhooks(db: Db, _tenantId: string) {
     const ts = Math.floor(Date.now() / 1000).toString();
     let code: number | null = null, err: string | null = null;
     try {
-      await assertSafeOutboundUrl(d.url, { resolveDns: true });
-      const res = await fetch(d.url, { method: 'POST', body, redirect: 'manual', signal: AbortSignal.timeout(10_000), headers: {
+      const res = await safeFetch(d.url, { method: 'POST', body, redirect: 'manual', signal: AbortSignal.timeout(10_000), headers: {
         'content-type': 'application/cloudevents+json', 'x-timestamp': ts, 'x-signature': signDelivery(cipher.decrypt(d.secret_encrypted), ts, body), 'x-delivery-id': d.delivery_id } });
       code = res.status;
       await res.body?.cancel().catch(() => undefined);

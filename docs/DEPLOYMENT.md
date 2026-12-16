@@ -139,6 +139,16 @@ registry entirely. `MCP_REGISTRY_ENDPOINTS=false` keeps the gateway to the serve
 even when the registry knows another endpoint. Credentials for registry servers come from Vault
 (`mcp-<slug>`) or `MCP_AUTH_<SLUG>`.
 
+### SAML single sign-on
+
+Admin, then SSO: the SAML card shows the entity ID and assertion consumer service (ACS) URL to register
+in Okta, Entra ID, Ping or ADFS (`https://<host>/v1/auth/saml/<tenant>/acs`); the SP metadata is at
+`https://<host>/v1/auth/saml/<tenant>/metadata`. Paste the IdP's metadata XML to fill in its entity ID,
+sign-in URL and signing certificate. The IdP must sign assertions and send an email attribute (or an
+email-format NameID). Sign-in starts from the console (IdP-initiated sign-in is refused). During a
+certificate rollover, paste metadata that lists both certificates. Once SAML works, local password
+sign-in can be turned off in the OIDC card.
+
 ## 6. Operations
 
 - Health: `/healthz` (liveness) and `/readyz` (readiness) on api, gateway, ingest; `/metrics`

@@ -10,6 +10,7 @@ import { audit } from '../services/audit.js';
 import { discoverOidc, exchangeOidcCode, issueAccessToken, verifyIdpToken } from './tokens.js';
 import { ROLES, type RoleGrant, type Role, permissionsOf } from './rbac.js';
 import { brand } from '../brand.js';
+import { loadTenantSaml, samlReady, loginPath as samlLoginPath } from './saml.js';
 
 const REFRESH_COOKIE = 'platform_refresh';
 const MAX_FAILED = 5;
@@ -81,7 +82,7 @@ export async function rolesOf(db: Db, userId: string): Promise<RoleGrant[]> {
     .map((r) => ({ role: r.role as Role, bu_ids: r.bu_ids }));
 }
 
-async function issueSession(db: Db, tenantId: string, user: any, reply: any, familyId = uuidv7()) {
+export async function issueSession(db: Db, tenantId: string, user: any, reply: any, familyId = uuidv7()) {
   const roles = await rolesOf(db, user.user_id);
   const access = await issueAccessToken(user.user_id, {
     tid: tenantId, kind: 'user', name: user.display_name, email: user.email, roles, pid: user.person_id
@@ -110,9 +111,10 @@ export function authRoutes(r: Router) {
     let tenant: any = null;
     try { tenant = await tenantBySlug(q.tenant); } catch { tenant = null; }
     if (!tenant) {
-      return { brand, tenant: null, sso: null, local_auth: true };
+      return { brand, tenant: null, sso: null, saml: null, local_auth: true };
     }
-    const ssoCfg = await withTenant(tenant.tenant_id, (db) => loadTenantSso(db, tenant.tenant_id));
+    const [ssoCfg, samlCfg] = await withTenant(tenant.tenant_id, async (db) =>
+      [await loadTenantSso(db, tenant.tenant_id), await loadTenantSaml(db, tenant.tenant_id)] as const);
     let sso: Record<string, unknown> | null = null;
     if (ssoCfg.enabled && ssoCfg.issuer && ssoCfg.client_id) {
       let authorizationEndpoint: string | null = null;
@@ -137,6 +139,7 @@ export function authRoutes(r: Router) {
       brand,
       tenant: { slug: tenant.slug, name: tenant.name, region: tenant.region },
       sso,
+      saml: samlReady(samlCfg) ? { label: samlCfg.label, login_url: samlLoginPath(tenant.slug) } : null,
       local_auth: ssoCfg.local_auth_enabled
     };
   }, { public: true });
@@ -175,7 +178,7 @@ export function authRoutes(r: Router) {
     });
     if (!outcome.ok) throw outcome.err;
     return outcome.session;
-  }, { public: true });
+  }, { public: true, authRateLimit: true });
 
   // Exchange either an OIDC authorization code (+ PKCE, exchanged server-side) or a direct id_token for a session.
   r.route('POST', '/v1/auth/oidc/exchange', null, async (ctx) => {
@@ -218,6 +221,9 @@ export function authRoutes(r: Router) {
       });
       idToken = exchanged.id_token;
     } else {
+      // A bare id_token is a bearer credential with no proof it was issued to this browser; anyone who
+      // obtains one (logs, another app with the same client) could replay it until it expires.
+      if (!config().OIDC_ALLOW_ID_TOKEN_EXCHANGE) throw badRequest('Sign in with the authorization code flow; direct id_token exchange is disabled');
       idToken = b.id_token;
     }
 
@@ -263,7 +269,7 @@ export function authRoutes(r: Router) {
       u = await one(db, `SELECT * FROM app_user WHERE user_id = $1`, [u.user_id]);
       return issueSession(db, t.tenant_id, u, ctx.reply);
     });
-  }, { public: true });
+  }, { public: true, authRateLimit: true });
 
   // Rotating refresh tokens with reuse detection (a reused token revokes the family).
   r.route('POST', '/v1/auth/refresh', null, async (ctx) => {
@@ -328,7 +334,7 @@ export function authRoutes(r: Router) {
     const roles: RoleGrant[] = c.roles.map((role: Role) => ({ role, bu_ids: c.bu_ids }));
     const token = await issueAccessToken(c.client_id, { tid: c.tenant_id, kind: 'client', name: c.name, roles, scopes }, 3600);
     return { access_token: token, token_type: 'Bearer', expires_in: 3600 };
-  }, { public: true });
+  }, { public: true, authRateLimit: true });
 
   r.route('GET', '/v1/me', null, async (ctx) => {
     const perms = [...permissionsOf(ctx.p)];

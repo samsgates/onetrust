@@ -92,7 +92,7 @@ Legend: ✅ built and tested · 🟡 built, partial or not load-tested · ⛔ no
 ### Integrations (INT) and administration (ADM)
 - ✅ INT-01 catalogue with maturity, INT-02 credentials only as vault or secret references (rejected otherwise), INT-03 health, INT-04 field mappings without code
 - ✅ ADM-02 nine roles with business-unit scoping, ADM-03 hash-chained audit log with verification and export, ADM-04 theme preference
-- 🟡 ADM-01 OpenID Connect sign-in and SCIM 2.0 provisioning are built. ⛔ **SAML 2.0 is not built**; use an OIDC bridge (Entra ID, Okta and Ping all offer OIDC).
+- ✅ ADM-01 OpenID Connect and SAML 2.0 sign-in, and SCIM 2.0 provisioning. SAML is service-provider initiated (signed assertions required; InResponseTo, audience, destination, time window and replay are checked; IdP metadata import). IdP-initiated SAML, encrypted assertions and single logout are not built.
 
 ### Intake (INTK)
 - ✅ INTK-01..09, 12, 13: one queue for all channels, configurable questionnaires with branching, similar-agent check, completeness score, parallel reviews with SLA, approval producing registry record, risk tier, policy bundle and contract, ready-to-monitor checklist, rejected requests kept, cohorts
@@ -128,7 +128,7 @@ Legend: ✅ built and tested · 🟡 built, partial or not load-tested · ⛔ no
 
 1. Build the images in CI and run `docker compose up` or a Helm install in a staging cluster.
 2. Point a real agent at the gateway and ingest, and watch Guardrails and Observe fill.
-3. Load-test the gateway against the 25 ms p99 budget with your policy set.
+3. Load-test the gateway against the 25 ms p99 budget with your policy set (`loadtest/k6/gateway.js`), and the console and write paths at your expected head count (`loadtest/README.md`).
 4. Run each connector you need against a sandbox tenant of that vendor; adjust field mappings.
-5. Pen-test (the code has security controls, but no third-party test has been done).
+5. Pen-test. An internal code-level review is in [`SECURITY_REVIEW.md`](SECURITY_REVIEW.md); a third-party test of a staging deployment has not been done.
 6. Decide the product name and update `brand.config.json`.

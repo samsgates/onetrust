@@ -20,6 +20,8 @@ const SSO_PROVIDER_PRESETS: Record<string, { label: string; issuerPlaceholder: s
 
 export function SsoSettings() {
   const sso = useApi<any>('/v1/admin/sso');
+  const samlCfg = useApi<any>('/v1/admin/saml');
+  const samlReady = Boolean(samlCfg.data?.enabled && samlCfg.data?.idp_sso_url && samlCfg.data?.idp_certs?.length);
   const toast = useToast();
   const [f, setF] = useState<any>(null);
   const [saving, setSaving] = useState(false);
@@ -50,7 +52,7 @@ export function SsoSettings() {
   if (!sso.data || !f) return <Card title="Single Sign-On (OIDC)"><Loading /></Card>;
 
   const preset = SSO_PROVIDER_PRESETS[f.provider] ?? SSO_PROVIDER_PRESETS.custom;
-  const canDisableLocal = f.enabled && Boolean(f.issuer.trim()) && Boolean(f.client_id.trim());
+  const canDisableLocal = samlReady || (f.enabled && Boolean(f.issuer.trim()) && Boolean(f.client_id.trim()));
 
   const save = async () => {
     setSaving(true);
@@ -125,7 +127,7 @@ export function SsoSettings() {
                 value={String(f.enabled)}
                 onChange={(e) => {
                   const enabled = e.target.value === 'true';
-                  setF((p: any) => ({ ...p, enabled, local_auth_enabled: enabled ? p.local_auth_enabled : true }));
+                  setF((p: any) => ({ ...p, enabled, local_auth_enabled: enabled || samlReady ? p.local_auth_enabled : true }));
                 }}
               >
                 <option value="false">Disabled</option>
@@ -192,7 +194,7 @@ export function SsoSettings() {
             </Field>
             <Field
               label="Local / break-glass password sign-in"
-              hint={canDisableLocal ? 'Keep enabled while testing SSO; disable once verified to enforce SSO-only sign-in.' : 'Enable and configure SSO first before disabling local sign-in.'}
+              hint={canDisableLocal ? 'Keep enabled while testing SSO; disable once verified to enforce SSO-only sign-in.' : 'Enable and configure OIDC or SAML single sign-on first before disabling local sign-in.'}
             >
               <select
                 className="input"

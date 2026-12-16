@@ -8,8 +8,8 @@ interface Session {
   me: Me | null;
   ready: boolean;
   signIn: (tenant: string, email: string, password: string) => Promise<void>;
-  signInWithIdToken: (tenant: string, idToken: string) => Promise<void>;
   signInWithOidcCode: (tenant: string, payload: { code: string; code_verifier: string; redirect_uri: string; nonce?: string }) => Promise<void>;
+  signInWithSamlCode: (code: string) => Promise<string>;
   signOut: () => Promise<void>;
   can: (perm: string) => boolean;
   hasRole: (role: string) => boolean;
@@ -35,15 +35,16 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       setAccessToken(r.access_token);
       await loadMe();
     },
-    signInWithIdToken: async (tenant, idToken) => {
-      const r = await api<any>('/v1/auth/oidc/exchange', { method: 'POST', body: { tenant: tenant || undefined, id_token: idToken } });
-      setAccessToken(r.access_token);
-      await loadMe();
-    },
     signInWithOidcCode: async (tenant, payload) => {
       const r = await api<any>('/v1/auth/oidc/exchange', { method: 'POST', body: { tenant: tenant || undefined, ...payload } });
       setAccessToken(r.access_token);
       await loadMe();
+    },
+    signInWithSamlCode: async (code) => {
+      const r = await api<any>('/v1/auth/saml/exchange', { method: 'POST', body: { code } });
+      setAccessToken(r.access_token);
+      await loadMe();
+      return typeof r.next === 'string' ? r.next : '/';
     },
     signOut: async () => {
       try { await post('/v1/auth/logout'); } catch { /* ignore */ }
