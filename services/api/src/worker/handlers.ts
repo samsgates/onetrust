@@ -1,7 +1,7 @@
 import type { Db } from '../db/pool.js';
 import { one, many, getPool } from '../db/pool.js';
 import { buildBundle } from '../domain/governance/bundles.js';
-import { assertSafeOutboundUrl } from '../lib/outbound.js';
+import { safeFetch } from '../lib/outbound.js';
 import { computeContractRange, yesterday } from '../domain/ledger/service.js';
 import { reallocate } from '../domain/cost/service.js';
 import { runConnector } from '../domain/integrations/service.js';
@@ -154,18 +154,16 @@ export const HANDLERS: Record<string, Handler> = {
       try {
         if (c.kind === 'teams') {
           const url = await resolveCredential(c.target_ref, t);
-          await assertSafeOutboundUrl(url, { resolveDns: true });
           const card = { type: 'message', attachments: [{ contentType: 'application/vnd.microsoft.card.adaptive', content: { $schema: 'http://adaptivecards.io/schemas/adaptive-card.json', type: 'AdaptiveCard', version: '1.4',
             body: [{ type: 'TextBlock', text: n.title, weight: 'Bolder', wrap: true }, ...(n.body ? [{ type: 'TextBlock', text: n.body, wrap: true }] : [])],
             actions: link ? [{ type: 'Action.OpenUrl', title: n.kind === 'approval' ? 'Review and decide' : 'Open', url: link }] : [] } }] };
-          const res = await fetch(url, { method: 'POST', redirect: 'manual', headers: { 'content-type': 'application/json' }, body: JSON.stringify(card), signal: AbortSignal.timeout(15_000) });
+          const res = await safeFetch(url, { method: 'POST', redirect: 'manual', headers: { 'content-type': 'application/json' }, body: JSON.stringify(card), signal: AbortSignal.timeout(15_000) });
           await res.body?.cancel().catch(() => undefined);
           if (res.status >= 500 || res.status === 429) transientErrors++;
           results.push({ channel: c.name, status: res.status });
         } else if (c.kind === 'slack') {
           const url = await resolveCredential(c.target_ref, t);
-          await assertSafeOutboundUrl(url, { resolveDns: true });
-          const res = await fetch(url, { method: 'POST', redirect: 'manual', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(15_000),
+          const res = await safeFetch(url, { method: 'POST', redirect: 'manual', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(15_000),
             body: JSON.stringify({ text: n.title, blocks: [{ type: 'section', text: { type: 'mrkdwn', text: `*${n.title}*${n.body ? `\n${n.body}` : ''}` } }, ...(link ? [{ type: 'actions', elements: [{ type: 'button', text: { type: 'plain_text', text: 'Open' }, url: link }] }] : [])] }) });
           await res.body?.cancel().catch(() => undefined);
           if (res.status >= 500 || res.status === 429) transientErrors++;

@@ -13,6 +13,16 @@ import { audit } from '../services/audit.js';
 import { idempotencyPreHandler, idempotencyOnSend } from './idempotency.js';
 import { requirePerm, type Permission } from '../auth/rbac.js';
 import { makeCtx, type Ctx } from './context.js';
+import { safeEqual } from '../lib/crypto.js';
+
+/** X-Forwarded-For is only honoured from these proxies; trusting every hop lets clients pick their own IP. */
+export function parseTrustProxy(raw: string): boolean | number | string[] {
+  const v = raw.trim();
+  if (v === 'true') return true;
+  if (v === 'false' || v === '') return false;
+  if (/^\d+$/.test(v)) return Number(v);
+  return v.split(',').map((s) => s.trim()).filter(Boolean);
+}
 
 const httpDuration = new client.Histogram({
   name: 'http_request_duration_seconds',
@@ -27,7 +37,7 @@ type Method = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 
 export interface Router {
   app: FastifyInstance;
-  route(method: Method, path: string, perm: Permission | null, handler: Handler, opts?: { status?: number; public?: boolean; bodyLimit?: number }): void;
+  route(method: Method, path: string, perm: Permission | null, handler: Handler, opts?: { status?: number; public?: boolean; bodyLimit?: number; authRateLimit?: boolean }): void;
 }
 
 export function router(app: FastifyInstance): Router {
@@ -38,7 +48,10 @@ export function router(app: FastifyInstance): Router {
         method,
         url: path,
         bodyLimit: opts.bodyLimit,
-        config: { public: opts.public ?? false, perm: perm ?? undefined },
+        config: {
+          public: opts.public ?? false, perm: perm ?? undefined,
+          ...(opts.authRateLimit ? { rateLimit: { max: config().AUTH_RATE_LIMIT_PER_MINUTE, timeWindow: '1 minute', keyGenerator: (req: FastifyRequest) => `auth:${req.ip}` } } : {})
+        },
         handler: async (req: FastifyRequest, reply: FastifyReply) => {
           const ctx = makeCtx(req, reply, perm ?? undefined, opts.public ?? false);
           const out = await handler(ctx);
@@ -60,7 +73,8 @@ export async function buildApp(register: (r: Router) => Promise<void> | void): P
       redact: ['req.headers.authorization', 'req.headers.cookie', 'req.headers["x-internal-token"]']
     },
     bodyLimit: 10 * 1024 * 1024,
-    trustProxy: true,
+    // Cast: the boolean | number | list union trips Fastify's server-type overloads; every form is valid at runtime.
+    trustProxy: parseTrustProxy(cfg.TRUST_PROXY) as boolean,
     genReqId: (req) => {
       const h = req.headers['x-request-id'];
       return typeof h === 'string' && /^[A-Za-z0-9._-]{1,128}$/.test(h) ? h : randomBytes(8).toString('hex');
@@ -164,7 +178,12 @@ export async function buildApp(register: (r: Router) => Promise<void> | void): P
       return reply.code(503).send({ status: 'not_ready' });
     }
   });
-  app.get('/metrics', { config: { public: true } }, async (_req, reply) => {
+  app.get('/metrics', { config: { public: true } }, async (req, reply) => {
+    const token = cfg.METRICS_TOKEN;
+    if (token) {
+      const got = (req.headers.authorization ?? '').replace(/^Bearer\s+/i, '');
+      if (!safeEqual(got, token)) return reply.code(401).send({ status: 401, title: 'Unauthorized' });
+    }
     reply.type(client.register.contentType);
     return client.register.metrics();
   });

@@ -4,6 +4,7 @@ import { buildApp } from './http/app.js';
 import { config } from './config.js';
 import { closePool } from './db/pool.js';
 import { authRoutes } from './auth/routes.js';
+import { samlRoutes } from './auth/saml.js';
 import { registryRoutes } from './domain/registry/routes.js';
 import { intakeRoutes } from './domain/intake/routes.js';
 import { governanceRoutes } from './domain/governance/routes.js';
@@ -28,7 +29,7 @@ import { brand } from './brand.js';
 import type { Router } from './http/app.js';
 
 export function registerAll(r: Router) {
-  authRoutes(r); registryRoutes(r); intakeRoutes(r); governanceRoutes(r); ledgerRoutes(r); telemetryRoutes(r); costRoutes(r);
+  authRoutes(r); samlRoutes(r); registryRoutes(r); intakeRoutes(r); governanceRoutes(r); ledgerRoutes(r); telemetryRoutes(r); costRoutes(r);
   discoveryRoutes(r); changeRoutes(r); portfolioRoutes(r); integrationRoutes(r); adminRoutes(r); scimRoutes(r); dashboardRoutes(r);
   graphqlRoutes(r); internalRoutes(r); connectRoutes(r); mcpRoutes(r); qualityRoutes(r); datasetRoutes(r);
   // Public key for verifying evidence packs and policy bundles.

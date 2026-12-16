@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import { ModelKeysManager, SsoSettings, StorageSettings } from '../components/AdminConfigs';
+import { SamlSettings } from '../components/SamlSettings';
 import { ConnectEndpoints } from '../components/ConnectEndpoints';
 import { Card, Combobox, Confirm, CopyButton, Empty, ErrorBox, Field, Loading, Modal, MultiSelect, Pill, SecretRefInput, StatusPill, Tabs, type SelectOption } from '../components/ui';
 import { Page } from '../components/Layout';
@@ -56,7 +57,7 @@ export default function Admin() {
         {tab === 'users' && <Users />}
         {tab === 'roles' && <Roles />}
         {tab === 'tenant' && <Tenant />}
-        {tab === 'sso' && <SsoSettings />}
+        {tab === 'sso' && <div className="stack lg"><SsoSettings /><SamlSettings /></div>}
         {tab === 'storage' && <StorageSettings />}
         {tab === 'model_keys' && <ModelKeysManager />}
         {tab === 'units' && <Units />}

@@ -9,7 +9,7 @@ import { useSession } from '../lib/session';
 import { useTheme } from '../lib/theme';
 import { useDebouncedValue } from '../lib/useApi';
 
-interface AuthConfig { tenant: { slug: string; name: string; region: string } | null; sso: SsoConfig | null; local_auth: boolean }
+interface AuthConfig { tenant: { slug: string; name: string; region: string } | null; sso: SsoConfig | null; saml?: { label: string; login_url: string } | null; local_auth: boolean }
 
 const PROVIDER_LABELS: Record<string, string> = {
   okta: 'Okta',
@@ -25,7 +25,7 @@ function safeNext(raw: string | null | undefined): string {
 }
 
 export function SignIn() {
-  const { me, signIn, signInWithOidcCode } = useSession();
+  const { me, signIn, signInWithOidcCode, signInWithSamlCode } = useSession();
   const { dark, toggle } = useTheme();
   const [params] = useSearchParams();
   const nav = useNavigate();
@@ -71,6 +71,27 @@ export function SignIn() {
       .finally(() => setBusy(false));
   }, [params, signInWithOidcCode, nav]);
 
+  // SAML: the assertion consumer service redirects here with a one-time code (or an error) in the fragment.
+  useEffect(() => {
+    if (!window.location.hash) return;
+    const h = new URLSearchParams(window.location.hash.slice(1));
+    const code = h.get('saml_code');
+    const err = h.get('saml_error');
+    if (!code && !err) return;
+    window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    if (err) { setError(err); return; }
+    setBusy(true);
+    signInWithSamlCode(code!)
+      .then((to) => {
+        const slug = params.get('tenant');
+        if (slug) localStorage.setItem('tenant', slug);
+        nav(safeNext(to), { replace: true });
+      })
+      .catch((e) => setError((e as Error).message))
+      .finally(() => setBusy(false));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   if (me) return <Navigate to={next} replace />;
 
   const submit = async (e: React.FormEvent) => {
@@ -106,23 +127,32 @@ export function SignIn() {
       <section className="signin-form">
         <div className="stack lg" style={{ width: 'min(400px, 100%)' }}>
           <div className="row between"><h2 style={{ fontSize: 24 }}>Sign in</h2><button className="btn sm" onClick={toggle} aria-label="Switch theme"><Icon name={dark ? 'sun' : 'moon'} />{dark ? 'Light' : 'Dark'}</button></div>
-          <p className="muted">Use your organisation account.{cfg?.sso ? ` ${brand.name} never sees your password.` : ''}</p>
+          <p className="muted">Use your organisation account.{cfg?.sso || cfg?.saml ? ` ${brand.name} never sees your password.` : ''}</p>
           <Field label="Organisation"><input className="input" value={tenant} onChange={(e) => setTenant(e.target.value.trim())} placeholder="Your tenant (leave blank for the default)" autoComplete="organization" /></Field>
           {cfg?.sso && (
             <button className="btn primary" disabled={busy || !cfg.sso.authorization_endpoint} onClick={() => startSso(cfg.sso!, tenant, next).catch((e) => setError(e.message))}>
               {busy ? 'Redirecting…' : ssoLabel}
             </button>
           )}
+          {cfg?.saml && (
+            <button
+              className={`btn ${cfg.sso ? '' : 'primary'}`}
+              disabled={busy}
+              onClick={() => { if (tenant) localStorage.setItem('tenant', tenant); window.location.assign(`${cfg.saml!.login_url}?next=${encodeURIComponent(next)}`); }}
+            >
+              {busy ? 'Redirecting…' : `Continue with ${cfg.saml.label}`}
+            </button>
+          )}
           {cfg?.sso?.discovery_error && <div className="banner warn small">SSO discovery warning: {cfg.sso.discovery_error}</div>}
-          {cfg?.sso && cfg.local_auth && <div className="row" style={{ justifyContent: 'center' }}><span className="muted small">or break-glass account</span></div>}
+          {(cfg?.sso || cfg?.saml) && cfg.local_auth && <div className="row" style={{ justifyContent: 'center' }}><span className="muted small">or break-glass account</span></div>}
           {cfg?.local_auth && (
             <form className="stack lg" onSubmit={submit}>
               <Field label="Work email"><input className="input" type="email" required value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="username" /></Field>
               <Field label="Password"><input className="input" type="password" required value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" /></Field>
-              <button className={`btn ${cfg?.sso ? '' : 'primary'}`} type="submit" disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</button>
+              <button className={`btn ${cfg?.sso || cfg?.saml ? '' : 'primary'}`} type="submit" disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</button>
             </form>
           )}
-          {cfg && !cfg.sso && !cfg.local_auth && <div className="banner warn">No sign-in method is enabled for this tenant. Contact a tenant administrator to configure SSO.</div>}
+          {cfg && !cfg.sso && !cfg.saml && !cfg.local_auth && <div className="banner warn">No sign-in method is enabled for this tenant. Contact a tenant administrator to configure SSO.</div>}
           {error && <div className="banner neg" role="alert">{error}</div>}
           {cfg?.tenant && <span className="muted small">{cfg.tenant.name} · Region {cfg.tenant.region}</span>}
         </div>

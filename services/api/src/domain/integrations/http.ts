@@ -1,5 +1,5 @@
 import { sha256 } from '../../lib/crypto.js';
-import { assertSafeOutboundUrl } from '../../lib/outbound.js';
+import { assertSafeOutboundUrl, safeFetch } from '../../lib/outbound.js';
 import type { HttpClient } from './types.js';
 
 export class ConnectorHttpError extends Error {
@@ -12,7 +12,7 @@ export function httpClient(defaultHeaders: () => Promise<Record<string, string>>
     const parsed = await assertSafeOutboundUrl(url, { resolveDns: true });
     const retries = init.retries ?? 3;
     for (let attempt = 0; ; attempt++) {
-      const res = await fetch(parsed, {
+      const res = await safeFetch(parsed, {
         ...init,
         redirect: 'manual',
         headers: { accept: 'application/json', ...(await defaultHeaders()), ...(init.headers as Record<string, string> ?? {}) },
@@ -48,7 +48,7 @@ export async function clientCredentialsToken(tokenUrl: string, clientId: string,
   const hit = tokens.get(key);
   if (hit && hit.exp > Date.now() + 60_000) return hit.token;
   const body = new URLSearchParams({ grant_type: 'client_credentials', client_id: clientId, client_secret: clientSecret, ...(scope ? { scope } : {}), ...extra });
-  const res = await fetch(parsed, { method: 'POST', body, redirect: 'manual', headers: { 'content-type': 'application/x-www-form-urlencoded' }, signal: AbortSignal.timeout(30_000) });
+  const res = await safeFetch(parsed, { method: 'POST', body, redirect: 'manual', headers: { 'content-type': 'application/x-www-form-urlencoded' }, signal: AbortSignal.timeout(30_000) });
   if (!res.ok) {
     await res.body?.cancel().catch(() => undefined);
     throw new ConnectorHttpError(res.status, `Token request failed with ${res.status}`);
