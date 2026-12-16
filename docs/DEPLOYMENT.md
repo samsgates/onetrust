@@ -125,6 +125,31 @@ deny ends the stream with a provider-shaped error event, a redact rewrites the w
 checks the whole response first; `off` relays streams unchecked. Streamed MCP tool results are
 checked per message.
 
+### Output shield
+
+Every agent output (model responses, each streamed window, MCP tool results) passes the
+**output shield** before it is released, whatever policies the agent has. A block ends a stream
+with a provider-shaped error event. The tenant chooses the mode of each check under Admin, Tenant
+(`output_shield` setting, sent to gateways in the signed bundle):
+
+| Check | Engine | Default |
+|---|---|---|
+| Harmful content and jailbreaks | The hosted moderation model at `MODERATION_URL` | Block |
+| Attack code (XSS, SQL injection) | libinjection (`github.com/corazawaf/libinjection-go`, the engine behind the OWASP Core Rule Set's `@detectXSS` and `@detectSQLi`) | Monitor |
+
+`MODERATION_URL` takes any endpoint that speaks the OpenAI moderation format
+(`POST /moderations` with `input: [...]`, answering `results[].flagged` and `categories`): OpenAI's
+own, or a self-hosted classifier such as Llama Guard behind a thin adapter. A category containing
+`jailbreak` or `prompt_attack` is reported as a jailbreak. Set `MODERATION_MODEL`,
+`MODERATION_API_KEY` (or `_FILE`) and `MODERATION_TIMEOUT` (default 2s) as needed. Without a URL the
+shield checks attack code only, and the gateway logs a warning at start. The tenant's fail mode
+decides what happens when the model is unreachable: allow and record (default) or block. Each
+streamed window is one moderation call, so a larger `STREAM_WINDOW_CHARS` means fewer calls.
+
+Attack code starts in monitor mode because agents that write SQL or HTML by design trip it; list
+those agents under "Exempt from attack-code checks" before switching it to block. Policies also
+see the results, as `input.detectors.attack_code` and `input.detectors.moderation`.
+
 `OPENFGA_REQUIRED=true` makes OpenFGA the only source of tool permissions: the gateway will not
 start without it, and a failed check denies for every risk tier.
 

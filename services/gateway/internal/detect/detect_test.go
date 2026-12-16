@@ -48,3 +48,13 @@ func TestRedact(t *testing.T) {
 		t.Fatalf("selective redaction got %q", got)
 	}
 }
+
+func TestAttackCode(t *testing.T) {
+	// libinjection's README example, and ordinary text that must pass.
+	if r := Text("ok\n<script>alert('1')</script>"); !r.AttackCode.Found || r.AttackCode.Kinds[0] != KindXSS {
+		t.Fatalf("xss not found: %+v", r.AttackCode)
+	}
+	if r := Text("Use <b>bold</b> and <a href=\"https://example.com\">links</a>. It's 5-3=2, isn't it?"); r.AttackCode.Found {
+		t.Fatalf("benign text flagged: %+v", r.AttackCode)
+	}
+}

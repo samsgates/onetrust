@@ -128,6 +128,52 @@ type Manifest struct {
 	// MCP server registry and the tenant's enforcement mode (enforce, monitor, off).
 	MCPEnforcement string      `json:"mcp_enforcement,omitempty"`
 	MCPServers     []MCPServer `json:"mcp_servers,omitempty"`
+	// OutputShield: built-in checks on agent output, applied before any of it is released.
+	OutputShield OutputShield `json:"output_shield"`
+}
+
+// OutputShield modes are enforce (block), monitor (allow and record) or off. Empty modes take
+// the defaults below, so a bundle built before the shield existed still gets them.
+type OutputShield struct {
+	// Harmful: harmful content and jailbreaks, classified by the hosted moderation model.
+	Harmful string `json:"harmful,omitempty"`
+	// AttackCode: XSS and SQL injection in the output (libinjection).
+	AttackCode string `json:"attack_code,omitempty"`
+	// FailMode when the moderation model cannot be reached: open (allow, record) or closed (deny).
+	FailMode string `json:"fail_mode,omitempty"`
+	// ExemptAgents (ids or slugs) produce code or queries by design; attack-code checks skip
+	// them. The moderation model still applies.
+	ExemptAgents []string `json:"exempt_agents,omitempty"`
+}
+
+const (
+	DefaultShieldHarmful    = "enforce"
+	DefaultShieldAttackCode = "monitor"
+	DefaultShieldFailMode   = "open"
+)
+
+func shieldMode(v, def string) string {
+	switch v {
+	case "enforce", "monitor", "off":
+		return v
+	}
+	return def
+}
+
+func (o OutputShield) HarmfulMode() string { return shieldMode(o.Harmful, DefaultShieldHarmful) }
+func (o OutputShield) AttackCodeMode() string {
+	return shieldMode(o.AttackCode, DefaultShieldAttackCode)
+}
+func (o OutputShield) FailClosed() bool { return o.FailMode == "closed" }
+
+// Exempt reports whether the agent is exempt from attack-code checks.
+func (o OutputShield) Exempt(a *Agent) bool {
+	for _, x := range o.ExemptAgents {
+		if x == a.AgentID || x == a.Slug {
+			return true
+		}
+	}
+	return false
 }
 
 // Envelope is the control plane's response for GET /internal/bundle.

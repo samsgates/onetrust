@@ -50,6 +50,12 @@ gateway:
   providerPassthrough: false
   streamOutputCheck: window      # window | buffer | off: output policies on streamed responses
   streamWindowChars: 400
+  # Output shield's hosted moderation model (harmful content and jailbreaks). Empty url: off.
+  moderation:
+    url: ""                     # e.g. https://api.openai.com/v1/moderations
+    model: ""                   # e.g. omni-moderation-latest
+    timeout: 2s
+    apiKeySecret: {}            # { name: moderation-api-key, key: api-key }
   # Per-tenant provider keys from HashiCorp Vault (KV v2): <kvMount>/<path>/<tenant slug>/<upstream>,
   # falling back to <path>/_shared/<upstream>, field api_key. Rotate in Vault; gateways pick it up.
   vault:

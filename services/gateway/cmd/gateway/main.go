@@ -20,6 +20,7 @@ import (
 	"platform/gateway/internal/creds"
 	"platform/gateway/internal/events"
 	"platform/gateway/internal/fga"
+	"platform/gateway/internal/moderation"
 	"platform/gateway/internal/server"
 )
 
@@ -72,6 +73,13 @@ func main() {
 	sink := events.NewSink(cfg.ClickHouseURL, cfg.ClickHouseUser, cfg.ClickHousePassword, cfg.ClickHouseDatabase, log)
 	eng := server.NewEngine(store, f, sink, ctl, log, cfg.RecordDecisionInput)
 	eng.FGARequired = cfg.OpenFGARequired
+	if m := cfg.Moderation; m.URL != "" {
+		eng.Moderator = &moderation.Client{URL: m.URL, Model: m.Model, APIKey: m.APIKey, Timeout: m.Timeout, MaxChars: m.MaxChars,
+			HTTP: &http.Client{Timeout: m.Timeout + time.Second}}
+		log.Info("output shield moderation model configured", "url", m.URL, "model", m.Model)
+	} else {
+		log.Warn("MODERATION_URL not set: the output shield checks attack code only, not harmful content or jailbreaks")
+	}
 	srv := server.New(cfg, eng, store, f, log)
 	mcpSink := events.NewMCPSink(cfg.ClickHouseURL, cfg.ClickHouseUser, cfg.ClickHousePassword, cfg.ClickHouseDatabase, log)
 	srv.MCPCalls = mcpSink

@@ -46,6 +46,16 @@ spec:
             - { name: PROVIDER_PASSTHROUGH, value: {{ .Values.gateway.providerPassthrough | quote }} }
             - { name: STREAM_OUTPUT_CHECK, value: {{ .Values.gateway.streamOutputCheck | quote }} }
             - { name: STREAM_WINDOW_CHARS, value: {{ .Values.gateway.streamWindowChars | quote }} }
+            {{- with .Values.gateway.moderation }}
+            {{- if .url }}
+            - { name: MODERATION_URL, value: {{ .url | quote }} }
+            - { name: MODERATION_MODEL, value: {{ .model | quote }} }
+            - { name: MODERATION_TIMEOUT, value: {{ .timeout | default "2s" | quote }} }
+            {{- if .apiKeySecret }}
+            - { name: MODERATION_API_KEY, valueFrom: { secretKeyRef: { name: {{ .apiKeySecret.name | quote }}, key: {{ .apiKeySecret.key | quote }} } } }
+            {{- end }}
+            {{- end }}
+            {{- end }}
             {{- with .Values.gateway.vault }}
             {{- if .addr }}
             - { name: VAULT_ADDR, value: {{ .addr | quote }} }
