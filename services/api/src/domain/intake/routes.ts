@@ -2,10 +2,11 @@ import { z } from 'zod';
 import type { Router } from '../../http/app.js';
 import { one, many } from '../../db/pool.js';
 import { decodeCursor, pageOf, parseLimit } from '../../lib/pagination.js';
-import { buScope, assertBuAccess, hasRole, requirePerm } from '../../auth/rbac.js';
+import { buScope, assertBuAccess } from '../../auth/rbac.js';
 import { CATEGORIES } from '../registry/service.js';
 import { scopeClause } from '../registry/routes.js';
-import { advance, approve, decideTask, evaluateItem, getItem, onboard, reject, returnBuilt, submitIntake } from './service.js';
+import { advance, evaluateItem, getItem, onboard, reject, returnBuilt, submitIntake } from './service.js';
+import { approveIntakeAs, decideIntakeTaskAs, rejectIntakeAs } from './decisions.js';
 import { DEFAULT_QUESTIONNAIRE, INTAKE_TEMPLATES, visibleQuestions } from './templates.js';
 import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js';
 
@@ -16,7 +17,7 @@ export function intakeRoutes(r: Router) {
   r.route('GET', '/v1/intake/items', 'intake:read', async (ctx) => {
     const q = ctx.query(z.object({
       status: z.string().default('open'), lane: z.enum(['fast', 'standard', 'full']).optional(), stage: z.string().optional(),
-      channel: z.enum(CHANNELS).optional(), limit: z.string().optional(), cursor: z.string().optional()
+      channel: z.enum(CHANNELS).optional(), source_app: z.enum(['console', 'api', 'teams', 'slack', 'servicenow']).optional(), limit: z.string().optional(), cursor: z.string().optional()
     }));
     const limit = parseLimit(q.limit);
     const params: unknown[] = [];
@@ -26,11 +27,12 @@ export function intakeRoutes(r: Router) {
     if (q.lane) add('i.lane = ?', q.lane);
     if (q.stage) add('i.stage = ?', q.stage);
     if (q.channel) add('i.channel = ?', q.channel);
+    if (q.source_app) add('i.source_app = ?', q.source_app);
     const cur = decodeCursor(q.cursor);
     if (cur) { params.push(cur[0], cur[1]); where.push(`(i.created_at, i.item_id) < ($${params.length - 1}::timestamptz, $${params.length}::uuid)`); }
     params.push(limit + 1);
     return ctx.tx(async (db) => {
-      const rows = await many(db, `SELECT i.item_id, i.agent_id, i.ref_no, i.title, i.channel, i.kind, i.lane, i.stage, i.status, i.category, i.completeness, i.proposed_tier,
+      const rows = await many(db, `SELECT i.item_id, i.agent_id, i.ref_no, i.title, i.channel, i.source_app, i.kind, i.lane, i.stage, i.status, i.category, i.completeness, i.proposed_tier,
           i.suggested_classification->>'eu_ai_act_label' AS suggested_classification, i.confirmed_classification IS NOT NULL AS classification_confirmed,
           i.sla_due_at, i.stage_entered_at, i.created_at, jsonb_array_length(i.reuse_candidates) AS reuse_matches, o.display_name AS owner_name,
           extract(epoch FROM (now() - i.created_at)) / 86400 AS age_days
@@ -47,6 +49,7 @@ export function intakeRoutes(r: Router) {
     const scope = scopeClause(buScope(ctx.p, 'intake:read'), params, 'i.bu_id');
     const itemScope = `(${scope} OR i.bu_id IS NULL)`;
     const byChannel = await many(db, `SELECT i.channel, count(*)::int AS n, count(*) FILTER (WHERE i.status = 'open')::int AS open FROM intake_item i WHERE ${itemScope} GROUP BY i.channel`, params);
+    const bySource = await many(db, `SELECT i.source_app, count(*)::int AS n, count(*) FILTER (WHERE i.status = 'open')::int AS open FROM intake_item i WHERE ${itemScope} GROUP BY i.source_app`, params);
     const stageTimes = await many(db, `WITH h AS (
         SELECT i.lane, h.to_stage AS stage, h.at, lead(h.at) OVER (PARTITION BY h.item_id ORDER BY h.at) AS next_at
         FROM intake_stage_history h JOIN intake_item i ON i.item_id = h.item_id WHERE ${itemScope})
@@ -62,6 +65,7 @@ export function intakeRoutes(r: Router) {
     const dueToday = await one(db, `SELECT count(*)::int AS n FROM intake_review_task t JOIN intake_item i ON i.item_id = t.item_id WHERE t.status = 'open' AND t.due_at < now() + interval '1 day' AND ${itemScope}`, params);
     return {
       by_channel: Object.fromEntries(CHANNELS.map((c) => [c, byChannel.find((x) => x.channel === c) ?? { n: 0, open: 0 }])),
+      by_source_app: Object.fromEntries(bySource.map((x) => [x.source_app, { n: x.n, open: x.open }])),
       median_stage_hours: stageTimes, auto_approved_share: decided.approved ? decided.auto / decided.approved : 0,
       rejection_reasons: reasons, reuse: { suggested: decided.reuse_suggested, accepted: decided.reuse_accepted },
       onboarded_with_contract_share: onboarded.total ? onboarded.with_contract / onboarded.total : 0, tasks_due: dueToday.n
@@ -78,7 +82,7 @@ export function intakeRoutes(r: Router) {
       agent_id: z.string().uuid().optional(), cohort_id: z.string().uuid().optional()
     }));
     if (b.bu_id) assertBuAccess(ctx.p, 'intake:submit', b.bu_id);
-    return ctx.tx((db) => submitIntake(db, ctx.tenantId, b, ctx.actor, ctx.p.kind === 'user' ? ctx.p.id : null));
+    return ctx.tx((db) => submitIntake(db, ctx.tenantId, { ...b, source_app: ctx.p.kind === 'client' ? 'api' : 'console' }, ctx.actor, ctx.p.kind === 'user' ? ctx.p.id : null));
   }, { status: 201 });
 
   r.route('GET', '/v1/intake/items/:id', 'intake:read', async (ctx) => ctx.tx(async (db) => {
@@ -148,28 +152,7 @@ export function intakeRoutes(r: Router) {
 
   r.route('POST', '/v1/intake/items/:id/tasks/:kind/decision', 'intake:review', async (ctx) => {
     const b = ctx.body(z.object({ decision: z.enum(['approved', 'rejected']), comment: z.string().max(2000).optional() }));
-    const k = ctx.params.kind;
-    return ctx.tx(async (db) => {
-      const item = await getItem(db, ctx.params.id);
-      if (item.bu_id) assertBuAccess(ctx.p, 'intake:review', item.bu_id);
-      const task = item.tasks.find((t: any) => t.review_kind === k && t.status === 'open');
-      if (!task) throw notFound('Open review task');
-      if (item.requester_id && String(item.requester_id) === ctx.p.id && !hasRole(ctx.p, 'tenant_admin')) {
-        throw forbidden('Separation of duties: the requester cannot decide their own intake review task');
-      }
-      const isDelegate = task.delegated_to && String(task.delegated_to) === ctx.p.id;
-      if (!isDelegate) {
-        if (k === 'finance') requirePerm(ctx.p, 'contracts:approve_finance');
-        else if (k === 'security') {
-          if (!ctx.p.roles.some((g) => ['security_analyst', 'tenant_admin'].includes(g.role))) throw forbidden('Security review needs the security analyst role');
-        } else if (k === 'owner') {
-          if (!ctx.p.roles.some((g) => ['business_owner', 'tenant_admin'].includes(g.role))) throw forbidden('Owner review needs the business owner role');
-        } else {
-          if (!ctx.p.roles.some((g) => ['governance_lead', 'tenant_admin'].includes(g.role))) throw forbidden(`${k} review needs the governance lead role`);
-        }
-      }
-      return decideTask(db, ctx.tenantId, item.item_id, k, b.decision, b.comment, ctx.actor, ctx.p.kind === 'user' ? ctx.p.id : null);
-    });
+    return ctx.tx((db) => decideIntakeTaskAs(db, ctx.tenantId, ctx.p, ctx.params.id, ctx.params.kind, b.decision, b.comment, ctx.actor));
   });
 
   r.route('POST', '/v1/intake/items/:id/tasks/:kind/delegate', 'intake:review', async (ctx) => {
@@ -190,14 +173,7 @@ export function intakeRoutes(r: Router) {
 
   r.route('POST', '/v1/intake/items/:id/approve', 'intake:approve', async (ctx) => {
     const b = ctx.body(z.object({ note: z.string().max(2000).default('Approved') }));
-    return ctx.tx(async (db) => {
-      const item = await getItem(db, ctx.params.id);
-      if (item.bu_id) assertBuAccess(ctx.p, 'intake:approve', item.bu_id);
-      if (item.requester_id && String(item.requester_id) === ctx.p.id && !hasRole(ctx.p, 'tenant_admin')) {
-        throw forbidden('Separation of duties: the requester cannot approve their own intake item');
-      }
-      return approve(db, ctx.tenantId, item.item_id, ctx.actor, b.note);
-    });
+    return ctx.tx((db) => approveIntakeAs(db, ctx.tenantId, ctx.p, ctx.params.id, b.note, ctx.actor));
   });
   r.route('POST', '/v1/intake/items/:id/onboard', 'intake:approve', async (ctx) => ctx.tx(async (db) => {
     const item = await getItem(db, ctx.params.id);
@@ -206,11 +182,7 @@ export function intakeRoutes(r: Router) {
   }));
   r.route('POST', '/v1/intake/items/:id/reject', 'intake:review', async (ctx) => {
     const b = ctx.body(z.object({ reason: z.string().min(3).max(2000) }));
-    return ctx.tx(async (db) => {
-      const item = await getItem(db, ctx.params.id);
-      if (item.bu_id) assertBuAccess(ctx.p, 'intake:review', item.bu_id);
-      return reject(db, ctx.tenantId, item.item_id, b.reason, ctx.actor);
-    });
+    return ctx.tx((db) => rejectIntakeAs(db, ctx.tenantId, ctx.p, ctx.params.id, b.reason, ctx.actor));
   });
   r.route('POST', '/v1/intake/items/:id/withdraw', 'intake:submit', async (ctx) => {
     const b = ctx.body(z.object({ reason: z.string().min(3).max(2000) }));

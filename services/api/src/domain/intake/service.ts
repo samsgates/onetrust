@@ -3,6 +3,7 @@ import { one, many } from '../../db/pool.js';
 import { badRequest, conflict, notFound, guardFailed } from '../../lib/errors.js';
 import { audit, type Actor } from '../../services/audit.js';
 import { notify } from '../../services/notifications.js';
+import { queueApprovalCard, queueIntakeUpdate } from '../chat/queue.js';
 import { classify, signalsFromAnswers } from '../governance/risk.js';
 import { completeness, laneFor, monitorChecklist, nextStage, reviewersFor, slaDue, type Stage } from './lanes.js';
 import { parseDelegationRules, parseMemberAnswers, templateFor } from './templates.js';
@@ -67,7 +68,13 @@ export interface SubmitInput {
   manifest?: unknown;
   agent_id?: string | null;
   cohort_id?: string | null;
+  /** Where the request was made: the console, the API, or Teams, Slack or ServiceNow. */
+  source_app?: SourceApp;
+  /** How to reach the requester there for status updates (channel, thread, record). */
+  source_meta?: Record<string, unknown>;
 }
+
+export type SourceApp = 'console' | 'api' | 'teams' | 'slack' | 'servicenow';
 
 export async function submitIntake(db: Db, tenantId: string, input: SubmitInput, actor: Actor, requesterUserId: string | null): Promise<any> {
   const kind = input.kind ?? (input.channel === 'use_case_request' ? 'new_build' : 'existing');
@@ -76,14 +83,15 @@ export async function submitIntake(db: Db, tenantId: string, input: SubmitInput,
     if (dup) return getItem(db, dup.item_id);
   }
   const item = await one(db, `INSERT INTO intake_item (tenant_id, channel, kind, title, description, category, use_case_type, platform, requester_id, owner_id, bu_id,
-      agent_id, answers, documents, source_ref, manifest, cohort_id, stage)
-    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,'Submitted') RETURNING *`, [
+      agent_id, answers, documents, source_ref, manifest, cohort_id, stage, source_app, source_meta)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,'Submitted',$18,$19) RETURNING *`, [
     tenantId, input.channel, kind, input.title, input.description ?? '', input.category, input.use_case_type ?? null, input.platform ?? null,
     requesterUserId, input.owner_id ?? null, input.bu_id ?? null, input.agent_id ?? null, input.answers ?? {}, JSON.stringify(input.documents ?? []),
-    input.source_ref ?? null, input.manifest ? JSON.stringify(input.manifest) : null, input.cohort_id ?? null
+    input.source_ref ?? null, input.manifest ? JSON.stringify(input.manifest) : null, input.cohort_id ?? null,
+    input.source_app ?? 'console', JSON.stringify(input.source_meta ?? {})
   ]);
   await db.query(`INSERT INTO intake_stage_history (tenant_id, item_id, from_stage, to_stage, actor) VALUES ($1,$2,NULL,'Submitted',$3)`, [tenantId, item.item_id, actor.id]);
-  await audit(db, tenantId, actor, { action: 'intake.submitted', subjectType: 'intake_item', subjectId: item.item_id, payload: { channel: input.channel } });
+  await audit(db, tenantId, actor, { action: 'intake.submitted', subjectType: 'intake_item', subjectId: item.item_id, payload: { channel: input.channel, source_app: input.source_app ?? 'console' } });
   // Triage is automatic: classify, pick a lane and move on.
   await evaluateItem(db, item.item_id);
   await moveStage(db, tenantId, item.item_id, 'Triage', actor, 'automatic triage');
@@ -142,7 +150,9 @@ async function createReviewTasks(db: Db, tenantId: string, item: any) {
       [tenantId, item.item_id, k, item.sla_due_at ?? slaDue(item.lane)]);
     const role = k === 'security' ? 'security_analyst' : k === 'finance' ? 'finops_analyst' : k === 'owner' ? 'business_owner' : 'governance_lead';
     await notify(db, tenantId, { kind: 'approval', role, title: `${k.replace('_', ' ')} review: ${item.title}`, body: `Lane ${item.lane}, tier ${item.proposed_tier}`, link: `/intake/${item.item_id}`, subjectType: 'intake_item', subjectId: item.item_id });
+    await queueApprovalCard(db, tenantId, { type: 'intake_task', item_id: item.item_id, kind: k });
   }
+  if (kinds.length) await queueIntakeUpdate(db, tenantId, item.item_id, 'reviews_opened');
 }
 
 export async function decideTask(db: Db, tenantId: string, itemId: string, kind: string, decision: 'approved' | 'rejected', comment: string | undefined, actor: Actor, userId: string | null): Promise<any> {
@@ -174,6 +184,7 @@ export async function approve(db: Db, tenantId: string, itemId: string, actor: A
     // A new idea is approved to build; it returns to the board when built (developer registration).
     await db.query(`UPDATE intake_item SET status = 'approved', decided_by = $2, decided_at = now(), decision_reason = $3 WHERE item_id = $1`, [itemId, actor.id, note]);
     await audit(db, tenantId, actor, { action: 'intake.approved_to_build', subjectType: 'intake_item', subjectId: itemId });
+    await queueIntakeUpdate(db, tenantId, itemId, 'approved');
     return getItem(db, itemId);
   }
   let agent = item.agent_id ? await getAgent(db, item.agent_id) : null;
@@ -220,6 +231,7 @@ export async function approve(db: Db, tenantId: string, itemId: string, actor: A
   }
   await db.query(`UPDATE intake_item SET status = 'approved', decided_by = $2, decided_at = now(), decision_reason = $3 WHERE item_id = $1`, [itemId, actor.id, approvalNote]);
   await audit(db, tenantId, actor, { action: 'intake.approved', subjectType: 'intake_item', subjectId: itemId, payload: { agent_id: agent.agent_id, tier, note: approvalNote } });
+  await queueIntakeUpdate(db, tenantId, itemId, 'approved');
   return getItem(db, itemId);
 }
 
@@ -285,6 +297,7 @@ export async function onboard(db: Db, tenantId: string, itemId: string, actor: A
   await moveStage(db, tenantId, itemId, 'Onboarded', actor);
   await db.query(`UPDATE intake_item SET status = 'onboarded' WHERE item_id = $1`, [itemId]);
   await audit(db, tenantId, actor, { action: 'intake.onboarded', subjectType: 'intake_item', subjectId: itemId });
+  await queueIntakeUpdate(db, tenantId, itemId, 'onboarded');
   return getItem(db, itemId);
 }
 
@@ -295,6 +308,7 @@ export async function reject(db: Db, tenantId: string, itemId: string, reason: s
   if (!r) throw conflict('Item is not open');
   await db.query(`UPDATE intake_review_task SET status = 'cancelled' WHERE item_id = $1 AND status = 'open'`, [itemId]);
   await audit(db, tenantId, actor, { action: `intake.${status}`, subjectType: 'intake_item', subjectId: itemId, payload: { reason } });
+  await queueIntakeUpdate(db, tenantId, itemId, status);
   return getItem(db, itemId);
 }
 
