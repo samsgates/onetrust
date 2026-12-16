@@ -1,7 +1,7 @@
 import { SignJWT, jwtVerify, createRemoteJWKSet, type JWTPayload } from 'jose';
 import { config } from '../config.js';
 import { unauthorized } from '../lib/errors.js';
-import { assertSafeOutboundUrl } from '../lib/outbound.js';
+import { assertSafeOutboundUrl, safeFetch } from '../lib/outbound.js';
 import type { RoleGrant } from './rbac.js';
 
 const ISSUER = 'platform-api';
@@ -85,12 +85,11 @@ export async function discoverOidc(issuer: string, skipCache = false): Promise<O
     if (hit && now - hit.at < DISCOVERY_TTL_MS) return hit.doc;
   }
   const wellKnown = `${norm}/.well-known/openid-configuration`;
-  await assertSafeOutboundUrl(wellKnown, oidcUrlOpts(true));
-  const res = await fetch(wellKnown, {
+  const res = await safeFetch(wellKnown, {
     redirect: 'error',
     headers: { accept: 'application/json' },
     signal: AbortSignal.timeout(10_000)
-  }).catch((e) => {
+  }, oidcUrlOpts(true)).catch((e) => {
     throw unauthorized(`Could not reach OpenID discovery endpoint: ${(e as Error).message}`);
   });
   if (!res.ok) throw unauthorized(`Could not load OpenID configuration (HTTP ${res.status})`);
@@ -126,7 +125,6 @@ export async function exchangeOidcCode(opts: {
   redirectUri: string;
 }): Promise<{ id_token: string; access_token?: string }> {
   const doc = await discoverOidc(opts.issuer);
-  await assertSafeOutboundUrl(doc.token_endpoint, oidcUrlOpts(true));
   const body = new URLSearchParams({
     grant_type: 'authorization_code',
     code: opts.code,
@@ -135,13 +133,13 @@ export async function exchangeOidcCode(opts: {
     code_verifier: opts.codeVerifier
   });
   if (opts.clientSecret) body.set('client_secret', opts.clientSecret);
-  const res = await fetch(doc.token_endpoint, {
+  const res = await safeFetch(doc.token_endpoint, {
     method: 'POST',
     redirect: 'error',
     headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
     body,
     signal: AbortSignal.timeout(15_000)
-  }).catch((e) => {
+  }, oidcUrlOpts(true)).catch((e) => {
     throw unauthorized(`Identity provider token exchange failed: ${(e as Error).message}`);
   });
   const tok = (await res.json().catch(() => ({}))) as { id_token?: string; access_token?: string; error_description?: string; error?: string };

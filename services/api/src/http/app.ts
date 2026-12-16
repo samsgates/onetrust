@@ -6,7 +6,7 @@ import { Redis } from 'ioredis';
 import { randomBytes } from 'node:crypto';
 import client from 'prom-client';
 import { config } from '../config.js';
-import { Problem } from '../lib/errors.js';
+import { Problem, tooMany } from '../lib/errors.js';
 import { authenticate } from '../auth/authenticate.js';
 import { getPool, withTenant } from '../db/pool.js';
 import { audit } from '../services/audit.js';
@@ -97,10 +97,8 @@ export async function buildApp(register: (r: Router) => Promise<void> | void): P
       redis: rateLimitRedis,
       keyGenerator: (req) => (req.principal ? `${req.principal.tenantId}:${req.principal.id}` : req.ip),
       skipOnError: true,
-      errorResponseBuilder: (_req, ctx) => ({
-        type: 'https://docs.platform.example/problems/rate-limited', title: 'Too many requests', status: 429,
-        detail: `Limit of ${ctx.max} requests per minute reached. Retry after ${Math.ceil(ctx.ttl / 1000)} s.`
-      })
+      // The plugin throws what this returns; a Problem keeps the 429 (a plain object became a 500).
+      errorResponseBuilder: (_req, ctx) => tooMany(`Limit of ${ctx.max} requests per minute reached. Retry after ${Math.ceil(ctx.ttl / 1000)} s.`)
     });
   }
 
