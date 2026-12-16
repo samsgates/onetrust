@@ -12,7 +12,8 @@ import { connectorHealth, getConnector, runConnector } from './service.js';
 const credRef = z.string().regex(/^(env|file|vault|azurekv|awssm|gcpsm):\/\/.+$/, 'credential_ref must be a vault or secret reference such as vault://kv/data/servicenow#password; secrets are never stored in configuration');
 const secretLike = /(secret|password|token|apikey|api_key|private_key)/i;
 
-const URL_KEYS = new Set(['instance_url', 'base_url', 'dataverse_url', 'export_url', 'url', 'endpoint_url']);
+const URL_KEYS = new Set(['instance_url', 'base_url', 'dataverse_url', 'export_url', 'url', 'endpoint_url', 'my_domain_url',
+  'workspace_url', 'account_url', 'ai_api_url', 'auth_url', 'orchestrator_url', 'identity_url']);
 
 function assertNoSecrets(config: unknown, prefix = 'config'): void {
   if (!config || typeof config !== 'object') return;
