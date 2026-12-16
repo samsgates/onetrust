@@ -61,6 +61,7 @@ export async function buildBundle(db: Db, tenantId: string): Promise<{ revision:
       members: a.members, orchestrators: a.orchestrators, delegation: effectiveDelegation(a.delegation)
     })),
     mcp_enforcement: enforcementMode(tenant.settings?.mcp_enforcement),
+    output_shield: outputShield(tenant.settings?.output_shield),
     mcp_servers: mcpServers.map((s) => ({
       server_id: s.server_id, slug: s.slug, name: s.name, status: s.status, risk_tier: s.risk_tier, endpoint: s.endpoint_url ?? '', auth_mode: s.auth_mode,
       unlisted_tools: s.unlisted_tools, price_per_call: Number(s.price_per_call), currency: s.currency, data_classes: s.data_classes,
@@ -82,4 +83,20 @@ export async function buildBundle(db: Db, tenantId: string): Promise<{ revision:
   // Keep the last 50 revisions for rollback and audit.
   await db.query(`DELETE FROM policy_bundle WHERE tenant_id = $1 AND revision < $2`, [tenantId, revision - 50]);
   return { revision, sha256: digest, changed: true };
+}
+
+const shieldMode = (v: unknown, d: 'enforce' | 'monitor' | 'off') => (v === 'enforce' || v === 'monitor' || v === 'off' ? v : d);
+
+/**
+ * Tenant setting output_shield, as gateways read it: harmful content and jailbreaks (hosted
+ * moderation model) default to enforce; attack code (XSS, SQL injection) defaults to monitor
+ * because agents that write queries or markup trip it legitimately until they are exempted.
+ */
+export function outputShield(v: any): { harmful: string; attack_code: string; fail_mode: string; exempt_agents: string[] } {
+  return {
+    harmful: shieldMode(v?.harmful, 'enforce'),
+    attack_code: shieldMode(v?.attack_code, 'monitor'),
+    fail_mode: v?.fail_mode === 'closed' ? 'closed' : 'open',
+    exempt_agents: Array.isArray(v?.exempt_agents) ? [...new Set<string>(v.exempt_agents.filter((x: unknown) => typeof x === 'string'))].sort() : []
+  };
 }

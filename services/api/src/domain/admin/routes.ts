@@ -57,6 +57,17 @@ export const tenantSettingsSchema = z.object({
   // MCP governance at the gateway: enforce (only approved servers and tools; the default), monitor
   // (allow, record and discover), off (registry not consulted).
   mcp_enforcement: z.enum(['enforce', 'monitor', 'off']).optional(),
+  // Output shield: built-in gateway checks on agent output, applied before it is released.
+  // harmful: harmful content and jailbreaks (hosted moderation model; default enforce).
+  // attack_code: XSS and SQL injection (libinjection; default monitor). fail_mode: when the
+  // moderation model is unreachable. exempt_agents: ids or slugs of agents that write code or
+  // queries by design (attack-code checks skip them).
+  output_shield: z.object({
+    harmful: z.enum(['enforce', 'monitor', 'off']),
+    attack_code: z.enum(['enforce', 'monitor', 'off']),
+    fail_mode: z.enum(['open', 'closed']),
+    exempt_agents: z.array(z.string().min(1).max(200)).max(500)
+  }).partial().optional(),
   recertification_days: z.object({
     tier1: z.number().int().min(1).max(3650),
     tier2: z.number().int().min(1).max(3650),
@@ -168,14 +179,14 @@ export function adminRoutes(r: Router) {
       const before = await one(db, `SELECT settings FROM tenant WHERE tenant_id = $1`, [ctx.tenantId]);
       const curSettings = (before?.settings ?? {}) as Record<string, any>;
       const merged: Record<string, any> = { ...curSettings, ...(b.settings ?? {}) };
-      for (const nested of ['confidence', 'recertification_days', 'trace_link_templates'] as const) {
+      for (const nested of ['confidence', 'recertification_days', 'trace_link_templates', 'output_shield'] as const) {
         if (b.settings?.[nested]) merged[nested] = { ...(curSettings[nested] ?? {}), ...b.settings[nested] };
       }
       const t = await one(db, `UPDATE tenant SET name = coalesce($2, name), reporting_currency = coalesce($3, reporting_currency), kms_key_ref = coalesce($4, kms_key_ref), settings = $5::jsonb WHERE tenant_id = $1
         RETURNING tenant_id, slug, name, reporting_currency, settings`, [ctx.tenantId, b.name ?? null, b.reporting_currency?.toUpperCase() ?? null, b.kms_key_ref ?? null, JSON.stringify(merged)]);
       await ctx.audit(db, { action: 'tenant.settings_changed', subjectType: 'tenant', subjectId: ctx.tenantId, payload: { before: before?.settings, changes: b } });
       // Gateway-facing settings travel in the signed bundle.
-      if (b.settings && ['bundle_staleness_hours', 'gateway_hold_timeout_minutes', 'gateway_provider_passthrough', 'mcp_enforcement'].some((k) => k in b.settings!)) {
+      if (b.settings && ['bundle_staleness_hours', 'gateway_hold_timeout_minutes', 'gateway_provider_passthrough', 'mcp_enforcement', 'output_shield'].some((k) => k in b.settings!)) {
         await enqueue(db, ctx.tenantId, 'policy.bundle_build', {}, { dedupeKey: `bundle:${ctx.tenantId}` });
       }
       return t;

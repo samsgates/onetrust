@@ -17,6 +17,7 @@ import (
 	"platform/gateway/internal/detect"
 	"platform/gateway/internal/events"
 	"platform/gateway/internal/fga"
+	"platform/gateway/internal/moderation"
 	"platform/gateway/internal/policy"
 )
 
@@ -97,6 +98,9 @@ type Engine struct {
 	// FGARequired: OpenFGA is the only source of tool permissions. A failed check denies for
 	// every tier instead of falling back to the bundle's declared tool list.
 	FGARequired bool
+	// Moderator is the hosted moderation model the output shield calls. Nil: harmful-content and
+	// jailbreak checks are not available and the shield checks attack code only.
+	Moderator moderation.Moderator
 
 	relayMu   sync.Mutex
 	lastRelay map[string]time.Time
@@ -258,6 +262,11 @@ func (e *Engine) Decide(ctx context.Context, t *bundle.Tenant, a *bundle.Agent, 
 
 	// 4. Detectors.
 	det := detect.Text(req.Content...)
+	// 4b. Output shield: attack code and harmful content are checked inline, before the output
+	// is released, whatever policies the agent has.
+	shield := e.outputShield(ctx, t, a, req, &det)
+	enforced = append(enforced, shield.Enforced...)
+	monitored = append(monitored, shield.Monitored...)
 	out.Detectors = det
 	input := e.BuildInput(t, a, req, det)
 	input["delegation"] = dres.Input
@@ -464,6 +473,10 @@ func detectorFor(d policy.Decision) string {
 		return "pii"
 	case strings.Contains(d.Rule, "secret"):
 		return "secrets"
+	case d.Rule == ruleAttackCode:
+		return "attack_code"
+	case strings.HasPrefix(d.Rule, "output_harmful") || d.Rule == ruleModerationDown:
+		return "moderation"
 	case strings.Contains(d.Rule, "injection"):
 		return "injection"
 	}

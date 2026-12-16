@@ -81,6 +81,18 @@ type Config struct {
 	// MCPRegistryPublicOnly blocks private/loopback registry MCP endpoints (enabled by Load unless
 	// ALLOW_PRIVATE_MCP_ENDPOINTS=true).
 	MCPRegistryPublicOnly bool
+	// Moderation is the hosted moderation model the output shield calls for harmful content and
+	// jailbreaks. Empty URL: no model; the shield then checks attack code only.
+	Moderation ModerationSettings
+}
+
+// ModerationSettings configure the output shield's hosted moderation model.
+type ModerationSettings struct {
+	URL      string        // OpenAI-compatible endpoint, e.g. https://api.openai.com/v1/moderations
+	Model    string        // e.g. omni-moderation-latest
+	APIKey   string        // MODERATION_API_KEY or MODERATION_API_KEY_FILE
+	Timeout  time.Duration // per call, default 2s
+	MaxChars int           // text sent per call, default 20000
 }
 
 // VaultSettings configure per-tenant provider keys from HashiCorp Vault (KV v2).
@@ -153,8 +165,10 @@ func Load() (*Config, error) {
 		MCPAuthEnv:           map[string]string{},
 		ProviderPassthrough:  env("PROVIDER_PASSTHROUGH", "false") == "true",
 		OpenFGARequired:      env("OPENFGA_REQUIRED", "false") == "true",
-		StreamOutputCheck:     env("STREAM_OUTPUT_CHECK", "window"),
-		MCPRegistryEndpoints:  env("MCP_REGISTRY_ENDPOINTS", "true") == "true",
+		StreamOutputCheck:    env("STREAM_OUTPUT_CHECK", "window"),
+		MCPRegistryEndpoints: env("MCP_REGISTRY_ENDPOINTS", "true") == "true",
+		Moderation: ModerationSettings{URL: strings.TrimSpace(env("MODERATION_URL", "")), Model: env("MODERATION_MODEL", ""),
+			APIKey: env("MODERATION_API_KEY", ""), Timeout: dur("MODERATION_TIMEOUT", 2*time.Second), MaxChars: 20000},
 		MCPRegistryPublicOnly: env("ALLOW_PRIVATE_MCP_ENDPOINTS", "false") != "true",
 		Vault: VaultSettings{
 			Addr: strings.TrimRight(env("VAULT_ADDR", ""), "/"), Token: env("VAULT_TOKEN", ""), Namespace: env("VAULT_NAMESPACE", ""),

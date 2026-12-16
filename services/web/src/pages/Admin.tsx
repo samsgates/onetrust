@@ -158,6 +158,9 @@ function Tenant() {
   if (!t.data) return <Card><Loading /></Card>;
   const s = { ...t.data.settings, ...(draft ?? {}) };
   const set = (k: string, v: unknown) => setDraft({ ...(draft ?? {}), [k]: v });
+  const shield = { ...(t.data.settings?.output_shield ?? {}), ...(draft?.output_shield ?? {}) };
+  const setShield = (k: string, v: unknown) => set('output_shield', { ...shield, [k]: v });
+  const mode = (k: string, def: string) => <select className="input" value={String(shield[k] ?? def)} onChange={(e) => setShield(k, e.target.value)}><option value="enforce">Block</option><option value="monitor">Monitor only</option><option value="off">Off</option></select>;
   const n = (k: string, label: string, hint?: string) => <Field label={label} hint={hint}><input className="input" type="number" value={s[k] ?? ''} onChange={(e) => set(k, e.target.value === '' ? undefined : Number(e.target.value))} /></Field>;
   return (
     <div className="stack lg">
@@ -170,6 +173,10 @@ function Tenant() {
           {n('bundle_staleness_hours', 'Policy bundle staleness limit, hours', 'Tier 1 agents fail closed after this')}
           {n('gateway_hold_timeout_minutes', 'Approval hold timeout, minutes')}
           <Field label="MCP servers" hint="Enforce: agents may call only approved MCP servers and tools. Monitor: allow, but record and discover what would be refused"><select className="input" value={String(s.mcp_enforcement ?? 'enforce')} onChange={(e) => set('mcp_enforcement', e.target.value)}><option value="enforce">Enforce the registry</option><option value="monitor">Monitor only</option><option value="off">Off</option></select></Field>
+          <Field label="Output shield: harmful content and jailbreaks" hint="Checked by the gateway's moderation model before any output reaches the caller. Needs MODERATION_URL on the gateway">{mode('harmful', 'enforce')}</Field>
+          <Field label="Output shield: attack code" hint="XSS and SQL injection in agent output. Exempt agents that write queries or markup by design">{mode('attack_code', 'monitor')}</Field>
+          <Field label="If the moderation model is unreachable"><select className="input" value={String(shield.fail_mode ?? 'open')} onChange={(e) => setShield('fail_mode', e.target.value)}><option value="open">Allow and record</option><option value="closed">Block</option></select></Field>
+          <Field label="Exempt from attack-code checks" hint="Agent slugs, comma separated"><input className="input" defaultValue={(shield.exempt_agents ?? []).join(', ')} onBlur={(e) => setShield('exempt_agents', e.target.value.split(',').map((x) => x.trim()).filter(Boolean))} /></Field>
           <Field label="Agent-supplied provider keys" hint="Off: agents hold only their gateway key; provider keys come from Admin → Model API keys (or Vault)"><select className="input" value={String(s.gateway_provider_passthrough ?? false)} onChange={(e) => set('gateway_provider_passthrough', e.target.value === 'true')}><option value="false">Blocked</option><option value="true">Allowed when the gateway holds none</option></select></Field>
           <Field label="Two-person rule for enforcing policies"><select className="input" value={String(s.two_person_policy_enforce ?? true)} onChange={(e) => set('two_person_policy_enforce', e.target.value === 'true')}><option value="true">Required</option><option value="false">Not required</option></select></Field>
           <Field label="Content capture"><select className="input" value={String(s.content_capture_allowed ?? false)} onChange={(e) => set('content_capture_allowed', e.target.value === 'true')}><option value="false">Off</option><option value="true">Allowed, redacted</option></select></Field>

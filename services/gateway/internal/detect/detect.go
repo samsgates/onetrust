@@ -16,6 +16,12 @@ type Result struct {
 	PII       PII       `json:"pii"`
 	Secrets   Secrets   `json:"secrets"`
 	Injection Injection `json:"injection"`
+	// AttackCode: markup or query text that would run as an exploit if a downstream system
+	// rendered or executed the agent's output unescaped (see attack.go).
+	AttackCode AttackCode `json:"attack_code"`
+	// Moderation is filled by the gateway's hosted moderation model on the output phase when the
+	// tenant's output shield is on and a model is configured. Absent otherwise.
+	Moderation *Moderation `json:"moderation,omitempty"`
 }
 
 type PII struct {
@@ -86,7 +92,7 @@ var injectionSignals = []injSignal{
 
 // Text runs every detector over a list of text fragments.
 func Text(parts ...string) Result {
-	res := Result{PII: PII{Entities: []string{}}, Secrets: Secrets{Kinds: []string{}}, Injection: Injection{Signals: []string{}}}
+	res := Result{PII: PII{Entities: []string{}}, Secrets: Secrets{Kinds: []string{}}, Injection: Injection{Signals: []string{}}, AttackCode: AttackCode{Kinds: []string{}}}
 	entities := map[string]bool{}
 	kinds := map[string]bool{}
 	signals := map[string]float64{}
@@ -126,6 +132,7 @@ func Text(parts ...string) Result {
 	}
 	sort.Strings(res.Injection.Signals)
 	res.Injection.Score = round2(1 - miss)
+	res.AttackCode = scanAttackCode(parts)
 	return res
 }
 
@@ -249,4 +256,13 @@ func ssnValid(s string) bool {
 func phoneValid(s string) bool {
 	n := len(digits(s))
 	return n >= 9 && n <= 15
+}
+
+// Moderation is the verdict of the hosted moderation model (harmful content and jailbreaks).
+type Moderation struct {
+	Flagged    bool               `json:"flagged"`
+	Categories []string           `json:"categories"`
+	Scores     map[string]float64 `json:"scores,omitempty"`
+	// Error is set when the model could not be reached; the shield's fail mode then decides.
+	Error string `json:"error,omitempty"`
 }
