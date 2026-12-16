@@ -1,4 +1,5 @@
 import type { CostRow } from '../cost/service.js';
+import type { EvidenceSummary, ExposedSecret, ShadowSignal } from '../discovery/shadow/detectors.js';
 
 export type ConnectorFunction = 'discover' | 'telemetry' | 'cost' | 'evidence' | 'act' | 'evaluations';
 
@@ -22,6 +23,24 @@ export interface DiscoveredAgent {
   status?: string;
   explicit_agent_id?: string; // registry id found in the platform record (tag or metadata)
   raw?: Record<string, unknown>;
+  /**
+   * Set by the shadow AI scanners (code repositories and cloud accounts). An unmatched shadow finding
+   * goes to the review queue instead of being registered straight away, because it is evidence of AI
+   * use rather than an agent record from an agent platform.
+   */
+  shadow?: ShadowFinding;
+}
+
+export interface ShadowFinding {
+  source: 'code' | 'cloud';
+  /** repository: code that calls models; compute: a function or service holding AI keys or calling model endpoints;
+   *  ai_resource: a model endpoint or AI account; ai_key: an AI key stored in a secret store or key service. */
+  kind: 'repository' | 'compute' | 'ai_resource' | 'ai_key';
+  location: string;
+  url?: string;
+  summary: EvidenceSummary;
+  signals: ShadowSignal[];
+  secrets: ExposedSecret[];
 }
 
 export interface EvidenceRecord {
@@ -56,7 +75,7 @@ export interface Adapter {
   kind: string;
   title: string;
   vendor: string;
-  category: 'agent_platform' | 'itsm' | 'identity' | 'cost' | 'model_provider' | 'telemetry' | 'crm' | 'erp' | 'hr' | 'code' | 'chat';
+  category: 'agent_platform' | 'itsm' | 'identity' | 'cost' | 'model_provider' | 'telemetry' | 'crm' | 'erp' | 'hr' | 'code' | 'cloud' | 'chat';
   /** ga: implemented and tested against documented APIs; preview: implemented, limited field coverage; planned: catalogue entry only. */
   maturity: 'ga' | 'preview' | 'planned';
   functions: ConnectorFunction[];

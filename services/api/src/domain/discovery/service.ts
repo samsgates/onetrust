@@ -8,7 +8,7 @@ import type { DiscoveredAgent } from '../integrations/types.js';
 const AUTO_LINK_THRESHOLD = 0.9;   // FR-DSC-03
 const REVIEW_THRESHOLD = 0.45;
 
-const CATEGORY_BY_PLATFORM: Record<string, string> = { copilot_studio: 'CONV', salesforce: 'CONV', servicenow: 'TASK', entra: 'TASK', uipath: 'RPA', github: 'CODE', databricks: 'DATA' };
+const CATEGORY_BY_PLATFORM: Record<string, string> = { copilot_studio: 'CONV', salesforce: 'CONV', servicenow: 'TASK', entra: 'TASK', uipath: 'RPA', github: 'CODE', gitlab: 'CODE', databricks: 'DATA' };
 
 export interface MatchResult { method: string | null; confidence: number; agent_id: string | null }
 
@@ -70,31 +70,69 @@ export async function createDiscovered(db: Db, tenantId: string, d: DiscoveredAg
   return agent;
 }
 
+/** What the review queue keeps about a finding. Shadow findings add their evidence (never a secret value). */
+function payloadOf(d: DiscoveredAgent): Record<string, unknown> {
+  const base = { name: d.name, description: d.description, creator: d.creator, identity_id: d.identity_id, status: d.status };
+  if (!d.shadow) return base;
+  const { source, ...shadow } = d.shadow;
+  return { ...base, source, shadow, models: d.models, tools: d.tools, environment: d.environment, explicit_agent_id: d.explicit_agent_id };
+}
+
+/**
+ * Keys found by the shadow scanners: one row a key and place, so a reviewer can track revocation.
+ * Returns how many are new; each new one raises discovery.secret_exposed.
+ */
+async function recordSecrets(db: Db, tenantId: string, d: DiscoveredAgent, connectorId: string | null): Promise<number> {
+  let added = 0;
+  for (const s of d.shadow?.secrets ?? []) {
+    const r = await one(db, `INSERT INTO shadow_secret (tenant_id, fingerprint, provider, label, last4, platform, platform_agent_id, resource_name, location, line, url, connector_id)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+      ON CONFLICT (tenant_id, fingerprint, platform, platform_agent_id, location) DO UPDATE SET last_seen_at = now(), line = EXCLUDED.line
+      RETURNING secret_id, (xmax = 0) AS inserted`,
+      [tenantId, s.fingerprint, s.provider, s.label.slice(0, 200), s.last4.slice(-4), d.platform, d.platform_agent_id, d.name.slice(0, 300), s.location.slice(0, 1000), s.line ?? null, d.shadow!.url ?? null, connectorId]);
+    if (r?.inserted) {
+      added++;
+      await emit(db, tenantId, 'discovery.secret_exposed', `discovery/secrets/${r.secret_id}`, { secret_id: r.secret_id, provider: s.provider, label: s.label, platform: d.platform, resource: d.name, location: s.location, line: s.line ?? null, fingerprint: s.fingerprint });
+    }
+  }
+  return added;
+}
+
 export async function matchDiscovered(db: Db, tenantId: string, runId: string | null, connector: any, agents: DiscoveredAgent[]) {
   let run = runId;
   if (!run) run = (await one(db, `INSERT INTO discovery_run (tenant_id, connector_ids, trigger, status, started_at) VALUES ($1,$2,'manual','running',now()) RETURNING run_id`, [tenantId, [connector.connector_id]])).run_id;
-  const stats = { seen: agents.length, unchanged: 0, linked: 0, created: 0, review: 0 };
+  const stats = { seen: agents.length, unchanged: 0, linked: 0, created: 0, review: 0, shadow: 0, secrets: 0 };
   const seen = new Set<string>();
   for (const d of agents) {
     const key = `${d.platform}:${d.platform_agent_id}`;
     if (seen.has(key)) continue; // no duplicates within a run
     seen.add(key);
     const m = await findMatch(db, d);
+    if (d.shadow) { stats.shadow++; stats.secrets += await recordSecrets(db, tenantId, d, connector.connector_id); }
     let status: string;
     if (m.agent_id && (m.method === 'platform_id')) { status = 'unchanged'; stats.unchanged++; }
     else if (m.agent_id && m.confidence >= AUTO_LINK_THRESHOLD) { await link(db, tenantId, m.agent_id, d, m.method!, m.confidence, connector.connector_id); status = 'auto_linked'; stats.linked++; }
-    else if (m.agent_id) {
-      const prior = await one(db, `SELECT status FROM discovery_match WHERE platform = $1 AND platform_agent_id = $2 AND status IN ('review','rejected') LIMIT 1`, [d.platform, d.platform_agent_id]);
-      if (prior) continue;
-      status = 'review'; stats.review++;
-    } else {
-      const prior = await one(db, `SELECT status FROM discovery_match WHERE platform = $1 AND platform_agent_id = $2 AND status IN ('review','rejected') LIMIT 1`, [d.platform, d.platform_agent_id]);
-      if (prior) continue;
-      const a = await createDiscovered(db, tenantId, d, connector.connector_id);
-      m.agent_id = a.agent_id; status = 'new'; stats.created++;
+    else {
+      const prior = await one(db, `SELECT match_id, status FROM discovery_match WHERE platform = $1 AND platform_agent_id = $2 AND status IN ('review','rejected') LIMIT 1`, [d.platform, d.platform_agent_id]);
+      if (prior) {
+        // Keep the evidence a reviewer sees current while the finding waits in the queue.
+        if (d.shadow && prior.status === 'review') await db.query(`UPDATE discovery_match SET payload = $2 WHERE match_id = $1`, [prior.match_id, payloadOf(d)]);
+        continue;
+      }
+      if (m.agent_id || d.shadow) {
+        // Shadow findings are evidence of AI use, not agent records: a person decides whether to register them.
+        status = 'review'; stats.review++;
+        if (d.shadow && !m.agent_id) await emit(db, tenantId, 'discovery.shadow_ai_found', `discovery/${d.platform}/${encodeURIComponent(d.platform_agent_id)}`, {
+          platform: d.platform, platform_agent_id: d.platform_agent_id, name: d.name, source: d.shadow.source, kind: d.shadow.kind,
+          providers: d.shadow.summary.providers, frameworks: d.shadow.summary.frameworks, exposed_keys: d.shadow.summary.secret_count
+        });
+      } else {
+        const a = await createDiscovered(db, tenantId, d, connector.connector_id);
+        m.agent_id = a.agent_id; status = 'new'; stats.created++;
+      }
     }
     await db.query(`INSERT INTO discovery_match (tenant_id, run_id, connector_id, platform, platform_agent_id, payload, candidate_agent_id, method, confidence, status)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, [tenantId, run, connector.connector_id, d.platform, d.platform_agent_id, { name: d.name, description: d.description, creator: d.creator, identity_id: d.identity_id, status: d.status },
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, [tenantId, run, connector.connector_id, d.platform, d.platform_agent_id, payloadOf(d),
       m.agent_id, m.method, m.confidence || null, status]);
   }
   if (!runId) await db.query(`UPDATE discovery_run SET status = 'succeeded', finished_at = now(), stats = $2 WHERE run_id = $1`, [run, stats]);
@@ -112,7 +150,8 @@ export async function matchDiscovered(db: Db, tenantId: string, runId: string | 
 export async function resolveMatch(db: Db, tenantId: string, matchId: string, decision: 'accept' | 'reject' | 'new', actorId: string, targetAgentId?: string) {
   const m = await one(db, `SELECT * FROM discovery_match WHERE match_id = $1 AND status = 'review'`, [matchId]);
   if (!m) return null;
-  const d: DiscoveredAgent = { platform: m.platform, platform_agent_id: m.platform_agent_id, name: m.payload.name, description: m.payload.description, creator: m.payload.creator, identity_id: m.payload.identity_id };
+  const d: DiscoveredAgent = { platform: m.platform, platform_agent_id: m.platform_agent_id, name: m.payload.name, description: m.payload.description, creator: m.payload.creator, identity_id: m.payload.identity_id,
+    models: m.payload.models ?? undefined, tools: m.payload.tools ?? undefined, environment: m.payload.environment ?? undefined };
   let agentId = targetAgentId ?? m.candidate_agent_id;
   if (decision === 'accept') {
     if (!agentId) return null;
@@ -126,10 +165,13 @@ export async function resolveMatch(db: Db, tenantId: string, matchId: string, de
   return { match_id: matchId, status: decision, agent_id: decision === 'reject' ? null : agentId };
 }
 
-export async function startDiscovery(db: Db, tenantId: string, trigger: 'schedule' | 'manual', requestedBy: string | null) {
+/** Shadow AI scanners are the connectors in the code and cloud categories. */
+export const isShadowScanner = (a: { category: string } | undefined) => a?.category === 'code' || a?.category === 'cloud';
+
+export async function startDiscovery(db: Db, tenantId: string, trigger: 'schedule' | 'manual', requestedBy: string | null, opts: { scope?: 'all' | 'shadow' } = {}) {
   const conns = await many(db, `SELECT connector_id, kind FROM connector WHERE enabled AND status <> 'disabled'`);
   const { adapterFor } = await import('../integrations/adapters/catalogue.js');
-  const ids = conns.filter((c) => adapterFor(c.kind)?.discover && adapterFor(c.kind)?.maturity !== 'planned').map((c) => c.connector_id);
+  const ids = conns.filter((c) => adapterFor(c.kind)?.discover && adapterFor(c.kind)?.maturity !== 'planned' && (opts.scope !== 'shadow' || isShadowScanner(adapterFor(c.kind)))).map((c) => c.connector_id);
   const run = await one(db, `INSERT INTO discovery_run (tenant_id, connector_ids, trigger, requested_by) VALUES ($1,$2,$3,$4) RETURNING *`, [tenantId, ids, trigger, requestedBy]);
   await db.query(`INSERT INTO job (tenant_id, kind, payload) VALUES ($1, 'discovery.run', $2)`, [tenantId, { run_id: run.run_id }]);
   return run;
