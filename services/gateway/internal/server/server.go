@@ -88,7 +88,7 @@ func (s *Server) Public() http.Handler {
 	// Native provider wire formats.
 	mux.HandleFunc("POST /model/{model}/{op}", s.proxyBedrock)
 	mux.HandleFunc("POST /v1/projects/{project}/locations/{location}/publishers/{publisher}/models/{rest}", s.proxyVertex)
-	return s.recoverer(limitBody(s.Cfg.MaxBodyBytes, mux))
+	return s.recoverer(limitBody(s.Cfg.MaxBodyBytes, s.withCaller(mux)))
 }
 
 // Internal is the control-plane facing handler (cluster-internal only).

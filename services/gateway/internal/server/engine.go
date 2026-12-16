@@ -210,6 +210,8 @@ func (e *Engine) Decide(ctx context.Context, t *bundle.Tenant, a *bundle.Agent, 
 	case "Paused", "Retired":
 		enforced = append(enforced, builtin("deny", "agent_"+strings.ToLower(a.State), "The agent is "+strings.ToLower(a.State)+" in the registry"))
 	}
+	// 1b. Identity: a disabled or revoked identity cannot call at all.
+	enforced = append(enforced, checkIdentity(a)...)
 	// 2. Staleness: past the tenant's limit, tier 1 agents fail closed.
 	stale := t.Stale(e.Now())
 	if stale && a.RiskTier == 1 {
@@ -264,6 +266,14 @@ func (e *Engine) Decide(ctx context.Context, t *bundle.Tenant, a *bundle.Agent, 
 	if mcp != nil {
 		input["mcp"] = mcp.Input
 	}
+
+	// 4b. Context-based access rules for the agent's identity (network, time, environment,
+	// phase, operation, request risk, delegation, credential age).
+	facts := e.accessFacts(ctx, a, req, det, dres.Parent != nil)
+	input["access"] = facts.input(a.Identity)
+	ae, am := checkAccessRules(t, a, facts)
+	enforced = append(enforced, ae...)
+	monitored = append(monitored, am...)
 
 	// 5. Policies bound to the agent for this phase.
 	for _, key := range a.Policies {

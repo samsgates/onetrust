@@ -18,6 +18,7 @@ const Intake = lazy(() => import('./pages/Intake'));
 const Policies = lazy(() => import('./pages/Policies'));
 const Compliance = lazy(() => import('./pages/Compliance'));
 const Guardrails = lazy(() => import('./pages/Guardrails'));
+const AgentAccess = lazy(() => import('./pages/AgentAccess'));
 const Observe = lazy(() => import('./pages/Observe'));
 const LiveMonitor = lazy(() => import('./pages/LiveMonitor'));
 const Cost = lazy(() => import('./pages/Cost'));
@@ -58,6 +59,7 @@ function Routed() {
           <Route path="policies" element={<Policies />} />
           <Route path="compliance" element={<Compliance />} />
           <Route path="guardrails" element={<Guardrails />} />
+          <Route path="access" element={<AgentAccess />} />
           <Route path="live" element={<LiveMonitor />} />
           <Route path="observe" element={<Observe />} />
           <Route path="observe/traces/:traceId" element={<TraceDetail />} />

@@ -11,7 +11,8 @@ import { enforcementMode } from '../mcp/lifecycle.js';
 /**
  * Build the signed bundle gateways load (section 7.2, threat "policy tampering in transit"):
  * active policies, the agent directory (identity, tier, autonomy, bound policies, contract cap,
- * month-to-date cost, key hashes, sub-agent members and delegation limits), running experiments. Gateways verify the Ed25519 signature
+ * month-to-date cost, key hashes, sub-agent members and delegation limits, identity), context-based
+ * access rules, running experiments. Gateways verify the Ed25519 signature
  * with a public key configured on the gateway itself before loading.
  */
 export async function buildBundle(db: Db, tenantId: string): Promise<{ revision: number; sha256: string; changed: boolean }> {
@@ -22,23 +23,26 @@ export async function buildBundle(db: Db, tenantId: string): Promise<{ revision:
     WHERE p.status = 'active' AND p.mode <> 'off' ORDER BY p.key`);
   const agents = await many(db, `SELECT a.agent_id, a.slug, a.name, a.lifecycle_state, a.risk_tier, a.autonomy_level, a.category, a.bu_id, a.platform,
       a.tools, a.models, a.policy_keys, a.fallback_model, a.approval_channel, a.timezone, a.integration_depth, a.data_classes, a.sampling_rate,
-      a.content_capture, a.current_version_id, a.delegation,
+      a.content_capture, a.current_version_id, a.delegation, i.identity_id, i.subject AS identity_subject, coalesce(i.status, 'active') AS identity_status,
       coalesce((SELECT array_agg(m.member_agent_id::text ORDER BY m.member_agent_id) FROM agent_member m WHERE m.parent_agent_id = a.agent_id), '{}') AS members,
       coalesce((SELECT array_agg(m.parent_agent_id::text ORDER BY m.parent_agent_id) FROM agent_member m WHERE m.member_agent_id = a.agent_id), '{}') AS orchestrators,
       c.cost_cap_monthly, c.currency,
       coalesce((SELECT sum(coalesce((s.cost_by_component->>'model')::numeric, 0) + coalesce((s.cost_by_component->>'cloud')::numeric, 0))
                 FROM value_snapshot s WHERE s.agent_id = a.agent_id AND s.period_date >= date_trunc('month', now() AT TIME ZONE 'UTC')::date), 0) AS cost_mtd
     FROM agent a LEFT JOIN intent_contract c ON c.agent_id = a.agent_id AND c.status = 'approved'
+    LEFT JOIN agent_identity i ON i.agent_id = a.agent_id
     WHERE a.lifecycle_state <> 'Retired' ORDER BY a.agent_id`);
-  const keys = await many(db, `SELECT agent_id, prefix, key_hash, expires_at FROM agent_key WHERE revoked_at IS NULL AND expires_at > now() ORDER BY prefix`);
+  const keys = await many(db, `SELECT agent_id, prefix, key_hash, created_at, expires_at FROM agent_key WHERE revoked_at IS NULL AND expires_at > now() ORDER BY prefix`);
   // MCP registry: every server not retired, with its catalogue. Gateways let calls through only to
   // Approved and Restricted servers, and only to Approved tools (Restricted: read tools only).
   const mcpServers = await many(db, `SELECT server_id, slug, name, status, risk_tier, endpoint_url, auth_mode, unlisted_tools, price_per_call, currency, data_classes
     FROM mcp_server WHERE status <> 'Retired' ORDER BY slug`);
   const mcpTools = await many(db, `SELECT server_id, name, status, operation, risk, requires_approval, price_per_call, definition_sha256 FROM mcp_tool ORDER BY server_id, name`);
+  // Context-based access rules (agent identity), highest priority (lowest number) first.
+  const accessRules = await many(db, `SELECT rule_id, name, state, priority, assignments, conditions, grant_control FROM access_rule WHERE state <> 'off' ORDER BY priority, name`);
   const experiments = await many(db, `SELECT experiment_id, agent_id, variants, guard FROM experiment WHERE status = 'running' ORDER BY experiment_id`);
   const keysBy = new Map<string, any[]>();
-  for (const k of keys) keysBy.set(k.agent_id, [...(keysBy.get(k.agent_id) ?? []), { prefix: k.prefix, sha256: k.key_hash, expires_at: k.expires_at }]);
+  for (const k of keys) keysBy.set(k.agent_id, [...(keysBy.get(k.agent_id) ?? []), { prefix: k.prefix, sha256: k.key_hash, created_at: k.created_at, expires_at: k.expires_at }]);
   const tenant = await one(db, `SELECT slug, settings FROM tenant WHERE tenant_id = $1`, [tenantId]);
   if (!tenant) throw new Error(`Tenant ${tenantId} not found`);
   const manifest = {
@@ -58,8 +62,11 @@ export async function buildBundle(db: Db, tenantId: string): Promise<{ revision:
       contract: { cost_cap_monthly: a.cost_cap_monthly === null ? 0 : Number(a.cost_cap_monthly), currency: a.currency ?? 'USD' },
       cost_mtd: Number(a.cost_mtd), keys: keysBy.get(a.agent_id) ?? [],
       // Multi-agent systems: who this agent may delegate to, who delegates to it, and its limits.
-      members: a.members, orchestrators: a.orchestrators, delegation: effectiveDelegation(a.delegation)
+      members: a.members, orchestrators: a.orchestrators, delegation: effectiveDelegation(a.delegation),
+      // The agent's identity: gateways deny every call when it is not active.
+      identity: { identity_id: a.identity_id ?? '', subject: a.identity_subject ?? '', status: a.identity_status }
     })),
+    access_rules: accessRules.map((x) => ({ rule_id: x.rule_id, name: x.name, state: x.state, priority: x.priority, assignments: x.assignments, conditions: x.conditions, grant_control: x.grant_control })),
     mcp_enforcement: enforcementMode(tenant.settings?.mcp_enforcement),
     mcp_servers: mcpServers.map((s) => ({
       server_id: s.server_id, slug: s.slug, name: s.name, status: s.status, risk_tier: s.risk_tier, endpoint: s.endpoint_url ?? '', auth_mode: s.auth_mode,
