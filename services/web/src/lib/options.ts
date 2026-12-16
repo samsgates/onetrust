@@ -93,6 +93,7 @@ export const WEBHOOK_EVENT_OPTIONS: SelectOption[] = [
   { value: 'agent.state_changed', label: 'agent.state_changed', hint: 'Agent' },
   { value: 'agent.version_created', label: 'agent.version_created', hint: 'Agent' },
   { value: 'agent.members_changed', label: 'agent.members_changed', hint: 'Multi-agent' },
+  { value: 'agent.identity_changed', label: 'agent.identity_changed', hint: 'Identity disabled, enabled or revoked' },
   { value: 'policy.activated', label: 'policy.activated', hint: 'Policy' },
   { value: 'policy.violation', label: 'policy.violation', hint: 'Policy' },
   { value: 'guardrail.blocked', label: 'guardrail.blocked', hint: 'Guardrail' },

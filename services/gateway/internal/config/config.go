@@ -4,6 +4,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -81,6 +82,10 @@ type Config struct {
 	// MCPRegistryPublicOnly blocks private/loopback registry MCP endpoints (enabled by Load unless
 	// ALLOW_PRIVATE_MCP_ENDPOINTS=true).
 	MCPRegistryPublicOnly bool
+	// TrustedProxies are the load balancers and proxies whose X-Forwarded-For the gateway believes
+	// when it works out the caller's IP address for access rules (TRUSTED_PROXY_CIDRS, comma
+	// separated). Empty: the TCP peer address is the caller.
+	TrustedProxies []netip.Prefix
 }
 
 // VaultSettings configure per-tenant provider keys from HashiCorp Vault (KV v2).
@@ -202,6 +207,20 @@ func Load() (*Config, error) {
 			u.BaseURL = strings.TrimRight(u.BaseURL, "/")
 			c.Upstreams[u.Name] = u
 		}
+	}
+	for _, cidr := range strings.Split(os.Getenv("TRUSTED_PROXY_CIDRS"), ",") {
+		if cidr = strings.TrimSpace(cidr); cidr == "" {
+			continue
+		}
+		p, err := netip.ParsePrefix(cidr)
+		if err != nil {
+			a, aerr := netip.ParseAddr(cidr)
+			if aerr != nil {
+				return nil, fmt.Errorf("TRUSTED_PROXY_CIDRS: %q is not an IP address or CIDR block", cidr)
+			}
+			p = netip.PrefixFrom(a, a.BitLen())
+		}
+		c.TrustedProxies = append(c.TrustedProxies, p.Masked())
 	}
 	// MCP_SERVERS=servicenow=https://mcp.example.com/sn,jira=https://...
 	for _, pair := range strings.Split(os.Getenv("MCP_SERVERS"), ",") {

@@ -115,6 +115,14 @@ Legend: ✅ built and tested · 🟡 built, partial or not load-tested · ⛔ no
 - ✅ Console (MCP servers list, discovered, usage and cost, server detail, agent MCP tab), API, CLI (`mcp …`, `kind: McpServer` manifests), SDK helpers in Python, TypeScript, Java and .NET
 - ⚠️ stdio servers can be registered and governed through `/v1/decide`, but the gateway proxies only HTTP transports
 
+### Agent identity and access (IDA)
+- ✅ One first-class identity per agent, issued at registration (and backfilled): a SPIFFE-style subject (`spiffe://<tenant>/agent/<agent_id>`), status (active, disabled, revoked) with reason and history in the audit chain, and a sponsor (defaults to the agent owner). Gateway keys are its credentials; linked platform identities (for example Entra Agent ID) are shown from platform links
+- ✅ Disable (reversible) and revoke (final: every key revoked) from the console or API; retiring an agent and the `revoke_identity` change action revoke it too; keys cannot be issued to an identity that is not active; gateways deny every call from a non-active identity (`identity_disabled`, `identity_revoked`)
+- ✅ Context-based access rules, evaluated by every gateway on every call: assignments (all agents, agents, risk tiers, platforms, business units, categories, with exclusions) and conditions (caller network in or outside CIDR blocks, time window in a time zone, declared environment via `x-agent-environment`, phase, tool operation, request risk from the detectors, called by an orchestrator or directly, key age). Controls: block or require approval. States: on, report only (recorded as monitored decisions), off. A rule the gateway cannot parse fails closed
+- ✅ Caller IP honours `X-Forwarded-For` only from `TRUSTED_PROXY_CIDRS`; policies also see `input.access` (identity, IP, environment, request risk, delegation, key age)
+- ✅ Console: Agent access page (identities, access rules editor) and an Identity card on the agent's Guardrails tab; API `/v1/agent-identities`, `/v1/agents/:id/identity[/disable|enable|revoke]`, `/v1/access-rules`
+- ⚠️ No what-if simulator yet: use report-only rules and the guardrail decisions to see their effect before turning them on
+
 ## Deliberate deviations from the PRD architecture
 
 | PRD | This build | Why, and when to switch |

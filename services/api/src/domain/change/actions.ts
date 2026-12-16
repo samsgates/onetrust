@@ -124,6 +124,9 @@ export async function executeAction(db: Db, tenantId: string, actionId: string):
     }
     case 'revoke_identity': case 'kill': {
       await db.query(`UPDATE agent_key SET revoked_at = now() WHERE agent_id = $1 AND revoked_at IS NULL`, [a.agent_id]);
+      if (a.action_type === 'revoke_identity') {
+        await db.query(`UPDATE agent_identity SET status = 'revoked', status_reason = $2, status_changed_at = now(), status_changed_by = $3 WHERE agent_id = $1 AND status <> 'revoked'`, [a.agent_id, reason, system.id]);
+      }
       result.platform = await platformAct(db, tenantId, a.agent_id, a.action_type, a.title, reason, a.params);
       result.gateway_refreshed = await pushGateway(db, tenantId);
       break;

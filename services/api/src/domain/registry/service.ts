@@ -278,6 +278,11 @@ export async function transitionAgent(db: Db, tenantId: string, id: string, opts
   if (!res.ok) throw guardFailed(res.message, res.missing);
   const extra = res.to === 'Retired' ? ', retired_at = now()' : res.to === 'Active' && !a.first_run_at ? ', first_run_at = now()' : '';
   await db.query(`UPDATE agent SET lifecycle_state = $2 ${extra} WHERE agent_id = $1`, [a.agent_id, res.to]);
+  if (res.to === 'Retired') {
+    // A retired agent's identity is revoked for good, with its keys.
+    await db.query(`UPDATE agent_key SET revoked_at = now() WHERE agent_id = $1 AND revoked_at IS NULL`, [a.agent_id]);
+    await db.query(`UPDATE agent_identity SET status = 'revoked', status_reason = 'agent retired', status_changed_at = now(), status_changed_by = $2 WHERE agent_id = $1 AND status <> 'revoked'`, [a.agent_id, opts.actor.id]);
+  }
   await db.query(`INSERT INTO agent_state_transition (tenant_id, agent_id, from_state, to_state, event, actor, reason) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
     [tenantId, a.agent_id, from, res.to, event, opts.actor.id, opts.reason ?? null]);
   await audit(db, tenantId, opts.actor, { action: `agent.transition.${event}`, subjectType: 'agent', subjectId: a.agent_id, payload: { from, to: res.to, reason: opts.reason } });

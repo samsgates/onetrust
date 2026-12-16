@@ -23,6 +23,7 @@ import (
 type Key struct {
 	Prefix    string `json:"prefix"`
 	SHA256    string `json:"sha256"`
+	CreatedAt string `json:"created_at,omitempty"`
 	ExpiresAt string `json:"expires_at"`
 }
 
@@ -60,6 +61,18 @@ type Agent struct {
 	Members       []string   `json:"members"`
 	Orchestrators []string   `json:"orchestrators"`
 	Delegation    Delegation `json:"delegation"`
+	// Identity is the agent's first-class identity; nil in bundles from older control planes.
+	Identity *Identity `json:"identity,omitempty"`
+}
+
+// Key finds the agent's key with the prefix.
+func (a *Agent) Key(prefix string) *Key {
+	for i := range a.Keys {
+		if a.Keys[i].Prefix == prefix {
+			return &a.Keys[i]
+		}
+	}
+	return nil
 }
 
 // Delegation limits of an orchestrator. Zero values mean the platform defaults.
@@ -128,6 +141,8 @@ type Manifest struct {
 	// MCP server registry and the tenant's enforcement mode (enforce, monitor, off).
 	MCPEnforcement string      `json:"mcp_enforcement,omitempty"`
 	MCPServers     []MCPServer `json:"mcp_servers,omitempty"`
+	// Context-based access rules for agent identities (state on or report_only).
+	AccessRules []AccessRule `json:"access_rules,omitempty"`
 }
 
 // Envelope is the control plane's response for GET /internal/bundle.
@@ -189,6 +204,7 @@ type Tenant struct {
 	KeyIndex    map[string][]*Agent    // by key prefix (slice handles prefix collisions safely)
 	MCP         map[string]*MCPServer  // registered MCP servers by slug
 	Experiments map[string]*Experiment // running experiments by agent_id
+	AccessRules []*AccessRule          // access rules in priority order
 	LoadedAt    time.Time              // when this revision was verified and loaded
 	CheckedAt   time.Time              // last successful contact with the control plane
 }
@@ -203,7 +219,7 @@ func Compile(ctx context.Context, rev int64, digest string, m *Manifest) *Tenant
 	}
 	t := &Tenant{Revision: rev, SHA256: digest, Manifest: m, Policies: policy.NewSet(ctx, mods), PolicyMeta: meta,
 		Agents: map[string]*Agent{}, BySlug: map[string]*Agent{}, KeyIndex: map[string][]*Agent{}, MCP: map[string]*MCPServer{},
-		Experiments: map[string]*Experiment{}, LoadedAt: time.Now(), CheckedAt: time.Now()}
+		Experiments: map[string]*Experiment{}, AccessRules: compileAccessRules(m.AccessRules), LoadedAt: time.Now(), CheckedAt: time.Now()}
 	for i := range m.MCPServers {
 		s := &m.MCPServers[i]
 		s.index()

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { LineChart } from '../components/charts';
 import { ConnectEndpoints } from '../components/ConnectEndpoints';
+import { IdentityCard } from '../components/AgentIdentity';
 import { Page } from '../components/Layout';
 import { TraceView } from '../components/TraceView';
 import { SessionsTable } from '../components/SessionView';
@@ -550,6 +551,7 @@ function GuardrailsTab({ ag }: { ag: any }) {
             ))}</tbody></table></div>
         )}
       </Card>
+      <IdentityCard ag={ag} />
       <div className="grid g2">
         <Card title="Access review">{!ar.data ? <Loading /> : (
           <div className="stack">

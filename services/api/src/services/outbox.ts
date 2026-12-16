@@ -5,7 +5,7 @@ import type { Db } from '../db/pool.js';
  * same transaction as the state change and dispatched by the worker.
  */
 export const EVENT_TYPES = [
-  'agent.discovered', 'agent.registered', 'agent.updated', 'agent.state_changed', 'agent.version_created', 'agent.members_changed',
+  'agent.discovered', 'agent.registered', 'agent.updated', 'agent.state_changed', 'agent.version_created', 'agent.members_changed', 'agent.identity_changed',
   'policy.activated', 'policy.violation', 'guardrail.blocked', 'approval.requested', 'approval.decided',
   'contract.approved', 'contract.breached', 'ledger.updated', 'ledger.period_closed',
   'finding.created', 'recommendation.created', 'action.executed', 'action.verified', 'connector.degraded',

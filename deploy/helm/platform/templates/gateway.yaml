@@ -41,6 +41,7 @@ spec:
             - { name: MCP_SERVERS, value: {{ .Values.gateway.mcpServers | quote }} }
             - { name: MCP_REGISTRY_ENDPOINTS, value: {{ .Values.gateway.mcpRegistryEndpoints | quote }} }
             - { name: GATEWAY_UPSTREAMS_JSON, value: {{ .Values.gateway.upstreamsJson | quote }} }
+            - { name: TRUSTED_PROXY_CIDRS, value: {{ .Values.gateway.trustedProxyCidrs | quote }} }
             - { name: LOG_LEVEL, value: {{ .Values.logLevel | quote }} }
             - { name: OPENFGA_REQUIRED, value: {{ .Values.openfga.required | quote }} }
             - { name: PROVIDER_PASSTHROUGH, value: {{ .Values.gateway.providerPassthrough | quote }} }

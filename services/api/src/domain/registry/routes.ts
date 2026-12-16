@@ -14,6 +14,7 @@ import { STATES } from './lifecycle.js';
 import { importAgents } from './import.js';
 import { addMember, declaredTree, effectiveDelegation, listMembers, listOrchestrators, memberRef, removeMember, setMembers } from './members.js';
 import { telemetry } from '../../services/clickhouse.js';
+import { assertCanIssueKey } from '../identity/service.js';
 
 export const AGENT_FIELDS: Record<string, FieldSpec> = {
   name: { column: 'a.name', type: 'text' }, platform: { column: 'a.platform', type: 'text' },
@@ -296,6 +297,7 @@ export function registryRoutes(r: Router) {
   r.route('POST', '/v1/agents/:id/keys', 'agents:keys', async (ctx) => ctx.tx(async (db) => {
     const a = await getAgent(db, ctx.params.id);
     assertBuAccess(ctx.p, 'agents:keys', a.bu_id);
+    await assertCanIssueKey(db, a);
     const prefix = `ak_${randomToken(6).replace(/[-_]/g, 'x')}`;
     const secret = randomToken(32);
     const k = await one(db, `INSERT INTO agent_key (tenant_id, agent_id, prefix, key_hash, created_by, expires_at)

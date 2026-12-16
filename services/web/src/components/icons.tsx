@@ -8,6 +8,7 @@ const P: Record<string, string> = {
   policies: 'M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z',
   compliance: 'M5 12l4 4 10-10',
   guardrails: 'M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6zM9 12l2 2 4-4',
+  identity: 'M15 7a3 3 0 11-6 0 3 3 0 016 0zM5 21v-2a5 5 0 015-5h4M17 14v3M17 21h.01M20 17a3 3 0 10-6 0',
   observe: 'M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12zM12 9a3 3 0 110 6 3 3 0 010-6z',
   cost: 'M12 2v20M17 6H9.5a3.5 3.5 0 000 7h5a3.5 3.5 0 010 7H6',
   change: 'M20 4v5h-5M4 20v-5h5M4 12a8 8 0 0114-5l2 2M20 12a8 8 0 01-14 5l-2-2',
