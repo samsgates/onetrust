@@ -38,8 +38,8 @@ The web console, captured from a live deployment with sample data (dark theme).
 <td><b>Live monitor</b><br>Real-time wall screen: live KPIs, activity, agent status board and event stream.<br><img src="docs/screenshots/live-dashboard.jpg" alt="Live monitor dashboard"></td>
 </tr>
 <tr>
-<td><b>Live monitor, 3D world</b><br>Every agent as a cartoon robot acting out its live state around the control tower.<br><img src="docs/screenshots/live-3d.jpg" alt="Live monitor 3D world"></td>
-<td><b>Live monitor, night</b><br>The 3D world follows the console's dark theme.<br><img src="docs/screenshots/live-3d-night.jpg" alt="Live monitor 3D world at night"></td>
+<td><b>Live monitor, 3D view</b><br>A mission-control operations room: one operator per agent whose posture shows its live state.<br><img src="docs/screenshots/live-3d.jpg" alt="Live monitor 3D world"></td>
+<td><b>Live monitor, dark theme</b><br>The 3D view follows the console's dark theme.<br><img src="docs/screenshots/live-3d-night.jpg" alt="Live monitor 3D world at night"></td>
 </tr>
 </table>
 

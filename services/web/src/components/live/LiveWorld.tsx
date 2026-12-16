@@ -7,13 +7,13 @@ import { Icon } from '../icons';
 import { webglAvailable, World } from './world';
 
 const STATE_ACTS: Record<string, string> = {
-  working: 'Typing at its desk; each run flies to the tower',
-  idle: 'Strolling around its pad and waving',
-  waiting: 'Arms crossed, tapping a foot',
-  blocked: 'Pushing against a guardrail shield',
-  error: 'Panicking, with smoke from its head',
-  paused: 'Asleep at its station',
-  offline: 'Greyed out, not sending telemetry'
+  working: 'Seated at the desk, typing; each run flies to the video wall',
+  idle: 'Standing by the desk with a coffee',
+  waiting: 'Standing, arms folded, checking the time',
+  blocked: 'Leaning back with a shrug, call stopped at the gateway',
+  error: 'Out of the chair, leaning over the desk, screens flashing red',
+  paused: 'Seated back from the desk, arms folded',
+  offline: 'Empty desk, screens off'
 };
 
 export default function LiveWorld({ snap, intervalMs, full }: { snap: LiveSnapshot; intervalMs: number; full: boolean }) {
@@ -36,7 +36,7 @@ export default function LiveWorld({ snap, intervalMs, full }: { snap: LiveSnapsh
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [supported]);
   useEffect(() => { world.current?.setTheme(dark); }, [dark]);
-  useEffect(() => { world.current?.setAgents(agents); }, [agents]);
+  useEffect(() => { world.current?.setAgents(agents); world.current?.setStats(snap); }, [agents, snap]);
   useEffect(() => { world.current?.pushEvents(snap.fresh, intervalMs); }, [snap.fresh, intervalMs]);
   useEffect(() => { world.current?.setAutoRotate(rotate && !selected); }, [rotate, selected]);
   useEffect(() => { world.current?.setLabels(labels); }, [labels]);
@@ -50,7 +50,7 @@ export default function LiveWorld({ snap, intervalMs, full }: { snap: LiveSnapsh
 
   return (
     <div className={`live-3d${full ? ' full' : ''}`}>
-      <div ref={host} className="live-3d-host" aria-label="3D view of agents and their live states" role="img" />
+      <div ref={host} className="live-3d-host" aria-label="3D operations room showing each agent and its live state" role="img" />
       <div className="hud hud-tl">
         <div className="hud-chip"><span className="muted">Live agents</span><strong className="num">{num(live)}</strong></div>
         <div className="hud-chip"><span className="muted">Events / min</span><strong className="num">{num(snap.eventsPerMinute, 1)}</strong></div>
@@ -66,7 +66,7 @@ export default function LiveWorld({ snap, intervalMs, full }: { snap: LiveSnapsh
       </div>
       {legend && (
         <div className="hud hud-bl hud-panel">
-          <strong className="small">What the robots are doing</strong>
+          <strong className="small">What each operator's posture means</strong>
           {LIVE_STATES.map((s) => (
             <div key={s} className="legend-row">
               <span className="state-dot" style={{ background: STATE_META[s].color }} />
@@ -74,8 +74,8 @@ export default function LiveWorld({ snap, intervalMs, full }: { snap: LiveSnapsh
             </div>
           ))}
           <div className="legend-packets muted"><b style={{ color: '#fff' }}>Packets</b>
-            <span><i className="legend-sw" style={{ background: '#2f80ed' }} />run</span><span><i className="legend-sw" style={{ background: '#3ddc84' }} />allowed</span>
-            <span><i className="legend-sw" style={{ background: '#f2792b' }} />bounced at the guardrail ring</span><span><i className="legend-sw" style={{ background: '#e5484d' }} />failed</span></div>
+            <span><i className="legend-sw" style={{ background: '#2f80ed' }} />run</span><span><i className="legend-sw" style={{ background: '#27ae60' }} />allowed</span>
+            <span><i className="legend-sw" style={{ background: '#f2792b' }} />stopped at the policy gateway</span><span><i className="legend-sw" style={{ background: '#e5484d' }} />failed</span></div>
         </div>
       )}
       <div className="hud hud-br hud-panel ticker">
