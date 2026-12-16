@@ -29,7 +29,12 @@ const P: Record<string, string> = {
   copy: 'M9 9h11v11H9zM5 15H4a1 1 0 01-1-1V4a1 1 0 011-1h10a1 1 0 011 1v1',
   chevron: 'M6 9l6 6 6-6',
   close: 'M6 6l12 12M18 6L6 18',
-  rollback: 'M9 14l-5-5 5-5M4 9h10.5a5.5 5.5 0 010 11H11'
+  rollback: 'M9 14l-5-5 5-5M4 9h10.5a5.5 5.5 0 010 11H11',
+  live: 'M12 10a2 2 0 110 4 2 2 0 010-4zM8.5 8.5a5 5 0 000 7M15.5 8.5a5 5 0 010 7M5.6 5.6a9 9 0 000 12.8M18.4 5.6a9 9 0 010 12.8',
+  cube: 'M12 2l9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10',
+  play: 'M7 4l13 8-13 8z',
+  expand: 'M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5',
+  shrink: 'M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5'
 };
 
 export function Icon({ name, size = 18 }: { name: keyof typeof P | string; size?: number }) {
